@@ -93,9 +93,14 @@ pub fn api_card(admin_key_stored: Option<bool>, undecryptable: bool, api: Option
     if undecryptable {
         return ApiCard::Error(tr("secrets.error.not_decryptable"));
     }
-    // A deleted key wins over a stale snapshot; an unreadable store without any status counts as no key.
-    if admin_key_stored == Some(false) || (admin_key_stored.is_none() && api.is_none()) {
+    // A deleted key wins over a stale snapshot.
+    if admin_key_stored == Some(false) {
         return ApiCard::NoKey;
+    }
+    // Presence unknown (broken settings file, key store down) and no status: not "no key stored", the
+    // key may well be there.
+    if admin_key_stored.is_none() && api.is_none() {
+        return ApiCard::Error(tr("cards.api.key_unreadable"));
     }
     let Some(api) = api else { return ApiCard::Pending };
     let error = api.error.as_ref().map(api_error_text);
@@ -385,7 +390,6 @@ mod tests {
     #[test]
     fn api_card_states() {
         assert_eq!(api_card(Some(false), false, None), ApiCard::NoKey);
-        assert_eq!(api_card(None, false, None), ApiCard::NoKey);
         assert_eq!(api_card(Some(true), false, None), ApiCard::Pending);
 
         // Never succeeded: only the error text, never figures.
@@ -404,6 +408,19 @@ mod tests {
             ApiCard::Data { error, .. } => assert_eq!(error, Some(ApiError::RateLimited.to_string())),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_not_reported_as_no_admin_key() {
+        // Presence unknown and no status yet: the file is broken or the store is down, the key may exist.
+        let card = api_card(None, false, None);
+        assert_ne!(card, ApiCard::NoKey);
+        assert_eq!(card, ApiCard::Error(tr("cards.api.key_unreadable")));
+        let ApiCard::Error(text) = card else { unreachable!() };
+        assert!(!text.is_empty() && !text.contains("{"), "{text}");
+        // A known answer still wins.
+        assert_eq!(api_card(Some(false), false, None), ApiCard::NoKey);
+        assert_eq!(api_card(Some(false), false, Some(&status(true, None))), ApiCard::NoKey);
     }
 
     #[test]

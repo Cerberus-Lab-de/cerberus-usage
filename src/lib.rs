@@ -27,3 +27,4 @@ pub mod io_retry;
 pub mod i18n;
 pub mod dpapi;
 pub mod config_store;
+pub mod data_dir;

@@ -43,10 +43,9 @@ impl PriceTable {
             .unwrap_or_else(Self::embedded)
     }
 
-    /// Default override location: `%LOCALAPPDATA%\CerberusUsage\prices.json`.
+    /// Default override location: `prices.json` in the data folder.
     pub fn default_override_path() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(base).join("CerberusUsage").join("prices.json"))
+        crate::data_dir::data_dir().map(|d| d.join("prices.json"))
     }
 
     fn parse(s: &str) -> Option<PriceTable> {

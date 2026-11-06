@@ -379,14 +379,14 @@ pub fn latest_release(http: &dyn Http, current: &Version) -> Result<Option<Relea
     Ok(Some(Release { version, notes_url: dto.html_url, installer_url, manifest_url }))
 }
 
-/// `updates` below the given data directory (`%LOCALAPPDATA%\CerberusUsage\updates`).
+/// `updates` below the given data directory (`<data folder>\updates`).
 pub fn update_dir_in(data_dir: &Path) -> PathBuf {
     data_dir.join("updates")
 }
 
 /// Download directory below the app's data directory.
 pub fn default_update_dir() -> PathBuf {
-    update_dir_in(&crate::cleanup::data_dir())
+    update_dir_in(&crate::data_dir::data_dir_or_temp())
 }
 
 /// Deletes the download folder at app start (best effort, errors are ignored: a setup that is
@@ -501,9 +501,9 @@ pub fn installer_args(log: &Path) -> Vec<String> {
     ]
 }
 
-/// `%LOCALAPPDATA%\CerberusUsage\update-install.log`.
+/// `update-install.log` in the data folder.
 fn installer_log_path() -> PathBuf {
-    crate::cleanup::data_dir().join("update-install.log")
+    crate::data_dir::data_dir_or_temp().join("update-install.log")
 }
 
 /// Starts the verified installer (no shell, fixed arguments) and does not wait for it.
@@ -1023,8 +1023,8 @@ mod tests {
         let d = update_dir_in(Path::new(r"C:\Data\CerberusUsage"));
         assert_eq!(d, Path::new(r"C:\Data\CerberusUsage\updates"));
         assert!(default_update_dir().is_absolute());
-        assert!(default_update_dir().ends_with(r"CerberusUsage\updates"));
-        assert!(installer_log_path().ends_with(r"CerberusUsage\update-install.log"));
+        assert!(default_update_dir().ends_with(r"config\updates"));
+        assert!(installer_log_path().ends_with(r"config\update-install.log"));
     }
 
     #[test]

@@ -1,31 +1,41 @@
-//! Uninstall cleanup: removes the stored keys and the app data folder (best effort).
+//! Uninstall cleanup: removes the stored keys and the app data folders (best effort).
 //!
 //! Only reached through `--uninstall-cleanup`, which the uninstaller runs after the user said yes.
-//! It deletes the two key slots and exactly one directory, and refuses any directory that does not
-//! look like the app's own data folder.
+//! It deletes the two legacy key slots and at most two directories, and refuses any directory that
+//! does not look like one of the app's own data folders: `<app folder>\config` (named exactly
+//! `config`, next to `cerberus-usage.exe`) and the old `%LOCALAPPDATA%\CerberusUsage`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::data_dir::{CONFIG_DIR_NAME, LEGACY_DIR_NAME};
 use crate::i18n::{tr, tr_args};
 use crate::secrets::{SecretStore, Slot};
 
-/// Deletes both key slots and the data folder. Returns problem lines (they only go to `crash.log`);
-/// never panics.
+/// Name of the executable that has to sit next to the `config` folder.
+const APP_EXE: &str = "cerberus-usage.exe";
+
+/// Deletes both legacy key slots and the data folders. Returns problem lines (they only go to
+/// `crash.log`); never panics. A folder that does not exist is not a problem.
 ///
-/// Refuses a `data_dir` that is relative, a drive root, or not named exactly `CerberusUsage`.
-pub fn uninstall_cleanup(store: &dyn SecretStore, data_dir: &Path) -> Vec<String> {
+/// `config_dir` (the data folder of this exe) is refused unless it is absolute, named exactly `config`,
+/// and its parent holds `cerberus-usage.exe`. `legacy_dir` is refused unless it is absolute, not a drive
+/// root and named exactly `CerberusUsage`.
+pub fn uninstall_cleanup(store: &dyn SecretStore, config_dir: Option<&Path>, legacy_dir: Option<&Path>) -> Vec<String> {
     let mut problems = Vec::new();
-    let dir_ok = is_app_data_dir(data_dir);
-    if !dir_ok {
-        problems.push(tr("cleanup.dir_refused"));
+    let mut doomed: Vec<&Path> = Vec::new();
+    if let Some(dir) = config_dir {
+        if is_config_dir(dir) { doomed.push(dir) } else { problems.push(tr("cleanup.dir_refused")) }
+    }
+    if let Some(dir) = legacy_dir {
+        if is_legacy_dir(dir) { doomed.push(dir) } else { problems.push(tr("cleanup.dir_refused")) }
     }
     for (slot, key) in [(Slot::ApiKey, "cleanup.api_key_failed"), (Slot::AdminKey, "cleanup.admin_key_failed")] {
         if let Err(e) = store.delete(slot) {
             problems.push(tr_args(key, &[("error", &e.to_string())]));
         }
     }
-    if dir_ok {
-        match std::fs::remove_dir_all(data_dir) {
+    for dir in doomed {
+        match std::fs::remove_dir_all(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => problems.push(tr_args("cleanup.dir_failed", &[("error", &e.to_string())])),
@@ -34,21 +44,16 @@ pub fn uninstall_cleanup(store: &dyn SecretStore, data_dir: &Path) -> Vec<String
     problems
 }
 
-/// Absolute, not a drive root, and named exactly `CerberusUsage`.
-fn is_app_data_dir(dir: &Path) -> bool {
+/// Absolute, named exactly `config`, and the parent holds `cerberus-usage.exe`.
+fn is_config_dir(dir: &Path) -> bool {
     dir.is_absolute()
-        && dir.parent().is_some()
-        && dir.file_name().is_some_and(|n| n == "CerberusUsage")
+        && dir.file_name().is_some_and(|n| n == CONFIG_DIR_NAME)
+        && dir.parent().is_some_and(|p| p.join(APP_EXE).is_file())
 }
 
-/// `%LOCALAPPDATA%\CerberusUsage`, `None` without `LOCALAPPDATA`.
-pub fn default_data_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("CerberusUsage"))
-}
-
-/// The app's data folder; without `LOCALAPPDATA` a folder below the system temp directory.
-pub fn data_dir() -> std::path::PathBuf {
-    default_data_dir().unwrap_or_else(|| std::env::temp_dir().join("CerberusUsage"))
+/// Absolute, not a drive root, and named exactly `CerberusUsage`.
+fn is_legacy_dir(dir: &Path) -> bool {
+    dir.is_absolute() && dir.parent().is_some() && dir.file_name().is_some_and(|n| n == LEGACY_DIR_NAME)
 }
 
 /// Process exit code of `--uninstall-cleanup`: 0 when everything was removed, 1 otherwise. The
@@ -58,16 +63,23 @@ pub fn exit_code(problems: &[String]) -> i32 {
 }
 
 /// Entry point for `--uninstall-cleanup`: runs the cleanup and logs leftovers to `crash.log`
-/// only when the data folder survived (otherwise there would be nowhere to put the log).
+/// only when a data folder survived (otherwise there would be nowhere to put the log).
 /// Returns the exit code for the uninstaller (see [`exit_code`]).
 pub fn run_uninstall_cleanup() -> i32 {
-    let Some(dir) = default_data_dir() else { return 1 };
-    let problems = uninstall_cleanup(&crate::secrets::KeyringStore::new(), &dir);
+    let config = crate::data_dir::config_dir_beside_exe();
+    let legacy = crate::data_dir::legacy_dir();
+    if config.is_none() && legacy.is_none() {
+        return 1;
+    }
+    let problems = uninstall_cleanup(&crate::secrets::KeyringStore::new(), config.as_deref(), legacy.as_deref());
     let code = exit_code(&problems);
-    if problems.is_empty() || !dir.exists() {
+    if problems.is_empty() {
         return code;
     }
-    if let Some(log) = crate::crash::log_path() {
+    // Never recreate a folder that was just removed: log only into one that is still there.
+    let survivor: Option<PathBuf> = [config, legacy].into_iter().flatten().find(|d| d.exists());
+    if let Some(dir) = survivor {
+        let log = dir.join("crash.log");
         let now = chrono::Local::now();
         for line in problems {
             let _ = crate::crash::append_entry(&log, &crate::crash::format_entry(now, None, &line));
@@ -100,22 +112,34 @@ mod tests {
         }
     }
 
+    /// A fake app folder: `<tmp>\app\cerberus-usage.exe`, returns the (not yet created) `config` below it.
+    fn app_with_exe(tmp: &Path) -> PathBuf {
+        let app = tmp.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(APP_EXE), b"exe").unwrap();
+        app.join("config")
+    }
+
     #[test]
-    fn cleanup_removes_keys_and_data_dir() {
+    fn cleanup_removes_keys_and_both_data_dirs() {
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("CerberusUsage");
-        std::fs::create_dir_all(data.join("sub")).unwrap();
-        std::fs::write(data.join("settings.json"), b"{}").unwrap();
-        std::fs::write(data.join("sub").join("x"), b"x").unwrap();
+        let config = app_with_exe(tmp.path());
+        std::fs::create_dir_all(config.join("updates")).unwrap();
+        std::fs::write(config.join("settings.json"), b"{}").unwrap();
+        std::fs::write(config.join("updates").join("x"), b"x").unwrap();
+        let legacy = tmp.path().join("CerberusUsage");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("crash.log"), b"x").unwrap();
         let sibling = tmp.path().join("Other");
         std::fs::create_dir_all(&sibling).unwrap();
 
         let store = FakeStore::default();
-        let problems = uninstall_cleanup(&store, &data);
+        let problems = uninstall_cleanup(&store, Some(&config), Some(&legacy));
 
         assert!(problems.is_empty(), "{problems:?}");
-        assert!(!data.exists());
+        assert!(!config.exists() && !legacy.exists());
         assert!(sibling.exists(), "sibling directory must stay");
+        assert!(tmp.path().join("app").join(APP_EXE).exists(), "only config goes, not the app folder content");
         assert_eq!(*store.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey]);
     }
 
@@ -123,18 +147,18 @@ mod tests {
     fn cleanup_removes_a_config_that_holds_keys_and_still_clears_the_legacy_slots() {
         use crate::secrets::SecretStore as _;
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("CerberusUsage");
-        let path = data.join("settings.json");
+        let config_dir = app_with_exe(tmp.path());
+        let path = config_dir.join("settings.json");
         let config = crate::config_store::ConfigStore::new(path.clone());
         config.set(Slot::ApiKey, "sk-ant-test-NICHTECHT-1234").unwrap();
         config.set(Slot::AdminKey, "sk-ant-admin01-NICHTECHT-5678").unwrap();
         assert!(path.exists());
 
         let legacy = FakeStore::default();
-        let problems = uninstall_cleanup(&legacy, &data);
+        let problems = uninstall_cleanup(&legacy, Some(&config_dir), None);
 
         assert!(problems.is_empty(), "{problems:?}");
-        assert!(!data.exists(), "the config with the keys goes with the data folder");
+        assert!(!config_dir.exists(), "the config with the keys goes with the data folder");
         assert_eq!(*legacy.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey]);
     }
 
@@ -143,38 +167,81 @@ mod tests {
         assert_eq!(exit_code(&[]), 0);
         assert_eq!(exit_code(&["Datenordner konnte nicht gelöscht werden".to_string()]), 1);
         // A failed cleanup run reports a non-zero code through the same path.
-        let tmp = tempfile::tempdir().unwrap();
         let store = FakeStore { fail: true, ..Default::default() };
-        let problems = uninstall_cleanup(&store, &tmp.path().join("CerberusUsage"));
+        let problems = uninstall_cleanup(&store, None, None);
         assert_eq!(exit_code(&problems), 1);
     }
 
     #[test]
     fn cleanup_reports_but_survives_errors() {
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("CerberusUsage");
-        std::fs::create_dir_all(&data).unwrap();
+        let config = app_with_exe(tmp.path());
+        std::fs::create_dir_all(&config).unwrap();
         let store = FakeStore { fail: true, ..Default::default() };
 
-        let problems = uninstall_cleanup(&store, &data);
+        let problems = uninstall_cleanup(&store, Some(&config), None);
 
         // Both slots are tried even though the first failed; the folder is removed regardless.
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert_eq!(store.deleted.borrow().len(), 2);
-        assert!(!data.exists());
+        assert!(!config.exists());
         assert!(problems.iter().all(|p| !p.contains("sk-ant")));
     }
 
     #[test]
-    fn cleanup_missing_data_dir_is_not_a_problem() {
+    fn cleanup_missing_data_dirs_are_not_a_problem() {
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("CerberusUsage");
-        let problems = uninstall_cleanup(&FakeStore::default(), &data);
+        let config = app_with_exe(tmp.path());
+        let legacy = tmp.path().join("CerberusUsage");
+        let problems = uninstall_cleanup(&FakeStore::default(), Some(&config), Some(&legacy));
         assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]
-    fn cleanup_refuses_unsafe_directories() {
+    fn config_dir_is_refused_unless_absolute_named_config_and_next_to_the_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let good = app_with_exe(tmp.path());
+        // Named right, but the parent has no cerberus-usage.exe.
+        let no_exe = tmp.path().join("elsewhere").join("config");
+        // Parent holds the exe, folder named wrong (also wrong case).
+        let wrong_name = tmp.path().join("app").join("data");
+        let upper = tmp.path().join("app").join("Config");
+        // The exe name is a directory, not a file.
+        let exe_is_dir = tmp.path().join("odd");
+        std::fs::create_dir_all(exe_is_dir.join(APP_EXE)).unwrap();
+        let odd_config = exe_is_dir.join("config");
+        for d in [&no_exe, &wrong_name, &upper, &odd_config] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("keep.txt"), b"keep").unwrap();
+        }
+
+        for bad in [
+            no_exe.clone(),
+            wrong_name.clone(),
+            upper.clone(),
+            odd_config.clone(),
+            tmp.path().join("app"),
+            tmp.path().to_path_buf(),
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"C:\config"),
+            PathBuf::from("config"),
+            PathBuf::from(r"..\config"),
+            PathBuf::new(),
+        ] {
+            let store = FakeStore::default();
+            let problems = uninstall_cleanup(&store, Some(&bad), None);
+            assert_eq!(problems.len(), 1, "{bad:?}: {problems:?}");
+            assert!(problems[0].contains("Datenordner"), "{problems:?}");
+        }
+        assert!(no_exe.join("keep.txt").exists() && wrong_name.join("keep.txt").exists() && upper.join("keep.txt").exists());
+        assert!(odd_config.join("keep.txt").exists());
+        assert!(tmp.path().join("app").join(APP_EXE).exists());
+        // The good one is accepted (and does not exist yet: nothing to do).
+        assert!(uninstall_cleanup(&FakeStore::default(), Some(&good), None).is_empty());
+    }
+
+    #[test]
+    fn legacy_dir_is_refused_unless_named_exactly() {
         let tmp = tempfile::tempdir().unwrap();
         let wrong_name = tmp.path().join("Documents");
         std::fs::create_dir_all(&wrong_name).unwrap();
@@ -186,18 +253,30 @@ mod tests {
             wrong_name.clone(),
             lower.clone(),
             tmp.path().to_path_buf(),
-            std::path::PathBuf::from(r"C:\"),
-            std::path::PathBuf::from(r"CerberusUsage"),
-            std::path::PathBuf::from(r"..\CerberusUsage"),
-            std::path::PathBuf::new(),
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"CerberusUsage"),
+            PathBuf::from(r"..\CerberusUsage"),
+            PathBuf::new(),
         ] {
             let store = FakeStore::default();
-            let problems = uninstall_cleanup(&store, &bad);
+            let problems = uninstall_cleanup(&store, None, Some(&bad));
             assert_eq!(problems.len(), 1, "{bad:?}: {problems:?}");
             assert!(problems[0].contains("Datenordner"), "{problems:?}");
         }
         assert!(wrong_name.join("keep.txt").exists());
         assert!(lower.exists());
         assert!(tmp.path().exists());
+    }
+
+    #[test]
+    fn a_refused_directory_does_not_stop_the_other_one_or_the_slots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("CerberusUsage");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let store = FakeStore::default();
+        let problems = uninstall_cleanup(&store, Some(&tmp.path().join("nope")), Some(&legacy));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(!legacy.exists());
+        assert_eq!(store.deleted.borrow().len(), 2);
     }
 }

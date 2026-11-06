@@ -337,6 +337,17 @@ fn migrate_at_start(path: &Path) -> MigrationResult {
     migrate_keys(&KeyringStore::new(), &ConfigStore::new(path.to_path_buf()))
 }
 
+/// Notice for the move of the data folder. Names folders only, never file contents.
+fn data_move_notice_text(m: &crate::data_dir::StartupMove) -> Option<String> {
+    let (from, to) = (m.from.display().to_string(), m.to.display().to_string());
+    if m.result.failed.is_some() {
+        return Some(tr_args("move_data.failed", &[("old", &from), ("new", &to)]));
+    }
+    m.result.old_left.as_ref().map(|left| {
+        tr_args("move_data.old_left", &[("old", &left.display().to_string()), ("new", &to)])
+    })
+}
+
 /// Notice for keys that did not move cleanly. Names the key type only, never a value.
 fn move_notice_text(result: &MigrationResult) -> Option<String> {
     let names = |slots: &[Slot]| slots.iter().map(|&s| key_label(s)).collect::<Vec<_>>().join(&tr("ui.and"));
@@ -635,8 +646,10 @@ impl CerberusApp {
         (state.key_stored, state.key_undecryptable) = key_check(&*store, Slot::ApiKey);
         (state.admin_key_stored, state.admin_key_undecryptable) = key_check(&*store, Slot::AdminKey);
         state.settings_path = settings_path.clone();
-        if let Some(text) = move_notice_text(&failed_moves) {
-            state.set_notice(Some(Notice { kind: NoticeKind::Error, text }));
+        let data_move = crate::data_dir::take_startup_move().as_ref().and_then(data_move_notice_text);
+        let notice_text = [data_move, move_notice_text(&failed_moves)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        if !notice_text.is_empty() {
+            state.set_notice(Some(Notice { kind: NoticeKind::Error, text: notice_text }));
         }
         state.reload_settings();
         // `main` already picked the language and scanned the folder; only the skipped files are taken over.
@@ -1097,7 +1110,7 @@ fn format_time(t: DateTime<Local>) -> String {
 // ---- startup -------------------------------------------------------------------------------------
 
 fn data_dir() -> PathBuf {
-    crate::cleanup::data_dir()
+    crate::data_dir::data_dir_or_temp()
 }
 
 /// Opens the window and the tray icon and runs until "Quit".
@@ -1449,6 +1462,24 @@ mod tests {
         assert_eq!(key_status_text(Some(true)), "gespeichert");
         assert_eq!(key_status_text(Some(false)), "nicht gespeichert");
         assert_eq!(key_status_text(None), "Speicher nicht lesbar");
+    }
+
+    #[test]
+    fn data_move_notice_names_both_folders_and_stays_quiet_otherwise() {
+        use crate::data_dir::{MoveResult, StartupMove};
+        let from = PathBuf::from(r"C:\Old\CerberusUsage");
+        let to = PathBuf::from(r"C:\App\config");
+        let m = |result| StartupMove { result, from: from.clone(), to: to.clone() };
+        assert_eq!(data_move_notice_text(&m(MoveResult::default())), None);
+        assert_eq!(data_move_notice_text(&m(MoveResult { moved: true, ..Default::default() })), None);
+        let failed = data_move_notice_text(&m(MoveResult { failed: Some("prices.json: boom".into()), ..Default::default() })).unwrap();
+        assert!(failed.contains(r"C:\Old\CerberusUsage") && failed.contains(r"C:\App\config"), "{failed}");
+        assert!(failed.contains("läuft weiter aus dem alten Ordner"), "{failed}");
+        assert!(!failed.contains("boom"), "file names and errors go to crash.log, not the window");
+        let left = data_move_notice_text(&m(MoveResult { moved: true, old_left: Some(from.clone()), ..Default::default() })).unwrap();
+        assert!(left.contains(r"C:\Old\CerberusUsage") && left.contains(r"C:\App\config"), "{left}");
+        let en = crate::i18n::with_language("en", || data_move_notice_text(&m(MoveResult { failed: Some("x".into()), ..Default::default() })).unwrap());
+        assert!(en.contains("keeps running from the old folder") && en.contains(r"C:\App\config"), "{en}");
     }
 
     #[test]

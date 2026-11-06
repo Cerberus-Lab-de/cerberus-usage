@@ -164,6 +164,17 @@ fn valid_code(code: &str) -> bool {
     primary_ok && rest_ok
 }
 
+/// Longest key name (in characters) shown in a skip reason; a file may carry an absurdly long one.
+const MAX_KEY_NAME_CHARS: usize = 80;
+
+/// The key name for a skip reason, cut after 80 characters (never inside one) with an ellipsis.
+fn short_key(key: &str) -> String {
+    match key.char_indices().nth(MAX_KEY_NAME_CHARS) {
+        Some((end, _)) => format!("{}…", &key[..end]),
+        None => key.to_string(),
+    }
+}
+
 fn parse_lang(bytes: &[u8]) -> Result<Lang, Reason> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|_| Reason::new("lang.reason.not_utf8"))?;
@@ -193,10 +204,10 @@ fn parse_lang(bytes: &[u8]) -> Result<Lang, Reason> {
             continue;
         }
         let Some(s) = value.as_str() else {
-            return Err(Reason::with("lang.reason.not_string", "key", key.as_str()));
+            return Err(Reason::with("lang.reason.not_string", "key", short_key(key)));
         };
         if s.len() > MAX_VALUE_BYTES {
-            return Err(Reason::with("lang.reason.value_too_large", "key", key.as_str()));
+            return Err(Reason::with("lang.reason.value_too_large", "key", short_key(key)));
         }
         // An empty text would hide a warning or blank a button, so it counts as missing and the key
         // falls back to English. Only the thousands separator may be a blank on purpose.
@@ -295,7 +306,8 @@ pub fn apply_startup(language: Option<&str>, dir: Option<&Path>) -> Vec<LangProb
 /// Applies the language from the saved settings before the first dialog can appear. Read only: a
 /// missing or broken settings file simply leaves the system language.
 pub fn apply_saved_language() {
-    let language = crate::settings::default_path().ok().and_then(|path| crate::settings::load(&path).0.language);
+    // The data may not have been moved yet: read from wherever the settings are right now.
+    let language = crate::data_dir::early_settings_path().and_then(|path| crate::settings::load(&path).0.language);
     let problems = apply_startup(language.as_deref(), app_lang_dir().as_deref());
     *STARTUP_PROBLEMS.lock().unwrap_or_else(PoisonError::into_inner) = problems;
 }
@@ -600,6 +612,26 @@ mod tests {
         write_file(dir.path(), "fr.json", &bytes);
         assert!(scan_folder(dir.path()).is_empty());
         assert!(available().iter().any(|l| l.code == "fr"));
+    }
+
+    #[test]
+    fn a_long_key_name_is_cut_in_the_reason_on_a_character_boundary() {
+        assert_eq!(short_key("short.key"), "short.key");
+        let exact = "k".repeat(MAX_KEY_NAME_CHARS);
+        assert_eq!(short_key(&exact), exact, "exactly 80 characters stay whole");
+        // Multi-byte characters: a byte cut at 80 would land inside one.
+        let long = "ä".repeat(200);
+        let cut = short_key(&long);
+        assert_eq!(cut.chars().count(), MAX_KEY_NAME_CHARS + 1);
+        assert!(cut.starts_with(&"ä".repeat(MAX_KEY_NAME_CHARS)) && cut.ends_with('…'));
+
+        let file = format!(r#"{{"_meta":{{"code":"xx","name":"X","format":1}},"{long}":5}}"#);
+        let reason = match parse_lang(file.as_bytes()) {
+            Err(r) => r,
+            Ok(_) => panic!("a non-string value must be refused"),
+        };
+        assert_eq!(reason.key, "lang.reason.not_string");
+        assert_eq!(reason.args, vec![("key", cut)]);
     }
 
     #[test]
