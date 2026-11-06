@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.1] - 2026-11-06
+
+- The data now lives in a `config` folder next to the app (by default `%LOCALAPPDATA%\Programs\CerberusUsage\config\`) instead of `%LOCALAPPDATA%\CerberusUsage\`: `settings.json` with your keys, the scan state, `prices.json`, `crash.log` and the installer log. If the app folder cannot be written to, the app keeps using `%LOCALAPPDATA%\CerberusUsage`.
+- On the first start of this version, the data moves over by itself. Each file is copied, compared with its source and only then put in place, `settings.json` last. The old files are deleted only after everything arrived. If anything goes wrong, nothing is deleted: the app keeps running from the old folder, says so in the window and tries again at the next start. If the old folder still holds files the app does not know, it stays and the window names it.
+- Deleting the install folder now deletes your data too. To keep it, copy the `config` folder first. Uninstalling with "No" keeps `config`; "Yes" removes it.
+- Fixed: the cockpit said "no admin key stored" when the settings file could not be read. It now says the key cannot be read.
+- Fixed: a very long key name in a broken language file no longer fills the skip reason.
+
 ## [1.1.0] - 2026-11-06
 
 - All settings now live in one file, `settings.json`, including the API key and the admin key. Keys are stored encrypted with Windows DPAPI by default. A switch in the settings drawer stores them as plain text instead, which makes the file portable to another PC. Either way, any program running under the same Windows user can read the keys.

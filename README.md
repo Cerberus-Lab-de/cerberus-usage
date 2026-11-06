@@ -25,7 +25,7 @@ Windows 10/11 x86-64 only, MIT licensed, no telemetry. The interface comes in En
 
 **SmartScreen:** the installer is not signed with a Windows certificate (that costs money and is a separate decision). Windows therefore shows "Windows protected your PC" on first run. Click **More info → Run anyway**. If you want to check what you are running, build the app from source (see below).
 
-**Uninstall:** Windows → Apps → Cerberus Usage. The uninstaller asks whether the settings (`settings.json`, which also holds your stored keys), the scan state and the `lang` folder should be removed too (including language files you added yourself). If you answer "Yes", it also deletes the old Credential Manager entries `cerberus-usage` that version 1.0.x may have left. If you answer "No" (and on a silent uninstall), the settings, the keys and your own language files stay; the shipped language files (`de.json`, `en.json`) go with the app. The developer's release signing key (see below) is never touched.
+**Uninstall:** Windows → Apps → Cerberus Usage. The uninstaller asks whether the data (the `config` folder next to the app with `settings.json`, which also holds your stored keys, and the scan state) and the `lang` folder should be removed too (including language files you added yourself). If you answer "Yes", it also deletes the data folder of version 1.1.0 and older (`%LOCALAPPDATA%\CerberusUsage`) and the old Credential Manager entries `cerberus-usage` that version 1.0.x may have left. If you answer "No" (and on a silent uninstall), the `config` folder, the keys and your own language files stay; the shipped language files (`de.json`, `en.json`) go with the app. The developer's release signing key (see below) is never touched.
 
 ## Updates and signature
 
@@ -52,7 +52,7 @@ DPAPI ties the encrypted keys to your Windows user on this PC. The file is usele
 If you want to take your keys to another PC, or want a file you can read yourself, turn on "Store keys as plain text" in the settings drawer (section "Keys"; the app asks to confirm). The keys are then converted at once and stand readable in `settings.json`, also in backups and copies. Turning it off encrypts them again. To move to another PC:
 
 1. On the old PC, turn on "Store keys as plain text".
-2. Copy `settings.json` to `%LOCALAPPDATA%\CerberusUsage\` on the new PC.
+2. Copy `settings.json` to the `config` folder next to the app on the new PC (see [Where is the data?](#where-is-the-data)).
 3. On the new PC, turn "Store keys as plain text" off again.
 4. On the old PC, turn it off again too, otherwise the keys stay readable there.
 
@@ -62,12 +62,19 @@ A file with encrypted keys from another PC or user cannot be decrypted. The app 
 
 ### Where is the data?
 
-Under `%LOCALAPPDATA%\CerberusUsage\`:
+In the `config` folder **next to the app**, by default `%LOCALAPPDATA%\Programs\CerberusUsage\config\`:
 
 - `settings.json`: starting value, top-ups, monthly budget, alert threshold (amounts in nano-USD), update switch, the chosen language, the folder paths, and the API key and admin key (encrypted unless you turned on plain text)
 - `scan_state.json`: read position in Claude's logs and the usage data read so far. If the file cannot be read, it is moved aside as `scan_state.json.bad` and the window says so once.
 - `crash.log`: small text file with time, location and message on crashes
 - `prices.json` (optional): your own price list, overrides the built-in one
+- `update-install.log`: the installer's log of the last update; `updates\` holds a downloaded installer until the next start
+
+**Deleting the install folder deletes your data.** The `config` folder is part of the app folder, so removing the folder by hand (or reinstalling into an empty folder) also removes `settings.json` and with it your keys. Copy `config` somewhere safe first if you want to keep it. The uninstaller keeps it when you answer "No" to the question about the data; "Yes" removes it. Updates leave it alone.
+
+**Fallback:** if the app folder cannot be written to, the app uses `%LOCALAPPDATA%\CerberusUsage\` as before, and the settings footer shows the path in use.
+
+**Moving from 1.1.0:** on the first start of 1.1.1, the app moves the old `%LOCALAPPDATA%\CerberusUsage\` into `config` on its own: every file is copied, compared with its source and put in place, `settings.json` last, and the old files are deleted only after everything arrived. If a `settings.json` already exists in `config`, it wins and nothing is overwritten. If the move fails, nothing is deleted, the app keeps running from the old folder and the window says so; the next start tries again. If the old folder still holds files the app does not know, it stays and the window names it.
 
 If `settings.json` is broken, the app shows a message with the path, blocks saving so that the file is not overwritten, and has no keys available until the file is repaired. The keys are not lost in that case, but deleting the file would delete them too: repair it instead.
 
