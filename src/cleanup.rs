@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::data_dir::{CONFIG_DIR_NAME, LEGACY_DIR_NAME};
+use crate::data_dir::{CONFIG_DIR_NAME, DATA_FILES, LEGACY_DIR_NAME};
 use crate::i18n::{tr, tr_args};
 use crate::secrets::{SecretStore, Slot};
 
@@ -35,13 +35,36 @@ pub fn uninstall_cleanup(store: &dyn SecretStore, config_dir: Option<&Path>, leg
         }
     }
     for dir in doomed {
-        match std::fs::remove_dir_all(dir) {
+        let result = if Some(dir) == config_dir { remove_config_dir(dir) } else { std::fs::remove_dir_all(dir) };
+        match result {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => problems.push(tr("cleanup.dir_foreign")),
             Err(e) => problems.push(tr_args("cleanup.dir_failed", &[("error", &e.to_string())])),
         }
     }
     problems
+}
+
+/// Deletes what the app itself puts in its `config` folder, then the folder with `remove_dir` (never
+/// recursive): a folder that already existed and holds someone else's files keeps them and stays.
+fn remove_config_dir(dir: &Path) -> std::io::Result<()> {
+    let mut own: Vec<String> = DATA_FILES.iter().map(|n| n.to_string()).collect();
+    own.extend(DATA_FILES.iter().map(|n| format!("{n}.moving")));
+    own.extend(["settings.json.tmp", "scan_state.json.tmp"].map(String::from));
+    for name in own {
+        match std::fs::remove_file(dir.join(&name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match std::fs::remove_dir_all(dir.join("updates")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::remove_dir(dir)
 }
 
 /// Absolute, named exactly `config`, and the parent holds `cerberus-usage.exe`.
@@ -144,6 +167,27 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_config_folder_keeps_its_own_files_and_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = app_with_exe(tmp.path());
+        std::fs::create_dir_all(config.join("updates")).unwrap();
+        std::fs::write(config.join("settings.json"), b"{}").unwrap();
+        std::fs::write(config.join("crash.log"), b"x").unwrap();
+        std::fs::write(config.join("tool.ini"), b"someone else").unwrap();
+        std::fs::create_dir_all(config.join("their-folder")).unwrap();
+        std::fs::write(config.join("their-folder").join("data"), b"theirs").unwrap();
+
+        let problems = uninstall_cleanup(&FakeStore::default(), Some(&config), None);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("nicht von Cerberus Usage"), "{problems:?}");
+        assert_eq!(std::fs::read(config.join("tool.ini")).unwrap(), b"someone else");
+        assert!(config.join("their-folder").join("data").exists());
+        assert!(!config.join("settings.json").exists() && !config.join("crash.log").exists() && !config.join("updates").exists());
+        assert_eq!(exit_code(&problems), 1);
+    }
+
+    #[test]
     fn cleanup_removes_a_config_that_holds_keys_and_still_clears_the_legacy_slots() {
         use crate::secrets::SecretStore as _;
         let tmp = tempfile::tempdir().unwrap();
@@ -205,7 +249,10 @@ mod tests {
         let no_exe = tmp.path().join("elsewhere").join("config");
         // Parent holds the exe, folder named wrong (also wrong case).
         let wrong_name = tmp.path().join("app").join("data");
-        let upper = tmp.path().join("app").join("Config");
+        let app2 = tmp.path().join("app2");
+        std::fs::create_dir_all(&app2).unwrap();
+        std::fs::write(app2.join(APP_EXE), b"exe").unwrap();
+        let upper = app2.join("Config");
         // The exe name is a directory, not a file.
         let exe_is_dir = tmp.path().join("odd");
         std::fs::create_dir_all(exe_is_dir.join(APP_EXE)).unwrap();

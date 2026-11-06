@@ -72,9 +72,13 @@ In the `config` folder **next to the app**, by default `%LOCALAPPDATA%\Programs\
 
 **Deleting the install folder deletes your data.** The `config` folder is part of the app folder, so removing the folder by hand (or reinstalling into an empty folder) also removes `settings.json` and with it your keys. Copy `config` somewhere safe first if you want to keep it. The uninstaller keeps it when you answer "No" to the question about the data; "Yes" removes it. Updates leave it alone.
 
+**Reinstalling into another folder:** the data stays in the `config` folder of the old install folder (after "No"). A new install in a different folder starts empty; copy the old `config` folder over first. Uninstalling that new install with "Yes" does not touch the old `config`.
+
+**Plain text keys and shared folders:** the old data folder was private to your Windows account. If you install into a folder other accounts can read (another drive, a network share), keys stored as plain text there are readable by them too. Encrypted keys (the default) are tied to your Windows user and are useless to others.
+
 **Fallback:** if the app folder cannot be written to, the app uses `%LOCALAPPDATA%\CerberusUsage\` as before, and the settings footer shows the path in use.
 
-**Moving from 1.1.0:** on the first start of 1.1.1, the app moves the old `%LOCALAPPDATA%\CerberusUsage\` into `config` on its own: every file is copied, compared with its source and put in place, `settings.json` last, and the old files are deleted only after everything arrived. If a `settings.json` already exists in `config`, it wins and nothing is overwritten. If the move fails, nothing is deleted, the app keeps running from the old folder and the window says so; the next start tries again. If the old folder still holds files the app does not know, it stays and the window names it.
+**Moving from 1.1.0:** on the first start of 1.1.1, the app moves the old `%LOCALAPPDATA%\CerberusUsage\` into `config` on its own: every file is copied, compared with its source and put in place, `settings.json` last, and the old files are deleted only after everything arrived. If a `settings.json` already exists in `config`, it wins and nothing is overwritten. If the move fails, nothing is deleted, the app keeps running from the old folder and the window says so; the next start tries again. If the old folder still holds files the app does not know, or a `settings.json` that differs from the new one (it may hold keys), it stays and the window names it. Only the installed app moves the data; a copy of the exe uses its own `config` folder and leaves the old one alone.
 
 If `settings.json` is broken, the app shows a message with the path, blocks saving so that the file is not overwritten, and has no keys available until the file is repaired. The keys are not lost in that case, but deleting the file would delete them too: repair it instead.
 

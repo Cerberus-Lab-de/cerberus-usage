@@ -20,8 +20,8 @@ const MAX_MESSAGE_CHARS: usize = 400;
 
 /// What the boxes say when the language state gives no text (poisoned, locked by the panicking
 /// thread, or a broken language file). A test keeps them equal to the built-in English texts.
-const STARTUP_BOX_FALLBACK: &str = "Cerberus Usage could not open the window.\n\n{error}\n\nAn entry was written to crash.log in the data folder (the config folder next to the app).";
-const PANIC_BOX_FALLBACK: &str = "Cerberus Usage ran into an error and will close.\n\nDetails are in crash.log in the data folder (the config folder next to the app).";
+const STARTUP_BOX_FALLBACK: &str = "Cerberus Usage could not open the window.\n\n{error}\n\nAn entry was written to crash.log in the data folder.";
+const PANIC_BOX_FALLBACK: &str = "Cerberus Usage ran into an error and will close.\n\nDetails are in crash.log in the data folder.";
 
 /// Text of the box shown when the window cannot start. Never blocks on the language state.
 fn startup_box_text(error: &str) -> String {

@@ -114,21 +114,29 @@ pub fn banner_strip(ui: &mut egui::Ui, items: &[(Tone, String)], closable: Optio
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // Long text wraps, also inside a path without spaces; the close button keeps its own column.
+                    let label = |ui: &mut egui::Ui| {
+                        ui.add(egui::Label::new(RichText::new(text).color(text_color)).wrap_mode(egui::TextWrapMode::Wrap));
+                    };
                     if closable == Some(i) {
-                        egui::Sides::new().shrink_left().show(
-                            ui,
-                            |ui| {
-                                ui.label(RichText::new(text).color(text_color));
-                            },
-                            |ui| {
-                                let close = egui::Button::new(RichText::new("✕").size(13.0).color(text_color)).frame(false);
-                                if ui.add(close).on_hover_text(tr("button.close")).clicked() {
-                                    closed = true;
-                                }
-                            },
-                        );
+                        const CLOSE_COLUMN: f32 = 28.0;
+                        ui.horizontal_top(|ui| {
+                            let text_width = (ui.available_width() - CLOSE_COLUMN).max(40.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_width, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(text_width);
+                                    label(ui);
+                                },
+                            );
+                            let close = egui::Button::new(RichText::new("✕").size(13.0).color(text_color)).frame(false);
+                            if ui.add(close).on_hover_text(tr("button.close")).clicked() {
+                                closed = true;
+                            }
+                        });
                     } else {
-                        ui.label(RichText::new(text).color(text_color));
+                        label(ui);
                     }
                 });
         }

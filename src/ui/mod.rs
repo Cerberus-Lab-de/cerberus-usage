@@ -339,13 +339,23 @@ fn migrate_at_start(path: &Path) -> MigrationResult {
 
 /// Notice for the move of the data folder. Names folders only, never file contents.
 fn data_move_notice_text(m: &crate::data_dir::StartupMove) -> Option<String> {
+    use crate::data_dir::Warn;
     let (from, to) = (m.from.display().to_string(), m.to.display().to_string());
-    if m.result.failed.is_some() {
-        return Some(tr_args("move_data.failed", &[("old", &from), ("new", &to)]));
+    let mut parts = Vec::new();
+    match m.warn {
+        Some(Warn::NotWritable) => parts.push(tr_args("data_dir.not_writable", &[("dir", &to)])),
+        Some(Warn::UsingLegacy) => parts.push(tr_args("data_dir.using_old", &[("dir", &from)])),
+        None => {}
     }
-    m.result.old_left.as_ref().map(|left| {
-        tr_args("move_data.old_left", &[("old", &left.display().to_string()), ("new", &to)])
-    })
+    if m.result.failed.is_some() {
+        parts.push(tr_args("move_data.failed", &[("old", &from), ("new", &to)]));
+    } else if m.result.old_settings_left {
+        // Its own wording: this file may hold keys, and the data did not simply move.
+        parts.push(tr_args("move_data.old_settings_left", &[("old", &from), ("new", &to)]));
+    } else if let Some(left) = &m.result.old_left {
+        parts.push(tr_args("move_data.old_left", &[("old", &left.display().to_string()), ("new", &to)]));
+    }
+    if parts.is_empty() { None } else { Some(parts.join(" ")) }
 }
 
 /// Notice for keys that did not move cleanly. Names the key type only, never a value.
@@ -610,7 +620,13 @@ impl CerberusApp {
         let settings_path = crate::settings::default_path().ok();
         let (logs_root, logs_unavailable) = logs_target(settings_path.as_deref(), &real_env);
         // Once per start, before anything reads a key: keys saved by v1.0.x move into the settings file.
-        let failed_moves = settings_path.as_deref().map(migrate_at_start).unwrap_or_default();
+        // Only the installed app touches the credential store: a debug build or a copy of the exe would
+        // take the real keys into its own folder.
+        let failed_moves = settings_path
+            .as_deref()
+            .filter(|_| crate::data_dir::app_is_installed())
+            .map(migrate_at_start)
+            .unwrap_or_default();
 
         let notify_ctx = ctx.clone();
         let snapshots = spawn_worker(
@@ -1469,7 +1485,7 @@ mod tests {
         use crate::data_dir::{MoveResult, StartupMove};
         let from = PathBuf::from(r"C:\Old\CerberusUsage");
         let to = PathBuf::from(r"C:\App\config");
-        let m = |result| StartupMove { result, from: from.clone(), to: to.clone() };
+        let m = |result| StartupMove { result, from: from.clone(), to: to.clone(), warn: None };
         assert_eq!(data_move_notice_text(&m(MoveResult::default())), None);
         assert_eq!(data_move_notice_text(&m(MoveResult { moved: true, ..Default::default() })), None);
         let failed = data_move_notice_text(&m(MoveResult { failed: Some("prices.json: boom".into()), ..Default::default() })).unwrap();
@@ -1478,6 +1494,16 @@ mod tests {
         assert!(!failed.contains("boom"), "file names and errors go to crash.log, not the window");
         let left = data_move_notice_text(&m(MoveResult { moved: true, old_left: Some(from.clone()), ..Default::default() })).unwrap();
         assert!(left.contains(r"C:\Old\CerberusUsage") && left.contains(r"C:\App\config"), "{left}");
+        // The old settings file may hold keys: its own text, and it does not claim the data moved.
+        let keys = data_move_notice_text(&m(MoveResult { moved: true, old_left: Some(from.clone()), old_settings_left: true, ..Default::default() })).unwrap();
+        assert!(keys.contains("settings.json") && keys.contains("Keys") && keys.contains(r"C:\Old\CerberusUsage"), "{keys}");
+        assert!(!keys.contains("liegen jetzt"), "{keys}");
+        // Warnings about the folder come first and stand alone when the move itself was quiet.
+        let warn = |w| StartupMove { result: MoveResult::default(), from: from.clone(), to: to.clone(), warn: Some(w) };
+        let nw = data_move_notice_text(&warn(crate::data_dir::Warn::NotWritable)).unwrap();
+        assert!(nw.contains(r"C:\App\config") && nw.contains("nicht beschreibbar"), "{nw}");
+        let lg = data_move_notice_text(&warn(crate::data_dir::Warn::UsingLegacy)).unwrap();
+        assert!(lg.contains(r"C:\Old\CerberusUsage") && lg.contains("nicht beschreibbar"), "{lg}");
         let en = crate::i18n::with_language("en", || data_move_notice_text(&m(MoveResult { failed: Some("x".into()), ..Default::default() })).unwrap());
         assert!(en.contains("keeps running from the old folder") && en.contains(r"C:\App\config"), "{en}");
     }
