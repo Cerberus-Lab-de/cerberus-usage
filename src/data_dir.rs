@@ -395,10 +395,10 @@ fn move_with(old: &Path, new: &Path, before_rename: &dyn Fn(&str) -> io::Result<
             }
             Err(e) => {
                 for n in DATA_FILES {
-                    let _ = std::fs::remove_file(new.join(temp_name(n)));
+                    remove_file_quiet(&new.join(temp_name(n)));
                 }
                 for n in &copied {
-                    let _ = std::fs::remove_file(new.join(n));
+                    remove_file_quiet(&new.join(n));
                 }
                 result.failed = Some(format!("{name}: {e}"));
                 return result;
@@ -853,6 +853,13 @@ mod tests {
         full_old(&old);
         // The scan state in new was written after the old one: the app kept scanning in config.
         put(&new, "scan_state.json", "newer state");
+        // Explicit time: file times are coarse, the two writes could share a tick.
+        std::fs::File::options()
+            .write(true)
+            .open(new.join("scan_state.json"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
 
         let r = move_data(&old, &new);
 

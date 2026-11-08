@@ -53,7 +53,7 @@ fn remove_config_dir(dir: &Path) -> std::io::Result<()> {
     own.extend(DATA_FILES.iter().map(|n| format!("{n}.moving")));
     own.extend(["settings.json.tmp", "scan_state.json.tmp"].map(String::from));
     for name in own {
-        match std::fs::remove_file(dir.join(&name)) {
+        match crate::io_retry::retry_transient(|| std::fs::remove_file(dir.join(&name))) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -64,7 +64,17 @@ fn remove_config_dir(dir: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    std::fs::remove_dir(dir)
+    // A file deleted a moment ago can still count as present (delete pending, scanner): ask again briefly.
+    let mut tries = 0;
+    loop {
+        match crate::io_retry::retry_transient(|| std::fs::remove_dir(dir)) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && tries < 4 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(75));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Absolute, named exactly `config`, and the parent holds `cerberus-usage.exe`.
