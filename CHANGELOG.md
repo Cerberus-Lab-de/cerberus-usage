@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.1] - 2026-11-06
+
+- The data now lives in a `config` folder next to the app (by default `%LOCALAPPDATA%\Programs\CerberusUsage\config\`) instead of `%LOCALAPPDATA%\CerberusUsage\`: `settings.json` with your keys, the scan state, `prices.json`, `crash.log` and the installer log. If the app folder cannot be written to, the app keeps using `%LOCALAPPDATA%\CerberusUsage`.
+- On the first start of this version, the data moves over by itself. Each file is copied, compared with its source and only then put in place, `settings.json` last. The old files are deleted only after everything arrived. If anything goes wrong, nothing is deleted: the app keeps running from the old folder, says so in the window and tries again at the next start. If the old folder still holds files the app does not know, it stays and the window names it.
+- Deleting the install folder now deletes your data too. To keep it, copy the `config` folder first. Uninstalling with "No" keeps `config`; "Yes" removes it.
+- Going back to 1.1.0 by hand finds an empty old folder: 1.1.0 then starts without your settings and keys. Update to 1.1.1 again and `config` wins.
+- Only the installed app moves the old data. A copy of the exe (for example from a build folder) uses its own `config` and leaves `%LOCALAPPDATA%\CerberusUsage` alone.
+- If `config` holds your settings but cannot be written to, the app keeps using it and says so in the window, instead of starting from an empty old folder.
+- After the move, leftovers in the old folder (installer log, cut-short save files, the downloaded installer) are cleaned up quietly at every start.
+- Fixed: the cockpit said "no admin key stored" when the settings file could not be read. It now says the key cannot be read.
+- Fixed: a very long key name in a broken language file no longer fills the skip reason.
+
 ## [1.1.0] - 2026-11-06
 
 - All settings now live in one file, `settings.json`, including the API key and the admin key. Keys are stored encrypted with Windows DPAPI by default. A switch in the settings drawer stores them as plain text instead, which makes the file portable to another PC. Either way, any program running under the same Windows user can read the keys.

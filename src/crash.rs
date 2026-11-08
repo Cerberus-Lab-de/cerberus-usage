@@ -20,8 +20,8 @@ const MAX_MESSAGE_CHARS: usize = 400;
 
 /// What the boxes say when the language state gives no text (poisoned, locked by the panicking
 /// thread, or a broken language file). A test keeps them equal to the built-in English texts.
-const STARTUP_BOX_FALLBACK: &str = "Cerberus Usage could not open the window.\n\n{error}\n\nAn entry was written to %LOCALAPPDATA%\\CerberusUsage\\crash.log.";
-const PANIC_BOX_FALLBACK: &str = "Cerberus Usage ran into an error and will close.\n\nDetails are in %LOCALAPPDATA%\\CerberusUsage\\crash.log.";
+const STARTUP_BOX_FALLBACK: &str = "Cerberus Usage could not open the window.\n\n{error}\n\nAn entry was written to crash.log in the data folder.";
+const PANIC_BOX_FALLBACK: &str = "Cerberus Usage ran into an error and will close.\n\nDetails are in crash.log in the data folder.";
 
 /// Text of the box shown when the window cannot start. Never blocks on the language state.
 fn startup_box_text(error: &str) -> String {
@@ -33,9 +33,9 @@ fn panic_box_text() -> String {
     tr_args_or("crash.box.panic", PANIC_BOX_FALLBACK, &[])
 }
 
-/// `%LOCALAPPDATA%\CerberusUsage\crash.log`; `None` without `LOCALAPPDATA` (no guessing a folder).
+/// `crash.log` in the data folder; `None` when there is no data folder (no guessing a folder).
 pub fn log_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("CerberusUsage").join("crash.log"))
+    crate::data_dir::data_dir().map(|d| d.join("crash.log"))
 }
 
 /// Cuts the text short and blanks anything that looks like an Anthropic key.

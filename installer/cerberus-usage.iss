@@ -49,8 +49,8 @@ german.AskRemoveData=Einstellungen, Zählerstand, gespeicherte Keys und eigene S
 english.TaskAutostart=Start Cerberus Usage with Windows
 english.RunApp=Start Cerberus Usage
 english.AskRemoveData=Also remove settings, balance data, stored keys and your own language files?
-german.CleanupFailed=Einstellungen oder gespeicherte Keys konnten nicht vollständig entfernt werden. Bitte prüfen: Ordner AppData\Local\CerberusUsage und im Windows-Anmeldeinformationsspeicher die Einträge „cerberus-usage“.
-english.CleanupFailed=Settings or stored keys could not be removed completely. Please check the folder AppData\Local\CerberusUsage and the "cerberus-usage" entries in the Windows Credential Manager.
+german.CleanupFailed=Einstellungen oder gespeicherte Keys konnten nicht vollständig entfernt werden. Bitte prüfen: den Ordner „config“ im Installationsordner der App, den Ordner AppData\Local\CerberusUsage und im Windows-Anmeldeinformationsspeicher die Einträge „cerberus-usage“.
+english.CleanupFailed=Settings or stored keys could not be removed completely. Please check the "config" folder in the app's install folder, the folder AppData\Local\CerberusUsage and the "cerberus-usage" entries in the Windows Credential Manager.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"

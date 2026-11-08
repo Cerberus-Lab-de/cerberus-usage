@@ -1,4 +1,5 @@
-//! User settings (`%LOCALAPPDATA%\CerberusUsage\settings.json`): credit baseline, top-ups, alert limits.
+//! User settings (`settings.json` in the data folder, see `data_dir`: `<app folder>\config`, or
+//! `%LOCALAPPDATA%\CerberusUsage` when the app folder is not writable): credit baseline, top-ups, alert limits.
 //!
 //! All amounts are nano-USD (`u64`), timestamps are RFC 3339. API and admin keys live here too,
 //! encrypted with DPAPI by default (see `config_store`).
@@ -93,13 +94,13 @@ impl Default for Settings {
     }
 }
 
-/// `%LOCALAPPDATA%\CerberusUsage\settings.json`. Errors when `LOCALAPPDATA` is missing:
-/// there is deliberately no fallback to a relative or temporary path.
+/// `settings.json` in the data folder (`crate::data_dir::data_dir`). Errors when there is no data
+/// folder at all (no app folder and no `LOCALAPPDATA`): there is deliberately no fallback to a
+/// relative or temporary path.
 pub fn default_path() -> io::Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA not set"))?;
-    Ok(PathBuf::from(base).join("CerberusUsage").join("settings.json"))
+    crate::data_dir::data_dir()
+        .map(|d| d.join("settings.json"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no data folder"))
 }
 
 /// Loads the settings. A missing file is normal (defaults, no error). An unreadable or broken
@@ -274,14 +275,11 @@ mod tests {
     }
 
     #[test]
-    fn default_path_requires_localappdata() {
-        // Only the failure shape is tested; the environment is not mutated.
-        if std::env::var_os("LOCALAPPDATA").is_some() {
-            let p = default_path().unwrap();
-            assert!(p.is_absolute() && p.ends_with("CerberusUsage/settings.json"));
-        } else {
-            assert!(default_path().is_err());
-        }
+    fn default_path_is_settings_json_in_the_data_folder() {
+        // Unit tests get a throwaway data folder (see `data_dir::data_dir`), never a real one.
+        let p = default_path().unwrap();
+        assert!(p.is_absolute() && p.ends_with("config/settings.json"), "{p:?}");
+        assert_eq!(p.parent().map(|d| d.to_path_buf()), crate::data_dir::data_dir());
     }
 
     #[cfg(windows)]
