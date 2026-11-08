@@ -10,6 +10,7 @@ use crate::report::Bucket;
 pub enum ModeDisplay {
     Max,
     ApiKey,
+    FreeLlm,
     /// Obsidian runs, but not (or no longer verifiably) started by this app.
     Unknown,
     Closed,
@@ -22,6 +23,7 @@ pub enum Tone {
     Amber,
     AmberOutline,
     Neutral,
+    Cyan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +44,11 @@ pub fn mode_card(m: ModeDisplay) -> ModeCard {
             tone: Tone::Amber,
             title: tr("format.mode.api_key"),
             hint: tr("view.mode.api_key.hint"),
+        },
+        ModeDisplay::FreeLlm => ModeCard {
+            tone: Tone::Cyan,
+            title: tr("format.mode.freellm"),
+            hint: tr("view.mode.freellm.hint"),
         },
         ModeDisplay::Unknown => ModeCard {
             tone: Tone::AmberOutline,

@@ -19,7 +19,7 @@ pub fn format_count(n: u64) -> String {
     let separator = thousands_separator();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 * separator.len());
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push_str(&separator);
         }
         out.push(c);
@@ -118,6 +118,7 @@ pub fn mode_label(mode: Mode) -> String {
     match mode {
         Mode::Max => tr("format.mode.max"),
         Mode::ApiKey => tr("format.mode.api_key"),
+        Mode::FreeLlm => tr("format.mode.freellm"),
     }
 }
 

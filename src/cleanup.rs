@@ -29,7 +29,11 @@ pub fn uninstall_cleanup(store: &dyn SecretStore, config_dir: Option<&Path>, leg
     if let Some(dir) = legacy_dir {
         if is_legacy_dir(dir) { doomed.push(dir) } else { problems.push(tr("cleanup.dir_refused")) }
     }
-    for (slot, key) in [(Slot::ApiKey, "cleanup.api_key_failed"), (Slot::AdminKey, "cleanup.admin_key_failed")] {
+    for (slot, key) in [
+        (Slot::ApiKey, "cleanup.api_key_failed"),
+        (Slot::AdminKey, "cleanup.admin_key_failed"),
+        (Slot::FreeLlmKey, "cleanup.freellm_key_failed"),
+    ] {
         if let Err(e) = store.delete(slot) {
             problems.push(tr_args(key, &[("error", &e.to_string())]));
         }
@@ -173,7 +177,7 @@ mod tests {
         assert!(!config.exists() && !legacy.exists());
         assert!(sibling.exists(), "sibling directory must stay");
         assert!(tmp.path().join("app").join(APP_EXE).exists(), "only config goes, not the app folder content");
-        assert_eq!(*store.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey]);
+        assert_eq!(*store.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey]);
     }
 
     #[test]
@@ -213,7 +217,7 @@ mod tests {
 
         assert!(problems.is_empty(), "{problems:?}");
         assert!(!config_dir.exists(), "the config with the keys goes with the data folder");
-        assert_eq!(*legacy.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey]);
+        assert_eq!(*legacy.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey]);
     }
 
     #[test]
@@ -235,9 +239,9 @@ mod tests {
 
         let problems = uninstall_cleanup(&store, Some(&config), None);
 
-        // Both slots are tried even though the first failed; the folder is removed regardless.
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert_eq!(store.deleted.borrow().len(), 2);
+        // All three slots are tried even though the first failed; the folder is removed regardless.
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(store.deleted.borrow().len(), 3);
         assert!(!config.exists());
         assert!(problems.iter().all(|p| !p.contains("sk-ant")));
     }
@@ -334,6 +338,6 @@ mod tests {
         let problems = uninstall_cleanup(&store, Some(&tmp.path().join("nope")), Some(&legacy));
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(!legacy.exists());
-        assert_eq!(store.deleted.borrow().len(), 2);
+        assert_eq!(store.deleted.borrow().len(), 3);
     }
 }

@@ -1,7 +1,9 @@
 //! Retry for file operations that fail for a moment on Windows because another process (antivirus,
 //! indexer, backup) holds the file: raw os error 5 (access denied) or 32 (sharing violation).
 
-use std::io;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Total attempts, including the first one.
@@ -37,9 +39,62 @@ fn retry_with<T>(
     }
 }
 
+/// Writes `bytes` to `path` atomically: creates parent dirs, writes `<path>.tmp`,
+/// `sync_all`, retries the rename, removes the tmp on any error.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let result = (|| {
+        let mut file = retry_transient(|| fs::File::create(&tmp))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        retry_transient(|| fs::rename(&tmp, path))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    #[test]
+    fn write_atomic_replaces_content_and_leaves_no_tmp() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.txt");
+        write_atomic(&path, b"hello").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"hello");
+        assert!(!path.with_extension("txt.tmp").exists());
+        write_atomic(&path, b"world").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"world");
+        assert!(!path.with_extension("txt.tmp").exists());
+    }
+
+    #[test]
+    fn write_atomic_creates_parent_dirs() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sub").join("dir").join("file.txt");
+        write_atomic(&path, b"ok").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"ok");
+        assert!(!path.with_extension("txt.tmp").exists());
+    }
+
+    #[test]
+    fn write_atomic_failure_removes_tmp() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        write_atomic(&path, b"x").unwrap();
+        assert!(!path.with_extension("txt.tmp").exists());
+    }
 
     fn err(code: i32) -> io::Error {
         io::Error::from_raw_os_error(code)

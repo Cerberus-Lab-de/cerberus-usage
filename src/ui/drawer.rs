@@ -46,6 +46,7 @@ pub enum Section {
 pub enum NoteKey {
     ApiKey,
     AdminKey,
+    FreeLlmKey,
     Baseline,
     TopUp,
     TopUps,
@@ -64,6 +65,7 @@ fn slot_note(slot: Slot) -> NoteKey {
     match slot {
         Slot::ApiKey => NoteKey::ApiKey,
         Slot::AdminKey => NoteKey::AdminKey,
+        Slot::FreeLlmKey => NoteKey::FreeLlmKey,
     }
 }
 
@@ -233,6 +235,7 @@ impl CerberusApp {
                 let key = match slot {
                     Slot::ApiKey => "drawer.key_saved.api",
                     Slot::AdminKey => "drawer.key_saved.admin",
+                    Slot::FreeLlmKey => "drawer.key_saved.freellm",
                 };
                 self.set_note(slot_note(slot), NoticeKind::Info, tr(key));
             }
@@ -251,6 +254,7 @@ impl CerberusApp {
                 let key = match slot {
                     Slot::ApiKey => "drawer.key_deleted.api",
                     Slot::AdminKey => "drawer.key_deleted.admin",
+                    Slot::FreeLlmKey => "drawer.key_deleted.freellm",
                 };
                 self.set_note(slot_note(slot), NoticeKind::Info, tr(key));
             }
@@ -513,6 +517,10 @@ impl CerberusApp {
         self.draw_key_row(ui, Slot::AdminKey, "sk-ant-admin01-…");
         hint(ui, &tr("drawer.admin_key.hint"));
         ui.add_space(6.0);
+        ui.label(tr("drawer.freellm_key"));
+        self.draw_key_row(ui, Slot::FreeLlmKey, "freellm-…");
+        hint(ui, &tr("drawer.freellm_key.hint"));
+        ui.add_space(6.0);
         ui.add_enabled_ui(can_save, |ui| {
             let mut on = self.state.settings.keys_plaintext;
             if ui.checkbox(&mut on, tr("drawer.plaintext.checkbox")).changed() {
@@ -610,6 +618,7 @@ impl CerberusApp {
         let (stored, undecryptable) = match slot {
             Slot::ApiKey => (self.state.key_stored, self.state.key_undecryptable),
             Slot::AdminKey => (self.state.admin_key_stored, self.state.admin_key_undecryptable),
+            Slot::FreeLlmKey => (self.state.freellm_key_stored, self.state.freellm_key_undecryptable),
         };
         let id = key_field_id(slot);
         let status_color = if undecryptable {

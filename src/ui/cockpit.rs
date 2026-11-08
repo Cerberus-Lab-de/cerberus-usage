@@ -46,6 +46,7 @@ fn mode_colors(tone: Tone) -> (Color32, Stroke, Color32) {
         Tone::Amber => (PANEL.lerp_to_gamma(AMBER, 0.10), Stroke::new(1.0, AMBER.gamma_multiply(0.7)), AMBER),
         Tone::AmberOutline => (PANEL, Stroke::new(1.5, AMBER), AMBER),
         Tone::Neutral => (PANEL, Stroke::new(1.0, NEUTRAL.gamma_multiply(0.6)), TEXT),
+        Tone::Cyan => (PANEL.lerp_to_gamma(CYAN, 0.10), Stroke::new(1.0, CYAN.gamma_multiply(0.6)), CYAN),
     }
 }
 

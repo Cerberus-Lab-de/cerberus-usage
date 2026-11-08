@@ -59,6 +59,7 @@ pub fn mode_display(started_by_app: Option<Mode>, running: bool) -> ModeDisplay 
     match started_by_app {
         Some(Mode::Max) => ModeDisplay::Max,
         Some(Mode::ApiKey) => ModeDisplay::ApiKey,
+        Some(Mode::FreeLlm) => ModeDisplay::FreeLlm,
         None => ModeDisplay::Unknown,
     }
 }
@@ -99,9 +100,13 @@ pub struct AppState {
     /// Content of the masked admin-key field; same rules as `key_input`.
     pub admin_key_input: String,
     pub admin_key_stored: Option<bool>,
+    /// Content of the masked FreeLLM key field.
+    pub freellm_key_input: String,
+    pub freellm_key_stored: Option<bool>,
     /// The stored key is in the settings file but cannot be decrypted here (other PC or user).
     pub key_undecryptable: bool,
     pub admin_key_undecryptable: bool,
+    pub freellm_key_undecryptable: bool,
     /// Last settings read from the file (for the cards and the lists in the settings panel).
     pub settings: Settings,
     pub settings_path: Option<PathBuf>,
@@ -140,8 +145,11 @@ impl AppState {
             key_stored: None,
             admin_key_input: String::new(),
             admin_key_stored: None,
+            freellm_key_input: String::new(),
+            freellm_key_stored: None,
             key_undecryptable: false,
             admin_key_undecryptable: false,
+            freellm_key_undecryptable: false,
             settings: Settings::default(),
             settings_path: None,
             baseline_input: String::new(),
@@ -175,6 +183,7 @@ impl AppState {
     pub fn refresh_keys(&mut self, store: &dyn SecretStore) {
         (self.key_stored, self.key_undecryptable) = key_check(store, Slot::ApiKey);
         (self.admin_key_stored, self.admin_key_undecryptable) = key_check(store, Slot::AdminKey);
+        (self.freellm_key_stored, self.freellm_key_undecryptable) = key_check(store, Slot::FreeLlmKey);
     }
 
     /// Shows `notice` until it is closed (or replaced). Only [`Self::apply_outcome`] sets a timer.
@@ -391,6 +400,7 @@ fn key_field_id(slot: Slot) -> egui::Id {
     match slot {
         Slot::ApiKey => egui::Id::unique("api-key-field"),
         Slot::AdminKey => egui::Id::unique("admin-key-field"),
+        Slot::FreeLlmKey => egui::Id::unique("freellm-key-field"),
     }
 }
 
@@ -407,6 +417,7 @@ fn key_label(slot: Slot) -> String {
     tr(match slot {
         Slot::ApiKey => "key.name.api",
         Slot::AdminKey => "key.name.admin",
+        Slot::FreeLlmKey => "key.name.freellm",
     })
 }
 
@@ -478,6 +489,7 @@ fn spawn_launch(mode: Mode, confirmed_close: bool, ctx: egui::Context) -> Receiv
             let key = match mode {
                 Mode::Max => Ok(None),
                 Mode::ApiKey => key_store(crate::settings::default_path().ok().as_deref()).get(Slot::ApiKey),
+                Mode::FreeLlm => key_store(crate::settings::default_path().ok().as_deref()).get(Slot::FreeLlmKey),
             };
             match key {
                 Ok(key) => {
@@ -804,6 +816,7 @@ impl CerberusApp {
         match slot {
             Slot::ApiKey => &mut self.state.key_input,
             Slot::AdminKey => &mut self.state.admin_key_input,
+            Slot::FreeLlmKey => &mut self.state.freellm_key_input,
         }
     }
 
@@ -1403,12 +1416,12 @@ mod tests {
             assert!(!s.refresh_keys_if_settings_error_changed(None, &store));
         }
         assert_eq!(store.0.get(), 0);
-        // The file breaks: one read of both slots, then quiet while the same problem stays.
+        // The file breaks: one read of all three slots, then quiet while the same problem stays.
         store.1.set(true);
         assert!(s.refresh_keys_if_settings_error_changed(Some("kaputt"), &store));
-        assert_eq!((s.key_stored, s.admin_key_stored), (None, None));
+        assert_eq!((s.key_stored, s.admin_key_stored, s.freellm_key_stored), (None, None, None));
         let reads = store.0.get();
-        assert_eq!(reads, 2);
+        assert_eq!(reads, 3);
         for _ in 0..5 {
             assert!(!s.refresh_keys_if_settings_error_changed(Some("kaputt"), &store));
         }
@@ -1416,8 +1429,8 @@ mod tests {
         // The file is repaired: the flags follow at once, without a restart.
         store.1.set(false);
         assert!(s.refresh_keys_if_settings_error_changed(None, &store));
-        assert_eq!((s.key_stored, s.admin_key_stored), (Some(true), Some(true)));
-        assert_eq!(store.0.get(), reads + 2);
+        assert_eq!((s.key_stored, s.admin_key_stored, s.freellm_key_stored), (Some(true), Some(true), Some(true)));
+        assert_eq!(store.0.get(), reads + 3);
     }
 
     #[test]

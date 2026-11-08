@@ -88,6 +88,7 @@ fn banner_colors(tone: Tone) -> (Color32, Stroke, Color32) {
         Tone::Amber => (AMBER, Stroke::new(1.0, AMBER), BG),
         Tone::AmberOutline => (PANEL.lerp_to_gamma(AMBER, 0.12), Stroke::new(1.0, AMBER), TEXT),
         Tone::Neutral | Tone::Green => (PANEL2, Stroke::new(1.0, CYAN_DARK), TEXT),
+        Tone::Cyan => (PANEL2, Stroke::new(1.0, CYAN_DARK), TEXT),
     }
 }
 

@@ -17,6 +17,8 @@ pub enum Slot {
     ApiKey,
     /// Admin key, used for the usage/cost analytics.
     AdminKey,
+    /// FreeLLM unified key, passed to Obsidian as ANTHROPIC_AUTH_TOKEN in FreeLlm mode.
+    FreeLlmKey,
 }
 
 impl Slot {
@@ -24,6 +26,7 @@ impl Slot {
         match self {
             Slot::ApiKey => "anthropic-api-key",
             Slot::AdminKey => "anthropic-admin-key",
+            Slot::FreeLlmKey => "freellm-key",
         }
     }
 }
@@ -148,6 +151,21 @@ pub fn validate_key(s: Slot, v: &str) -> Result<(), String> {
                 return Err(tr("secrets.key.admin_prefix"));
             }
         }
+        Slot::FreeLlmKey => {
+            // Accept any non-empty value without whitespace or control characters inside, after trimming
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err(tr("secrets.key.freellm_empty"));
+            }
+            if trimmed != v {
+                return Err(tr("secrets.key.freellm_whitespace"));
+            }
+            for c in trimmed.chars() {
+                if c.is_control() || c.is_whitespace() {
+                    return Err(tr("secrets.key.freellm_control"));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -158,11 +176,13 @@ mod tests {
 
     const FAKE_API: &str = "sk-ant-test-NICHTECHT-1234";
     const FAKE_ADMIN: &str = "sk-ant-admin01-NICHTECHT-1234";
+    const FAKE_FREELLM: &str = "freellm-test-key-1234";
 
     #[test]
     fn validate_accepts_well_formed_keys() {
         assert!(validate_key(Slot::ApiKey, FAKE_API).is_ok());
         assert!(validate_key(Slot::AdminKey, FAKE_ADMIN).is_ok());
+        assert!(validate_key(Slot::FreeLlmKey, FAKE_FREELLM).is_ok());
     }
 
     #[test]
@@ -181,6 +201,8 @@ mod tests {
         assert!(validate_key(Slot::ApiKey, " sk-ant-test-NICHTECHT").is_err());
         assert!(validate_key(Slot::AdminKey, "sk-ant-admin01-NICHT\tECHT").is_err());
         assert!(validate_key(Slot::ApiKey, "sk-ant-test-NICHTECHT\n").is_err());
+        assert!(validate_key(Slot::FreeLlmKey, " freellm-key").is_err());
+        assert!(validate_key(Slot::FreeLlmKey, "freellm-key ").is_err());
     }
 
     #[test]
@@ -193,6 +215,7 @@ mod tests {
             assert!(validate_key(Slot::ApiKey, bad).is_err(), "accepted {bad:?}");
         }
         assert!(validate_key(Slot::AdminKey, "sk-ant-admin01-NICHT\0ECHT").is_err());
+        assert!(validate_key(Slot::FreeLlmKey, "freellm\x00key").is_err());
     }
 
     #[test]
@@ -200,6 +223,7 @@ mod tests {
         assert!(validate_key(Slot::ApiKey, "").is_err());
         assert!(validate_key(Slot::ApiKey, "sk-ant-").is_err());
         assert!(validate_key(Slot::AdminKey, "sk-ant-admin01-").is_err());
+        assert!(validate_key(Slot::FreeLlmKey, "").is_err());
     }
 
     #[test]
@@ -210,6 +234,7 @@ mod tests {
             (Slot::AdminKey, FAKE_API),
             (Slot::ApiKey, "sk-ant-"),
             (Slot::ApiKey, "NICHTECHT-1234"),
+            (Slot::FreeLlmKey, "freellm-key NICHTECHT"),
         ];
         for (slot, value) in candidates {
             let msg = validate_key(slot, value).unwrap_err();

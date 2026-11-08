@@ -621,6 +621,7 @@ pub(crate) mod testing {
             Ok(match s {
                 Slot::AdminKey => self.admin.lock().unwrap().clone(),
                 Slot::ApiKey => None,
+                Slot::FreeLlmKey => None,
             })
         }
         fn set(&self, s: Slot, v: &str) -> Result<(), SecretError> {

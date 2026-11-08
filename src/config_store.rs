@@ -35,7 +35,7 @@ fn b64_encode(data: &[u8]) -> String {
 /// Strict standard base64 with padding; `None` on any irregularity.
 fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
@@ -86,6 +86,7 @@ fn slot_of(s: &mut Settings, slot: Slot) -> &mut Option<StoredKey> {
     match slot {
         Slot::ApiKey => &mut s.api_key,
         Slot::AdminKey => &mut s.admin_key,
+        Slot::FreeLlmKey => &mut s.freellm_key,
     }
 }
 
@@ -166,7 +167,11 @@ impl SecretStore for ConfigStore {
 pub fn set_plaintext(path: &Path, on: bool) -> Result<Settings, String> {
     update_settings(path, |current| {
         let mut next = current.clone();
-        for key in [&mut next.api_key, &mut next.admin_key] {
+        for key in [
+            &mut next.api_key,
+            &mut next.admin_key,
+            &mut next.freellm_key,
+        ] {
             if let Some(stored) = key.as_ref() {
                 let plain = decode(stored).map_err(|_| tr("config.switch.undecryptable"))?;
                 *key = Some(encode(&plain, on).map_err(|_| tr("config.switch.encrypt_failed"))?);
@@ -279,7 +284,7 @@ fn migrate_with(
     if settings::load(&config.path).1.is_some() {
         return result;
     }
-    for slot in [Slot::ApiKey, Slot::AdminKey] {
+    for slot in [Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey] {
         match migrate_slot(legacy, config, slot, &verify, &flush) {
             Move::Failed => result.not_moved.push(slot),
             Move::OldEntryLeft => result.old_entry_left.push(slot),
@@ -369,6 +374,7 @@ mod tests {
         match s {
             Slot::ApiKey => "api",
             Slot::AdminKey => "admin",
+            Slot::FreeLlmKey => "freellm",
         }
     }
 

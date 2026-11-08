@@ -70,6 +70,16 @@ pub struct Settings {
     pub keys_plaintext: bool,
     pub api_key: Option<StoredKey>,
     pub admin_key: Option<StoredKey>,
+    /// FreeLLM unified key (stored in keyring via Slot::FreeLlmKey).
+    pub freellm_key: Option<StoredKey>,
+    /// FreeLLM base URL; `None` uses the default.
+    pub freellm_url: Option<String>,
+    /// FreeLLM may open vaults that contain customer data. Default false.
+    pub freellm_allow_customer_vaults: bool,
+    /// Vault ids that do NOT contain customer data. Inverted so "unknown" = customer.
+    pub vaults_without_customer_data: Vec<String>,
+    /// The vault id last started (any mode), used for default ordering.
+    pub last_started_vault: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -90,6 +100,11 @@ impl Default for Settings {
             keys_plaintext: false,
             api_key: None,
             admin_key: None,
+            freellm_key: None,
+            freellm_url: None,
+            freellm_allow_customer_vaults: false,
+            vaults_without_customer_data: Vec::new(),
+            last_started_vault: None,
         }
     }
 }
@@ -184,6 +199,11 @@ mod tests {
             keys_plaintext: true,
             api_key: Some(StoredKey { form: KeyForm::Plain, value: "x".to_string() }),
             admin_key: None,
+            freellm_key: None,
+            freellm_url: None,
+            freellm_allow_customer_vaults: false,
+            vaults_without_customer_data: Vec::new(),
+            last_started_vault: None,
         };
         save(&path, &s).unwrap();
         assert_eq!(load(&path), (s, None));

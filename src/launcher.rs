@@ -18,6 +18,7 @@ use crate::paths::{DEFAULT_IMAGE_NAME, PathError, checked_image_name, is_safe_im
 pub enum Mode {
     Max,
     ApiKey,
+    FreeLlm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,7 @@ pub fn launch(
             Some(k) => Some(k),
             None => return LaunchOutcome::MissingKey,
         },
+        Mode::FreeLlm => None, // Key is set via ANTHROPIC_AUTH_TOKEN in child_env_ops
     };
 
     let running = match sys.obsidian_running(&image) {

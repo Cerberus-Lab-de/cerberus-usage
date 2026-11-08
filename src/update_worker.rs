@@ -103,7 +103,7 @@ pub fn spawn_update_checker(
             dir: default_update_dir(),
             initial_delay: START_DELAY,
             interval: CHECK_INTERVAL,
-            run_installer: Arc::new(|p| run_installer(p)),
+            run_installer: Arc::new(run_installer),
             launch_busy,
         },
         notify,
