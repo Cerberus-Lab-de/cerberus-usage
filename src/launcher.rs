@@ -32,6 +32,14 @@ pub struct LaunchSpec<'a> {
     pub vault: Option<&'a str>,
 }
 
+/// Shared by every `Debug` impl that must redact a credential: the print-format text for
+/// `key`, `Some(<redacted>)` or `None`, without ever printing the key itself. Used by both
+/// `LaunchSpec::fmt` and the test-only `RecordedSpec::fmt`, so the redaction discipline lives in
+/// exactly one place.
+fn redacted_key(has_key: bool) -> &'static str {
+    if has_key { "Some(<redacted>)" } else { "None" }
+}
+
 // Manual Debug: `key` is the API key or the FreeLLM auth token and must never show up in any
 // output. `base_url` and `vault` are not secret and print normally.
 impl std::fmt::Debug for LaunchSpec<'_> {
@@ -40,7 +48,7 @@ impl std::fmt::Debug for LaunchSpec<'_> {
             f,
             "LaunchSpec {{ mode: {:?}, key: {}, base_url: {:?}, vault: {:?} }}",
             self.mode,
-            if self.key.is_some() { "Some(<redacted>)" } else { "None" },
+            redacted_key(self.key.is_some()),
             self.base_url,
             self.vault,
         )
@@ -375,7 +383,7 @@ mod tests {
                 f,
                 "RecordedSpec {{ mode: {:?}, key: {}, base_url: {:?}, vault: {:?} }}",
                 self.mode,
-                if self.key.is_some() { "Some(<redacted>)" } else { "None" },
+                redacted_key(self.key.is_some()),
                 self.base_url,
                 self.vault,
             )
@@ -756,6 +764,14 @@ mod tests {
         assert!(!spec_text.contains("sk-test"), "{spec_text}");
         let ops_text = format!("{:?}", child_env_ops(&spec));
         assert!(!ops_text.contains("sk-test"), "{ops_text}");
+
+        // The test double's own recording must redact the key too: a future edit to
+        // `RecordedSpec`'s Debug impl (or swapping the manual one for a derive) must not
+        // silently start leaking it into test/debug output.
+        let sys = FakeSystem::new(true, 0);
+        sys.spawn(Path::new(r"C:\Obsidian\Obsidian.exe"), &spec).unwrap();
+        let recorded_text = format!("{:?}", sys.last_spec());
+        assert!(!recorded_text.contains("sk-test"), "{recorded_text}");
     }
 
     #[test]
