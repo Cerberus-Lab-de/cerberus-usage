@@ -135,6 +135,16 @@ pub fn outcome_message(mode: Mode, outcome: LaunchOutcome) -> Option<String> {
         }
         LaunchOutcome::ObsidianNotFound => Some(tr("format.outcome.not_found")),
         LaunchOutcome::ObsidianUnavailable(e) => Some(e.to_string()),
+        // TODO(Task 11/10): real FreeLLM/vault/close texts (`format.outcome.{freellm_not_running,
+        // freellm_url_invalid,vault_blocked,missing_freellm_key}`, `freellm.warning.*`,
+        // `vault.confirm.*`, a "closed" notice key). Minimal compile fix for now, same approach
+        // Task 4 used for `Mode::FreeLlm`: reuse an existing key, final texts come later.
+        // `NeedsCustomerConfirmation`, like `NeedsConfirmation`, is handled by a dialog, not a toast.
+        LaunchOutcome::FreeLlmNotRunning => Some(tr("format.outcome.not_found")),
+        LaunchOutcome::FreeLlmUrlInvalid => Some(tr("format.outcome.not_found")),
+        LaunchOutcome::VaultBlocked => Some(tr("format.outcome.not_found")),
+        LaunchOutcome::NeedsCustomerConfirmation => None,
+        LaunchOutcome::Closed => None,
     }
 }
 

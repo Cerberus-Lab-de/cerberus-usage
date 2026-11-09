@@ -23,7 +23,7 @@ use crate::update_worker::spawn_update_checker;
 use crate::cards::{BalanceCard, api_card, balance_card};
 use crate::format::{cost_note, format_time_by, outcome_message, pause_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
-use crate::launcher::{LaunchOutcome, Mode, System, WindowsSystem, launch, routing_env_names};
+use crate::launcher::{LaunchOutcome, LaunchRequest, Mode, System, WindowsSystem, launch, routing_env_names};
 use crate::paths::{Env, real_env, resolve_logs_root};
 use crate::paths_ui::PathsPanel;
 use crate::pricing::{PriceTable, format_usd};
@@ -494,7 +494,20 @@ fn spawn_launch(mode: Mode, confirmed_close: bool, ctx: egui::Context) -> Receiv
             match key {
                 Ok(key) => {
                     let sys = WindowsSystem { settings_path: crate::settings::default_path().ok() };
-                    LaunchMsg::Done(mode, launch(&sys, mode, key.as_deref(), confirmed_close))
+                    // TODO(Task 11): build LaunchRequest from real UI state (FreeLLM URL, chosen
+                    // vault, customer-data gate flags). Until then this mirrors the old
+                    // 4-argument call exactly: no FreeLLM, no vault.
+                    let req = LaunchRequest {
+                        mode,
+                        key: key.as_deref(),
+                        freellm_url: None,
+                        vault: None,
+                        vault_is_customer: false,
+                        allow_customer_vaults: false,
+                        confirmed_close,
+                        confirmed_customer_data: false,
+                    };
+                    LaunchMsg::Done(mode, launch(&sys, &req))
                 }
                 Err(e) => LaunchMsg::StoreError(e),
             }

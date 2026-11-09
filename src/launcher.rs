@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::freellm::{self, LocalUrl};
 use crate::paths::{DEFAULT_IMAGE_NAME, PathError, checked_image_name, is_safe_image, real_env, resolve_obsidian};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,58 @@ impl std::fmt::Debug for LaunchSpec<'_> {
     }
 }
 
+/// Everything one `launch` call needs, as decided by the UI: the mode and its credential, the raw
+/// (unvalidated) FreeLLM URL text, the vault to open, and the flags that drive the customer-data
+/// gate for FreeLLM. `launch` is the only place that turns these flags into a decision — the UI
+/// only ever passes them through unchanged.
+pub struct LaunchRequest<'a> {
+    pub mode: Mode,
+    pub key: Option<&'a str>,
+    /// Raw FreeLLM URL text, not yet validated. Only consulted when `mode` is `FreeLlm`.
+    pub freellm_url: Option<&'a str>,
+    pub vault: Option<&'a str>,
+    /// Whether `vault` is known to contain customer data (an unknown vault counts as `true`; see
+    /// `is_customer_for_launch`). Only consulted when `mode` is `FreeLlm`.
+    pub vault_is_customer: bool,
+    /// The user's global switch: may FreeLLM ever open a customer vault at all.
+    pub allow_customer_vaults: bool,
+    pub confirmed_close: bool,
+    /// Whether the user has already confirmed opening `vault` with FreeLLM for this launch.
+    pub confirmed_customer_data: bool,
+}
+
+// Manual Debug: `key` is the API key or the FreeLLM auth token and must never show up in any
+// output. Every other field is not secret and prints normally.
+impl std::fmt::Debug for LaunchRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "LaunchRequest {{ mode: {:?}, key: {}, freellm_url: {:?}, vault: {:?}, \
+             vault_is_customer: {:?}, allow_customer_vaults: {:?}, confirmed_close: {:?}, \
+             confirmed_customer_data: {:?} }}",
+            self.mode,
+            redacted_key(self.key.is_some()),
+            self.freellm_url,
+            self.vault,
+            self.vault_is_customer,
+            self.allow_customer_vaults,
+            self.confirmed_close,
+            self.confirmed_customer_data,
+        )
+    }
+}
+
+/// Whether launching `vault` with FreeLLM counts as touching customer data. Per the plan's
+/// Decisions section, an unknown vault (`None`, e.g. nothing resolved from `obsidian.json` yet)
+/// counts as customer data: nothing is known about it, so it is treated as the worst case, same
+/// as a vault explicitly marked as a customer vault.
+pub fn is_customer_for_launch(settings: &crate::settings::Settings, vault: Option<&str>) -> bool {
+    match vault {
+        None => true,
+        Some(path) => settings.vault_is_customer(path),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchOutcome {
     Started,
@@ -71,6 +124,18 @@ pub enum LaunchOutcome {
     /// The Obsidian executable could not be resolved from the settings or the automatic search.
     /// Nothing was closed or started.
     ObsidianUnavailable(PathError),
+    /// FreeLLM's local proxy did not answer the TCP preflight. Nothing was closed or started.
+    FreeLlmNotRunning,
+    /// The FreeLLM URL text does not parse as a local proxy address. Nothing was closed or started.
+    FreeLlmUrlInvalid,
+    /// FreeLLM would open a vault with customer data and the user has not switched that on.
+    /// Nothing was closed or started.
+    VaultBlocked,
+    /// FreeLLM would open a vault with customer data; the switch is on but this specific launch
+    /// has not been confirmed yet. Nothing was closed or started.
+    NeedsCustomerConfirmation,
+    /// `close_obsidian` confirmed Obsidian is no longer running (or was never running).
+    Closed,
 }
 
 /// OS access, abstracted so the launch logic is testable without touching real processes.
@@ -86,17 +151,39 @@ pub trait System {
     /// Finds the Obsidian executable from the current settings (called at every launch).
     fn resolve_obsidian(&self) -> Result<PathBuf, PathError>;
     fn sleep(&self, d: Duration);
+    /// TCP preflight for the FreeLLM proxy at `url`. Real impl: `freellm::preflight(url, 1 s)`.
+    fn tcp_reachable(&self, url: &LocalUrl) -> bool;
 }
 
 const CLOSE_POLLS: u32 = 20;
 const CLOSE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-pub fn launch(
-    sys: &dyn System,
-    mode: Mode,
-    key: Option<&str>,
-    confirmed_close: bool,
-) -> LaunchOutcome {
+/// Requests a polite close and polls until Obsidian is confirmed gone, or the poll budget runs
+/// out. `Ok(())` once `obsidian_running` answers `Ok(false)`; `Err(CloseTimedOut)` if the budget
+/// is exhausted first. An unknown answer (`Err`) during the wait counts as "still running" (same
+/// rule as everywhere else: unknown must never be treated as "not running"), so it can only ever
+/// end in a timeout here, never in a silent "closed". Shared by `launch` and `close_obsidian` so
+/// the poll loop exists exactly once.
+fn request_close_and_wait(sys: &dyn System, image: &str) -> Result<(), LaunchOutcome> {
+    sys.request_close(image);
+    for _ in 0..CLOSE_POLLS {
+        sys.sleep(CLOSE_POLL_INTERVAL);
+        if matches!(sys.obsidian_running(image), Ok(false)) {
+            return Ok(());
+        }
+    }
+    Err(LaunchOutcome::CloseTimedOut)
+}
+
+/// Decides and runs a launch. `launch` is the only place that turns `req`'s flags into a
+/// decision; everything else only ever passes them through.
+///
+/// Order for FreeLlm, all before anything is closed: resolve the exe, key present (`MissingKey`),
+/// URL parse (`FreeLlmUrlInvalid`), the customer-data gate (`VaultBlocked` /
+/// `NeedsCustomerConfirmation`), the TCP preflight (`FreeLlmNotRunning`) — only then the existing
+/// running check, close and spawn. Every one of those checks can fail without Obsidian ever being
+/// asked to close.
+pub fn launch(sys: &dyn System, req: &LaunchRequest) -> LaunchOutcome {
     // Resolve first: an unusable setting must never lead to closing a running Obsidian.
     let exe = match sys.resolve_obsidian() {
         Ok(exe) => exe,
@@ -106,14 +193,40 @@ pub fn launch(
         Ok(n) => n,
         Err(e) => return LaunchOutcome::ObsidianUnavailable(e),
     };
-    // Resolve the key first so a missing key never leads to closing Obsidian.
-    let api_key = match mode {
+    // Resolve the key first so a missing key never leads to closing Obsidian. `MissingKey` is
+    // reused here for a missing FreeLLM auth token.
+    let resolved_key = match req.mode {
         Mode::Max => None,
-        Mode::ApiKey => match key.filter(|k| !k.is_empty()) {
+        Mode::ApiKey | Mode::FreeLlm => match req.key.filter(|k| !k.is_empty()) {
             Some(k) => Some(k),
             None => return LaunchOutcome::MissingKey,
         },
-        Mode::FreeLlm => None, // Key is set via ANTHROPIC_AUTH_TOKEN in child_env_ops
+    };
+
+    // FreeLlm-only checks: URL parse, customer-data gate, TCP preflight. None of these ever
+    // touches a running Obsidian; `canonical_url` is kept alive for the `spawn` call below.
+    let canonical_url = if req.mode == Mode::FreeLlm {
+        let url = match freellm::parse_local_url(req.freellm_url.unwrap_or("")) {
+            Ok(u) => u,
+            Err(_) => return LaunchOutcome::FreeLlmUrlInvalid,
+        };
+
+        if req.vault_is_customer {
+            if !req.allow_customer_vaults {
+                return LaunchOutcome::VaultBlocked;
+            }
+            if !req.confirmed_customer_data {
+                return LaunchOutcome::NeedsCustomerConfirmation;
+            }
+        }
+
+        if !sys.tcp_reachable(&url) {
+            return LaunchOutcome::FreeLlmNotRunning;
+        }
+
+        Some(url.to_base_url())
+    } else {
+        None
     };
 
     let running = match sys.obsidian_running(&image) {
@@ -121,30 +234,42 @@ pub fn launch(
         Err(_) => return LaunchOutcome::ProcessCheckFailed,
     };
     if running {
-        if !confirmed_close {
+        if !req.confirmed_close {
             return LaunchOutcome::NeedsConfirmation;
         }
-        sys.request_close(&image);
-        let mut closed = false;
-        for _ in 0..CLOSE_POLLS {
-            sys.sleep(CLOSE_POLL_INTERVAL);
-            // An unknown answer counts as "still running", so it ends in the timeout, not in a start.
-            if matches!(sys.obsidian_running(&image), Ok(false)) {
-                closed = true;
-                break;
-            }
-        }
-        if !closed {
-            return LaunchOutcome::CloseTimedOut;
+        if let Err(outcome) = request_close_and_wait(sys, &image) {
+            return outcome;
         }
     }
 
-    // `base_url` and `vault` stay `None` here: this 4-argument `launch` has no parameter to carry
-    // either yet (base_url only ever applies to FreeLlm; the vault argument is Task 6's job).
-    let spec = LaunchSpec { mode, key: api_key, base_url: None, vault: None };
+    let spec = LaunchSpec { mode: req.mode, key: resolved_key, base_url: canonical_url.as_deref(), vault: req.vault };
     match sys.spawn(&exe, &spec) {
         Ok(()) => LaunchOutcome::Started,
         Err(_) => LaunchOutcome::ObsidianNotFound,
+    }
+}
+
+/// Closes Obsidian (if it is running) without starting anything. Unlike `launch`, this never asks
+/// for confirmation: the caller (a dedicated "close" action in the UI) already has it.
+pub fn close_obsidian(sys: &dyn System) -> LaunchOutcome {
+    let exe = match sys.resolve_obsidian() {
+        Ok(exe) => exe,
+        Err(e) => return LaunchOutcome::ObsidianUnavailable(e),
+    };
+    let image = match checked_image_name(&exe) {
+        Ok(n) => n,
+        Err(e) => return LaunchOutcome::ObsidianUnavailable(e),
+    };
+    let running = match sys.obsidian_running(&image) {
+        Ok(r) => r,
+        Err(_) => return LaunchOutcome::ProcessCheckFailed,
+    };
+    if !running {
+        return LaunchOutcome::Closed;
+    }
+    match request_close_and_wait(sys, &image) {
+        Ok(()) => LaunchOutcome::Closed,
+        Err(outcome) => outcome,
     }
 }
 
@@ -258,12 +383,6 @@ impl WindowsSystem {
     }
 }
 
-/// Stand-in for the real vault-URI encoder.
-// TODO(Task 6): replace with vaults::build_obsidian_uri.
-fn stub_vault_arg(vault: &str) -> String {
-    vault.to_string()
-}
-
 /// The command that starts Obsidian: environment changes on the child only (this process's
 /// environment stays untouched), and the working directory is Obsidian's own folder, so the child
 /// does not hold our install folder (`{app}` after a self-update) open. When `spec.vault` is
@@ -286,7 +405,7 @@ fn obsidian_command(exe: &Path, spec: &LaunchSpec) -> Command {
         cmd.current_dir(dir);
     }
     if let Some(vault) = spec.vault {
-        cmd.arg(stub_vault_arg(vault));
+        cmd.arg(crate::vaults::build_obsidian_uri(Path::new(vault)));
     }
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
@@ -360,6 +479,10 @@ impl System for WindowsSystem {
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
     }
+
+    fn tcp_reachable(&self, url: &LocalUrl) -> bool {
+        freellm::preflight(url, Duration::from_secs(1))
+    }
 }
 
 #[cfg(test)]
@@ -404,6 +527,9 @@ mod tests {
         running_polls: Cell<u32>,
         calls: RefCell<Vec<String>>,
         slept: Cell<u32>,
+        /// What `tcp_reachable` answers. Defaults to `true` (FreeLLM proxy running) so tests that
+        /// are not about the preflight itself do not have to set it.
+        reachable: Cell<bool>,
     }
 
     impl FakeSystem {
@@ -422,6 +548,7 @@ mod tests {
                 running_polls: Cell::new(running_polls),
                 calls: RefCell::new(Vec::new()),
                 slept: Cell::new(0),
+                reachable: Cell::new(true),
             }
         }
         fn calls(&self) -> Vec<String> {
@@ -476,21 +603,42 @@ mod tests {
         fn sleep(&self, _d: Duration) {
             self.slept.set(self.slept.get() + 1);
         }
+        fn tcp_reachable(&self, _url: &LocalUrl) -> bool {
+            self.calls.borrow_mut().push("tcp_reachable".to_string());
+            self.reachable.get()
+        }
     }
 
     const FAKE_KEY: &str = "sk-ant-test-NICHTECHT-1234";
+    const FAKE_FREELLM_KEY: &str = "freellm-key-test-NICHTECHT-1234";
+
+    /// Builds a `LaunchRequest` for the pre-existing Max/ApiKey tests: no FreeLLM, no vault.
+    /// Mirrors the minimal shim at the `ui/mod.rs` call site (Task 11 replaces that shim with
+    /// real UI state; this helper only exists to keep these older tests readable).
+    fn plain_req(mode: Mode, key: Option<&str>, confirmed_close: bool) -> LaunchRequest<'_> {
+        LaunchRequest {
+            mode,
+            key,
+            freellm_url: None,
+            vault: None,
+            vault_is_customer: false,
+            allow_customer_vaults: false,
+            confirmed_close,
+            confirmed_customer_data: false,
+        }
+    }
 
     #[test]
     fn not_running_spawns_directly() {
         let sys = FakeSystem::new(true, 0);
-        assert_eq!(launch(&sys, Mode::Max, None, false), LaunchOutcome::Started);
+        assert_eq!(launch(&sys, &plain_req(Mode::Max, None, false)), LaunchOutcome::Started);
         assert_eq!(sys.calls(), vec!["spawn"]);
     }
 
     #[test]
     fn running_without_confirmation_does_not_close_or_spawn() {
         let sys = FakeSystem::new(true, u32::MAX);
-        let out = launch(&sys, Mode::Max, None, false);
+        let out = launch(&sys, &plain_req(Mode::Max, None, false));
         assert_eq!(out, LaunchOutcome::NeedsConfirmation);
         assert_eq!(sys.count("close"), 0);
         assert_eq!(sys.count("spawn"), 0);
@@ -500,7 +648,7 @@ mod tests {
     fn confirmed_closes_then_spawns() {
         // Running at the first check, still running after the close request once, then gone.
         let sys = FakeSystem::new(true, 3);
-        let out = launch(&sys, Mode::Max, None, true);
+        let out = launch(&sys, &plain_req(Mode::Max, None, true));
         assert_eq!(out, LaunchOutcome::Started);
         assert_eq!(sys.calls(), vec!["close", "spawn"]);
         assert!(sys.slept.get() >= 1);
@@ -509,7 +657,7 @@ mod tests {
     #[test]
     fn close_timeout_never_spawns() {
         let sys = FakeSystem::new(true, u32::MAX);
-        let out = launch(&sys, Mode::Max, None, true);
+        let out = launch(&sys, &plain_req(Mode::Max, None, true));
         assert_eq!(out, LaunchOutcome::CloseTimedOut);
         assert_eq!(sys.count("close"), 1);
         assert_eq!(sys.count("spawn"), 0);
@@ -519,22 +667,22 @@ mod tests {
     #[test]
     fn apikey_mode_without_key_is_missing_key() {
         let sys = FakeSystem::new(true, 0);
-        assert_eq!(launch(&sys, Mode::ApiKey, None, false), LaunchOutcome::MissingKey);
-        assert_eq!(launch(&sys, Mode::ApiKey, Some(""), false), LaunchOutcome::MissingKey);
+        assert_eq!(launch(&sys, &plain_req(Mode::ApiKey, None, false)), LaunchOutcome::MissingKey);
+        assert_eq!(launch(&sys, &plain_req(Mode::ApiKey, Some(""), false)), LaunchOutcome::MissingKey);
         assert!(sys.calls().is_empty());
     }
 
     #[test]
     fn missing_key_never_closes_running_obsidian() {
         let sys = FakeSystem::new(true, u32::MAX);
-        assert_eq!(launch(&sys, Mode::ApiKey, None, true), LaunchOutcome::MissingKey);
+        assert_eq!(launch(&sys, &plain_req(Mode::ApiKey, None, true)), LaunchOutcome::MissingKey);
         assert!(sys.calls().is_empty());
     }
 
     #[test]
     fn max_mode_spawns_without_key_even_if_key_given() {
         let sys = FakeSystem::new(true, 0);
-        let out = launch(&sys, Mode::Max, Some(FAKE_KEY), false);
+        let out = launch(&sys, &plain_req(Mode::Max, Some(FAKE_KEY), false));
         assert_eq!(out, LaunchOutcome::Started);
         assert_eq!(sys.calls(), vec!["spawn"]);
         assert_eq!(sys.last_spec().mode, Mode::Max);
@@ -544,7 +692,7 @@ mod tests {
     #[test]
     fn apikey_mode_passes_key_to_spawn() {
         let sys = FakeSystem::new(true, 0);
-        let out = launch(&sys, Mode::ApiKey, Some(FAKE_KEY), false);
+        let out = launch(&sys, &plain_req(Mode::ApiKey, Some(FAKE_KEY), false));
         assert_eq!(out, LaunchOutcome::Started);
         assert_eq!(sys.calls(), vec!["spawn"]);
         assert_eq!(sys.last_spec().mode, Mode::ApiKey);
@@ -552,10 +700,237 @@ mod tests {
     }
 
     #[test]
+    fn freellm_not_running_starts_and_closes_nothing() {
+        // Obsidian is (and stays) "running" and the user already confirmed closing it, but the
+        // FreeLLM proxy itself is not reachable: launch must fail before ever touching Obsidian.
+        let sys = FakeSystem::new(true, u32::MAX);
+        sys.reachable.set(false);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            freellm_url: Some("http://127.0.0.1:31415"),
+            vault: None,
+            vault_is_customer: false,
+            allow_customer_vaults: true,
+            confirmed_close: true,
+            confirmed_customer_data: true,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::FreeLlmNotRunning);
+        assert_eq!(sys.count("spawn"), 0);
+        assert_eq!(sys.count("close"), 0);
+    }
+
+    #[test]
+    fn freellm_missing_key_is_missing_key_before_preflight() {
+        let sys = FakeSystem::new(true, 0);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: None,
+            freellm_url: Some("http://127.0.0.1:31415"),
+            vault: None,
+            vault_is_customer: false,
+            allow_customer_vaults: true,
+            confirmed_close: true,
+            confirmed_customer_data: true,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::MissingKey);
+        assert_eq!(sys.count("tcp_reachable"), 0, "preflight must not run before the key check");
+        assert!(sys.calls().is_empty());
+    }
+
+    #[test]
+    fn freellm_rejects_foreign_url_even_if_ui_let_it_through() {
+        let sys = FakeSystem::new(true, 0);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            freellm_url: Some("http://evil.test"),
+            vault: None,
+            vault_is_customer: false,
+            allow_customer_vaults: true,
+            confirmed_close: true,
+            confirmed_customer_data: true,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::FreeLlmUrlInvalid);
+        assert_eq!(sys.count("spawn"), 0);
+        assert_eq!(sys.count("tcp_reachable"), 0, "an invalid URL must never reach the preflight");
+    }
+
+    #[test]
+    fn customer_vault_blocked_when_switch_off() {
+        let sys = FakeSystem::new(true, 0);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            freellm_url: Some("http://127.0.0.1:31415"),
+            vault: Some(r"C:\Vaults\Customer"),
+            vault_is_customer: true,
+            allow_customer_vaults: false,
+            confirmed_close: true,
+            // Irrelevant here: the switch being off blocks regardless of a per-launch confirmation.
+            confirmed_customer_data: true,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::VaultBlocked);
+        assert_eq!(sys.count("spawn"), 0);
+        assert_eq!(sys.count("close"), 0);
+        assert_eq!(sys.count("tcp_reachable"), 0);
+    }
+
+    #[test]
+    fn customer_vault_needs_confirmation_when_switch_on() {
+        let sys = FakeSystem::new(true, 0);
+        let mut req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            freellm_url: Some("http://127.0.0.1:31415"),
+            vault: Some(r"C:\Vaults\Customer"),
+            vault_is_customer: true,
+            allow_customer_vaults: true,
+            confirmed_close: true,
+            confirmed_customer_data: false,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::NeedsCustomerConfirmation);
+        assert_eq!(sys.count("spawn"), 0);
+
+        req.confirmed_customer_data = true;
+        assert_eq!(launch(&sys, &req), LaunchOutcome::Started);
+        assert_eq!(sys.count("spawn"), 1);
+    }
+
+    #[test]
+    fn is_customer_for_launch_defers_known_vaults_to_settings() {
+        let mut settings = crate::settings::Settings::default();
+        let path = r"C:\Vaults\NonCustomer";
+        settings.set_vault_customer(path, false);
+        assert!(!is_customer_for_launch(&settings, Some(path)), "listed as non-customer");
+        assert!(is_customer_for_launch(&settings, Some(r"C:\Vaults\Other")), "unlisted path is customer");
+        assert!(is_customer_for_launch(&settings, None), "no vault at all is customer");
+    }
+
+    #[test]
+    fn unknown_vault_blocks_freellm_like_a_customer_vault() {
+        let settings = crate::settings::Settings::default();
+        let vault_is_customer = is_customer_for_launch(&settings, None);
+        assert!(vault_is_customer, "an unknown vault must count as customer data");
+
+        let sys = FakeSystem::new(true, 0);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            freellm_url: Some("http://127.0.0.1:31415"),
+            vault: None,
+            vault_is_customer,
+            allow_customer_vaults: false,
+            confirmed_close: true,
+            confirmed_customer_data: true,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::VaultBlocked);
+        assert_eq!(sys.count("spawn"), 0);
+    }
+
+    #[test]
+    fn non_customer_vault_starts() {
+        let sys = FakeSystem::new(true, 0);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            freellm_url: Some("http://127.0.0.1:31415"),
+            vault: Some(r"C:\Vaults\NonCustomer"),
+            vault_is_customer: false,
+            allow_customer_vaults: false,
+            confirmed_close: true,
+            confirmed_customer_data: false,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::Started);
+        assert_eq!(sys.count("spawn"), 1);
+    }
+
+    #[test]
+    fn max_and_api_key_ignore_the_customer_flag() {
+        // A customer vault with the switch off would block FreeLlm, but Max/ApiKey never consult
+        // the gate at all: the flag only ever matters for FreeLlm.
+        for mode in [Mode::Max, Mode::ApiKey] {
+            let sys = FakeSystem::new(true, 0);
+            let req = LaunchRequest {
+                mode,
+                key: if mode == Mode::ApiKey { Some(FAKE_KEY) } else { None },
+                freellm_url: None,
+                vault: Some(r"C:\Vaults\Customer"),
+                vault_is_customer: true,
+                allow_customer_vaults: false,
+                confirmed_close: true,
+                confirmed_customer_data: false,
+            };
+            assert_eq!(launch(&sys, &req), LaunchOutcome::Started, "{mode:?}");
+            assert_eq!(sys.count("spawn"), 1, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn spawn_receives_vault_mode_and_url() {
+        let sys = FakeSystem::new(true, 0);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            // Trailing slash: `spawn` must receive the *canonical* base URL, without it.
+            freellm_url: Some("http://localhost:31415/"),
+            vault: Some(r"C:\Vaults\Mine"),
+            vault_is_customer: false,
+            allow_customer_vaults: false,
+            confirmed_close: false,
+            confirmed_customer_data: false,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::Started);
+        let spec = sys.last_spec();
+        assert_eq!(spec.mode, Mode::FreeLlm);
+        assert_eq!(spec.vault, Some(r"C:\Vaults\Mine".to_string()));
+        assert_eq!(spec.base_url, Some("http://localhost:31415".to_string()));
+    }
+
+    #[test]
+    fn running_obsidian_still_needs_confirmation_for_freellm() {
+        // All FreeLlm-only pre-checks pass (key, URL, gate, preflight); only the existing
+        // running-Obsidian check is left, and it must behave exactly as before.
+        let sys = FakeSystem::new(true, u32::MAX);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            freellm_url: Some("http://127.0.0.1:31415"),
+            vault: None,
+            vault_is_customer: false,
+            allow_customer_vaults: false,
+            confirmed_close: false,
+            confirmed_customer_data: false,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::NeedsConfirmation);
+        assert_eq!(sys.count("close"), 0);
+        assert_eq!(sys.count("spawn"), 0);
+    }
+
+    #[test]
+    fn close_obsidian_closes_and_times_out_like_launch() {
+        // Running once, then gone: closes successfully with exactly one close request.
+        let sys = FakeSystem::new(true, 1);
+        assert_eq!(close_obsidian(&sys), LaunchOutcome::Closed);
+        assert_eq!(sys.calls(), vec!["close"]);
+
+        // Never gone: times out with the same poll budget `launch` uses.
+        let sys = FakeSystem::new(true, u32::MAX);
+        assert_eq!(close_obsidian(&sys), LaunchOutcome::CloseTimedOut);
+        assert_eq!(sys.count("close"), 1);
+        assert_eq!(sys.slept.get(), 20);
+
+        // Not running at all: nothing to close, no close request sent.
+        let sys = FakeSystem::new(true, 0);
+        assert_eq!(close_obsidian(&sys), LaunchOutcome::Closed);
+        assert_eq!(sys.calls(), Vec::<String>::new());
+    }
+
+    #[test]
     fn missing_exe_reports_not_found() {
         let sys = FakeSystem::new(false, 0);
         assert!(matches!(
-            launch(&sys, Mode::Max, None, true),
+            launch(&sys, &plain_req(Mode::Max, None, true)),
             LaunchOutcome::ObsidianUnavailable(PathError::ObsidianNotFound { .. })
         ));
         assert!(sys.calls().is_empty());
@@ -565,7 +940,7 @@ mod tests {
     fn unresolved_obsidian_is_reported_before_anything_is_closed() {
         let mut sys = FakeSystem::new(true, u32::MAX);
         sys.resolve = Err(PathError::ConfiguredMissing(PathBuf::from(r"D:\gone\Obsidian.exe")));
-        let out = launch(&sys, Mode::Max, None, true);
+        let out = launch(&sys, &plain_req(Mode::Max, None, true));
         assert_eq!(out, LaunchOutcome::ObsidianUnavailable(PathError::ConfiguredMissing(PathBuf::from(r"D:\gone\Obsidian.exe"))));
         assert!(sys.calls().is_empty(), "nothing may be closed or started: {:?}", sys.calls());
     }
@@ -574,14 +949,14 @@ mod tests {
     fn unreadable_settings_and_unsafe_names_never_close_or_spawn() {
         let mut sys = FakeSystem::new(true, u32::MAX);
         sys.resolve = Err(PathError::SettingsUnreadable(PathBuf::from(r"C:\d\settings.json")));
-        let out = launch(&sys, Mode::Max, None, true);
+        let out = launch(&sys, &plain_req(Mode::Max, None, true));
         assert!(matches!(out, LaunchOutcome::ObsidianUnavailable(PathError::SettingsUnreadable(_))));
         assert!(sys.calls().is_empty() && sys.images.borrow().is_empty());
 
         // A resolved path whose file name is a wildcard never reaches tasklist/taskkill.
         let mut sys = FakeSystem::new(true, u32::MAX);
         sys.resolve = Ok(PathBuf::from(r"C:\Tools\*.exe"));
-        let out = launch(&sys, Mode::Max, None, true);
+        let out = launch(&sys, &plain_req(Mode::Max, None, true));
         assert!(matches!(out, LaunchOutcome::ObsidianUnavailable(PathError::UnsafeImageName(_))));
         assert!(sys.calls().is_empty() && sys.images.borrow().is_empty() && sys.spawned.borrow().is_empty());
     }
@@ -608,7 +983,7 @@ mod tests {
     fn renamed_exe_is_used_for_close_and_detection() {
         let mut sys = FakeSystem::new(true, 2);
         sys.resolve = Ok(PathBuf::from(r"C:\Tools\MyObs.exe"));
-        assert_eq!(launch(&sys, Mode::Max, None, true), LaunchOutcome::Started);
+        assert_eq!(launch(&sys, &plain_req(Mode::Max, None, true)), LaunchOutcome::Started);
         assert_eq!(sys.calls(), vec!["close", "spawn"]);
         assert!(sys.images.borrow().iter().all(|i| i == "MyObs.exe"), "{:?}", sys.images.borrow());
         assert_eq!(*sys.spawned.borrow(), vec![PathBuf::from(r"C:\Tools\MyObs.exe")]);
@@ -656,8 +1031,8 @@ mod tests {
         let sys = FakeSystem::new(true, 0);
         sys.fail_check.set(true);
         for confirmed in [false, true] {
-            assert_eq!(launch(&sys, Mode::Max, None, confirmed), LaunchOutcome::ProcessCheckFailed);
-            assert_eq!(launch(&sys, Mode::ApiKey, Some(FAKE_KEY), confirmed), LaunchOutcome::ProcessCheckFailed);
+            assert_eq!(launch(&sys, &plain_req(Mode::Max, None, confirmed)), LaunchOutcome::ProcessCheckFailed);
+            assert_eq!(launch(&sys, &plain_req(Mode::ApiKey, Some(FAKE_KEY), confirmed)), LaunchOutcome::ProcessCheckFailed);
         }
         assert!(sys.calls().is_empty(), "{:?}", sys.calls());
     }
@@ -668,7 +1043,7 @@ mod tests {
         let sys = FakeSystem::new(true, u32::MAX);
         sys.fail_check.set(true);
         sys.fail_after.set(1);
-        assert_eq!(launch(&sys, Mode::Max, None, true), LaunchOutcome::CloseTimedOut);
+        assert_eq!(launch(&sys, &plain_req(Mode::Max, None, true)), LaunchOutcome::CloseTimedOut);
         assert_eq!(sys.count("close"), 1);
         assert_eq!(sys.count("spawn"), 0);
         assert_eq!(sys.slept.get(), 20);
@@ -814,11 +1189,15 @@ mod tests {
     }
 
     #[test]
-    fn vault_arg_is_added_once_when_present() {
-        let spec = LaunchSpec { mode: Mode::Max, key: None, base_url: None, vault: Some("MyVault") };
+    fn vault_arg_is_added_once_when_present_using_the_real_encoder() {
+        // Encoding details (percent-escaping, slashes, …) are covered by vaults.rs's own
+        // `build_obsidian_uri_*` tests. This test only guards the call site: the vault path
+        // must actually go through `vaults::build_obsidian_uri`, not some stand-in.
+        let spec = LaunchSpec { mode: Mode::Max, key: None, base_url: None, vault: Some(r"C:\My Vault") };
         let cmd = obsidian_command(Path::new(r"C:\Apps\Obsidian.exe"), &spec);
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, vec![std::ffi::OsStr::new(&stub_vault_arg("MyVault"))]);
+        let expected = crate::vaults::build_obsidian_uri(Path::new(r"C:\My Vault"));
+        assert_eq!(args, vec![std::ffi::OsStr::new(&expected)]);
     }
 
     #[test]
