@@ -136,6 +136,20 @@ pub fn build_obsidian_uri(vault_path: &Path) -> String {
     format!("obsidian://open?path={}", encoded)
 }
 
+/// Compares two path strings for equality without touching the filesystem.
+/// Case-insensitive, `/` and `\` are treated as equivalent, and trailing
+/// separators are ignored. Pure string comparison: no `std::fs`, no
+/// `Path::canonicalize`, because the paths may come from `obsidian.json`
+/// and may not exist on disk yet.
+pub fn same_path(a: &str, b: &str) -> bool {
+    fn normalize(s: &str) -> String {
+        let unified = s.replace('/', "\\");
+        let trimmed = unified.trim_end_matches('\\');
+        trimmed.to_lowercase()
+    }
+    normalize(a) == normalize(b)
+}
+
 /// Checks if a vault path looks like a root folder (not a file inside it).
 /// Heuristic: no extension, or directory exists.
 pub fn is_vault_root(path: &Path) -> bool {
@@ -279,5 +293,36 @@ mod tests {
         assert!(uri.contains("%20")); // space
         assert!(uri.contains("%26")); // &
         assert!(uri.contains("%23")); // #
+    }
+
+    #[test]
+    fn identical_paths_are_the_same() {
+        assert!(same_path(r"C:\Vaults\Alpha", r"C:\Vaults\Alpha"));
+    }
+
+    #[test]
+    fn differing_case_is_still_the_same_path() {
+        assert!(same_path(r"C:\Vaults\Alpha", r"c:\vaults\alpha"));
+    }
+
+    #[test]
+    fn forward_and_backward_slashes_are_equivalent() {
+        assert!(same_path("C:/Vaults/Alpha", r"C:\Vaults\Alpha"));
+    }
+
+    #[test]
+    fn trailing_separator_is_ignored_in_either_direction() {
+        assert!(same_path(r"C:\Vaults\Alpha\", r"C:\Vaults\Alpha"));
+        assert!(same_path(r"C:\Vaults\Alpha", r"C:\Vaults\Alpha\"));
+    }
+
+    #[test]
+    fn genuinely_different_paths_are_not_the_same() {
+        assert!(!same_path(r"C:\Vaults\Alpha", r"C:\Vaults\Beta"));
+    }
+
+    #[test]
+    fn case_and_trailing_separator_differences_combine() {
+        assert!(same_path(r"C:\Vaults\Alpha\", "c:/vaults/alpha"));
     }
 }
