@@ -158,6 +158,14 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_cleanup_deletes_all_three_slots() {
+        let store = FakeStore::default();
+        let problems = uninstall_cleanup(&store, None, None);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(*store.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey]);
+    }
+
+    #[test]
     fn cleanup_removes_keys_and_both_data_dirs() {
         let tmp = tempfile::tempdir().unwrap();
         let config = app_with_exe(tmp.path());

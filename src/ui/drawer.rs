@@ -742,6 +742,13 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn drawer_slot_note_maps_every_slot() {
+        assert_eq!(slot_note(Slot::ApiKey), NoteKey::ApiKey);
+        assert_eq!(slot_note(Slot::AdminKey), NoteKey::AdminKey);
+        assert_eq!(slot_note(Slot::FreeLlmKey), NoteKey::FreeLlmKey);
+    }
+
+    #[test]
     fn footer_names_the_config_not_the_credential_store() {
         let p = PathBuf::from(r"C:\Users\x\AppData\Local\CerberusUsage\settings.json");
         let text = footer_text(Some(&p), false);

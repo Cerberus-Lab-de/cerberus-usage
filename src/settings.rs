@@ -109,6 +109,27 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Whether the vault at `path` is treated as containing customer data. The list names
+    /// vaults *without* customer data, so an unknown path counts as a customer vault.
+    pub fn vault_is_customer(&self, path: &str) -> bool {
+        !self.vaults_without_customer_data.iter().any(|p| crate::vaults::same_path(p, path))
+    }
+
+    /// Marks the vault at `path` as containing customer data (or not), keeping each path in the
+    /// list at most once.
+    pub fn set_vault_customer(&mut self, path: &str, customer: bool) {
+        let listed = self.vaults_without_customer_data.iter().any(|p| crate::vaults::same_path(p, path));
+        if customer {
+            if listed {
+                self.vaults_without_customer_data.retain(|p| !crate::vaults::same_path(p, path));
+            }
+        } else if !listed {
+            self.vaults_without_customer_data.push(path.to_string());
+        }
+    }
+}
+
 /// `settings.json` in the data folder (`crate::data_dir::data_dir`). Errors when there is no data
 /// folder at all (no app folder and no `LOCALAPPDATA`): there is deliberately no fallback to a
 /// relative or temporary path.
@@ -221,6 +242,62 @@ mod tests {
         assert!(empty.check_updates && Settings::default().check_updates);
         let off: Settings = serde_json::from_str(r#"{"check_updates": false}"#).unwrap();
         assert!(!off.check_updates);
+    }
+
+    #[test]
+    fn old_settings_without_new_fields_load_with_defaults() {
+        // The 1.1.1 file shape: keys and paths exist, but none of the FreeLLM/vault fields yet.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"baseline": null, "topups": [], "monthly_budget_nano": 7, "low_balance_nano": null,
+                "obsidian_path": null, "logs_root": null, "check_updates": true, "language": "de",
+                "keys_plaintext": false, "api_key": null, "admin_key": null}"#,
+        )
+        .unwrap();
+        let (s, err) = load(&path);
+        assert!(err.is_none());
+        assert!(s.freellm_key.is_none());
+        assert_eq!(s.freellm_url, None);
+        assert!(!s.freellm_allow_customer_vaults);
+        assert!(s.vaults_without_customer_data.is_empty());
+        assert_eq!(s.last_started_vault, None);
+    }
+
+    #[test]
+    fn debug_output_never_contains_freellm_key() {
+        let s = Settings {
+            freellm_key: Some(StoredKey { form: KeyForm::Plain, value: "freellm-test-SECRET-1234".to_string() }),
+            ..Settings::default()
+        };
+        let shown = format!("{s:?} {:#?}", s.freellm_key);
+        assert!(!shown.contains("SECRET"), "leaked: {shown}");
+        assert!(shown.contains("<redacted>"));
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""form":"plain""#));
+    }
+
+    #[test]
+    fn new_vault_counts_as_customer_vault() {
+        let p = r"C:\Obsidian\SomeVault";
+        let mut s = Settings::default();
+        assert!(s.vault_is_customer(p), "unknown path must count as customer");
+
+        s.set_vault_customer(p, false);
+        assert!(!s.vault_is_customer(p));
+        assert_eq!(s.vaults_without_customer_data.len(), 1);
+
+        s.set_vault_customer(p, true);
+        assert!(s.vault_is_customer(p));
+        assert!(s.vaults_without_customer_data.is_empty());
+
+        // Marking twice does not duplicate the entry, and path comparison goes through
+        // `vaults::same_path` (case-insensitive, `/` = `\`, trailing separators ignored).
+        s.set_vault_customer(p, false);
+        s.set_vault_customer(r"c:\obsidian\somevault\", false);
+        assert_eq!(s.vaults_without_customer_data.len(), 1);
+        assert!(!s.vault_is_customer(r"C:/Obsidian/SomeVault/"));
     }
 
     #[test]
