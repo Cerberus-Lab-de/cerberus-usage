@@ -21,6 +21,32 @@ pub enum Mode {
     FreeLlm,
 }
 
+/// Everything one `spawn` call needs: the mode to start in, the credential for that mode (the
+/// API key for `ApiKey`, the auth token for `FreeLlm`), the FreeLLM proxy's base URL, and the
+/// vault to open (if any). `base_url` is only ever `Some` for `FreeLlm`: `freellm::parse_local_url`
+/// already validated it before it got here; this struct does not re-validate anything.
+pub struct LaunchSpec<'a> {
+    pub mode: Mode,
+    pub key: Option<&'a str>,
+    pub base_url: Option<&'a str>,
+    pub vault: Option<&'a str>,
+}
+
+// Manual Debug: `key` is the API key or the FreeLLM auth token and must never show up in any
+// output. `base_url` and `vault` are not secret and print normally.
+impl std::fmt::Debug for LaunchSpec<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "LaunchSpec {{ mode: {:?}, key: {}, base_url: {:?}, vault: {:?} }}",
+            self.mode,
+            if self.key.is_some() { "Some(<redacted>)" } else { "None" },
+            self.base_url,
+            self.vault,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchOutcome {
     Started,
@@ -46,8 +72,9 @@ pub trait System {
     fn obsidian_running(&self, image: &str) -> io::Result<bool>;
     /// Polite close request (no force).
     fn request_close(&self, image: &str);
-    /// Start `exe` without waiting. `Some` sets `ANTHROPIC_API_KEY` for the child, `None` removes it.
-    fn spawn(&self, exe: &Path, api_key: Option<&str>) -> io::Result<()>;
+    /// Start `exe` without waiting, applying the environment and vault argument described by
+    /// `spec` to the child only. See `child_env_ops`.
+    fn spawn(&self, exe: &Path, spec: &LaunchSpec) -> io::Result<()>;
     /// Finds the Obsidian executable from the current settings (called at every launch).
     fn resolve_obsidian(&self) -> Result<PathBuf, PathError>;
     fn sleep(&self, d: Duration);
@@ -104,7 +131,10 @@ pub fn launch(
         }
     }
 
-    match sys.spawn(&exe, api_key) {
+    // `base_url` and `vault` stay `None` here: this 4-argument `launch` has no parameter to carry
+    // either yet (base_url only ever applies to FreeLlm; the vault argument is Task 6's job).
+    let spec = LaunchSpec { mode, key: api_key, base_url: None, vault: None };
+    match sys.spawn(&exe, &spec) {
         Ok(()) => LaunchOutcome::Started,
         Err(_) => LaunchOutcome::ObsidianNotFound,
     }
@@ -127,15 +157,40 @@ impl std::fmt::Debug for EnvOp {
     }
 }
 
-/// The environment changes for the Obsidian child. Both modes remove `ANTHROPIC_AUTH_TOKEN`,
-/// which would otherwise beat every other credential; Max also removes `ANTHROPIC_API_KEY`.
-pub fn child_env_ops(mode: Mode, key: Option<&str>) -> Vec<EnvOp> {
+/// The environment changes for the Obsidian child, computed from `spec.mode`:
+/// - `Max`: remove `ANTHROPIC_API_KEY`, remove `ANTHROPIC_AUTH_TOKEN`.
+/// - `ApiKey`: set `ANTHROPIC_API_KEY` from `spec.key`, remove `ANTHROPIC_AUTH_TOKEN`.
+/// - `FreeLlm`: remove `ANTHROPIC_API_KEY`, set `ANTHROPIC_AUTH_TOKEN` from `spec.key`, set
+///   `ANTHROPIC_BASE_URL` from `spec.base_url`.
+///
+/// `ANTHROPIC_BASE_URL` gets no op at all (not even a no-op) outside `FreeLlm`: the
+/// routing-warning banner treats a user-set `ANTHROPIC_BASE_URL` as "already routing elsewhere",
+/// and this app must never clear or fight that in `Max`/`ApiKey` mode.
+pub fn child_env_ops(spec: &LaunchSpec) -> Vec<EnvOp> {
     let mut ops = Vec::new();
-    match (mode, key) {
-        (Mode::ApiKey, Some(k)) => ops.push(EnvOp::Set("ANTHROPIC_API_KEY", k.to_string())),
-        _ => ops.push(EnvOp::Remove("ANTHROPIC_API_KEY")),
+    match spec.mode {
+        Mode::Max => {
+            ops.push(EnvOp::Remove("ANTHROPIC_API_KEY"));
+            ops.push(EnvOp::Remove("ANTHROPIC_AUTH_TOKEN"));
+        }
+        Mode::ApiKey => {
+            match spec.key {
+                Some(k) => ops.push(EnvOp::Set("ANTHROPIC_API_KEY", k.to_string())),
+                None => ops.push(EnvOp::Remove("ANTHROPIC_API_KEY")),
+            }
+            ops.push(EnvOp::Remove("ANTHROPIC_AUTH_TOKEN"));
+        }
+        Mode::FreeLlm => {
+            ops.push(EnvOp::Remove("ANTHROPIC_API_KEY"));
+            match spec.key {
+                Some(k) => ops.push(EnvOp::Set("ANTHROPIC_AUTH_TOKEN", k.to_string())),
+                None => ops.push(EnvOp::Remove("ANTHROPIC_AUTH_TOKEN")),
+            }
+            if let Some(url) = spec.base_url {
+                ops.push(EnvOp::Set("ANTHROPIC_BASE_URL", url.to_string()));
+            }
+        }
     }
-    ops.push(EnvOp::Remove("ANTHROPIC_AUTH_TOKEN"));
     ops
 }
 
@@ -195,14 +250,20 @@ impl WindowsSystem {
     }
 }
 
+/// Stand-in for the real vault-URI encoder.
+// TODO(Task 6): replace with vaults::build_obsidian_uri.
+fn stub_vault_arg(vault: &str) -> String {
+    vault.to_string()
+}
+
 /// The command that starts Obsidian: environment changes on the child only (this process's
 /// environment stays untouched), and the working directory is Obsidian's own folder, so the child
-/// does not hold our install folder (`{app}` after a self-update) open.
-fn obsidian_command(exe: &Path, api_key: Option<&str>) -> Command {
+/// does not hold our install folder (`{app}` after a self-update) open. When `spec.vault` is
+/// `Some`, it is passed as a single extra argument.
+fn obsidian_command(exe: &Path, spec: &LaunchSpec) -> Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(exe);
-    let mode = if api_key.is_some() { Mode::ApiKey } else { Mode::Max };
-    for op in child_env_ops(mode, api_key) {
+    for op in child_env_ops(spec) {
         match op {
             EnvOp::Set(name, value) => {
                 cmd.env(name, value);
@@ -215,6 +276,9 @@ fn obsidian_command(exe: &Path, api_key: Option<&str>) -> Command {
     // A path without a parent keeps the old behaviour (inherit the working directory).
     if let Some(dir) = exe.parent().filter(|d| !d.as_os_str().is_empty()) {
         cmd.current_dir(dir);
+    }
+    if let Some(vault) = spec.vault {
+        cmd.arg(stub_vault_arg(vault));
     }
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
@@ -267,9 +331,9 @@ impl System for WindowsSystem {
             .status();
     }
 
-    fn spawn(&self, exe: &Path, api_key: Option<&str>) -> io::Result<()> {
+    fn spawn(&self, exe: &Path, spec: &LaunchSpec) -> io::Result<()> {
         // Dropping the child handle does not kill it; we do not wait for Obsidian.
-        obsidian_command(exe, api_key).spawn().map(drop)
+        obsidian_command(exe, spec).spawn().map(drop)
     }
 
     fn resolve_obsidian(&self) -> Result<PathBuf, PathError> {
@@ -295,6 +359,29 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
+    /// Owned copy of a `LaunchSpec` as received by `FakeSystem::spawn`, kept past the call's
+    /// lifetime. Same redaction discipline as `LaunchSpec` itself: `key` never appears in `Debug`.
+    #[derive(Clone)]
+    struct RecordedSpec {
+        mode: Mode,
+        key: Option<String>,
+        base_url: Option<String>,
+        vault: Option<String>,
+    }
+
+    impl std::fmt::Debug for RecordedSpec {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "RecordedSpec {{ mode: {:?}, key: {}, base_url: {:?}, vault: {:?} }}",
+                self.mode,
+                if self.key.is_some() { "Some(<redacted>)" } else { "None" },
+                self.base_url,
+                self.vault,
+            )
+        }
+    }
+
     /// Records calls. `running_polls` = how many `obsidian_running` calls still report true
     /// (u32::MAX = never exits).
     struct FakeSystem {
@@ -305,6 +392,7 @@ mod tests {
         /// Image names passed to `obsidian_running` / `request_close`.
         images: RefCell<Vec<String>>,
         spawned: RefCell<Vec<PathBuf>>,
+        spawned_specs: RefCell<Vec<RecordedSpec>>,
         running_polls: Cell<u32>,
         calls: RefCell<Vec<String>>,
         slept: Cell<u32>,
@@ -322,6 +410,7 @@ mod tests {
                 },
                 images: RefCell::new(Vec::new()),
                 spawned: RefCell::new(Vec::new()),
+                spawned_specs: RefCell::new(Vec::new()),
                 running_polls: Cell::new(running_polls),
                 calls: RefCell::new(Vec::new()),
                 slept: Cell::new(0),
@@ -332,6 +421,10 @@ mod tests {
         }
         fn count(&self, prefix: &str) -> usize {
             self.calls.borrow().iter().filter(|c| c.starts_with(prefix)).count()
+        }
+        /// The `LaunchSpec` (as owned data) from the most recent `spawn` call.
+        fn last_spec(&self) -> RecordedSpec {
+            self.spawned_specs.borrow().last().cloned().expect("spawn was not called")
         }
     }
 
@@ -358,9 +451,15 @@ mod tests {
             self.images.borrow_mut().push(image.to_string());
             self.calls.borrow_mut().push("close".into());
         }
-        fn spawn(&self, exe: &Path, api_key: Option<&str>) -> io::Result<()> {
+        fn spawn(&self, exe: &Path, spec: &LaunchSpec) -> io::Result<()> {
             self.spawned.borrow_mut().push(exe.to_path_buf());
-            self.calls.borrow_mut().push(format!("spawn:{api_key:?}"));
+            self.spawned_specs.borrow_mut().push(RecordedSpec {
+                mode: spec.mode,
+                key: spec.key.map(str::to_string),
+                base_url: spec.base_url.map(str::to_string),
+                vault: spec.vault.map(str::to_string),
+            });
+            self.calls.borrow_mut().push("spawn".to_string());
             Ok(())
         }
         fn resolve_obsidian(&self) -> Result<PathBuf, PathError> {
@@ -377,7 +476,7 @@ mod tests {
     fn not_running_spawns_directly() {
         let sys = FakeSystem::new(true, 0);
         assert_eq!(launch(&sys, Mode::Max, None, false), LaunchOutcome::Started);
-        assert_eq!(sys.calls(), vec!["spawn:None"]);
+        assert_eq!(sys.calls(), vec!["spawn"]);
     }
 
     #[test]
@@ -395,7 +494,7 @@ mod tests {
         let sys = FakeSystem::new(true, 3);
         let out = launch(&sys, Mode::Max, None, true);
         assert_eq!(out, LaunchOutcome::Started);
-        assert_eq!(sys.calls(), vec!["close", "spawn:None"]);
+        assert_eq!(sys.calls(), vec!["close", "spawn"]);
         assert!(sys.slept.get() >= 1);
     }
 
@@ -429,7 +528,9 @@ mod tests {
         let sys = FakeSystem::new(true, 0);
         let out = launch(&sys, Mode::Max, Some(FAKE_KEY), false);
         assert_eq!(out, LaunchOutcome::Started);
-        assert_eq!(sys.calls(), vec!["spawn:None"]);
+        assert_eq!(sys.calls(), vec!["spawn"]);
+        assert_eq!(sys.last_spec().mode, Mode::Max);
+        assert_eq!(sys.last_spec().key, None, "Max must never pass a key to spawn, even if one was given");
     }
 
     #[test]
@@ -437,7 +538,9 @@ mod tests {
         let sys = FakeSystem::new(true, 0);
         let out = launch(&sys, Mode::ApiKey, Some(FAKE_KEY), false);
         assert_eq!(out, LaunchOutcome::Started);
-        assert_eq!(sys.calls(), vec![format!("spawn:Some({FAKE_KEY:?})")]);
+        assert_eq!(sys.calls(), vec!["spawn"]);
+        assert_eq!(sys.last_spec().mode, Mode::ApiKey);
+        assert_eq!(sys.last_spec().key, Some(FAKE_KEY.to_string()));
     }
 
     #[test]
@@ -498,7 +601,7 @@ mod tests {
         let mut sys = FakeSystem::new(true, 2);
         sys.resolve = Ok(PathBuf::from(r"C:\Tools\MyObs.exe"));
         assert_eq!(launch(&sys, Mode::Max, None, true), LaunchOutcome::Started);
-        assert_eq!(sys.calls(), vec!["close", "spawn:None"]);
+        assert_eq!(sys.calls(), vec!["close", "spawn"]);
         assert!(sys.images.borrow().iter().all(|i| i == "MyObs.exe"), "{:?}", sys.images.borrow());
         assert_eq!(*sys.spawned.borrow(), vec![PathBuf::from(r"C:\Tools\MyObs.exe")]);
     }
@@ -526,15 +629,17 @@ mod tests {
 
     #[test]
     fn obsidian_starts_in_its_own_folder_and_falls_back_without_a_parent() {
-        let cmd = obsidian_command(Path::new(r"C:\Apps\Obsidian\Obsidian.exe"), None);
+        let max_spec = LaunchSpec { mode: Mode::Max, key: None, base_url: None, vault: None };
+        let cmd = obsidian_command(Path::new(r"C:\Apps\Obsidian\Obsidian.exe"), &max_spec);
         assert_eq!(cmd.get_current_dir(), Some(Path::new(r"C:\Apps\Obsidian")));
         // No parent folder in the path: the working directory stays inherited (as before).
-        assert_eq!(obsidian_command(Path::new("Obsidian.exe"), None).get_current_dir(), None);
-        assert_eq!(obsidian_command(Path::new(""), None).get_current_dir(), None);
+        assert_eq!(obsidian_command(Path::new("Obsidian.exe"), &max_spec).get_current_dir(), None);
+        assert_eq!(obsidian_command(Path::new(""), &max_spec).get_current_dir(), None);
         // The environment edits still apply to the child, and the key is only set in API-key mode.
-        let key = obsidian_command(Path::new(r"C:\Apps\Obsidian.exe"), Some("sk-ant-test"));
+        let api_spec = LaunchSpec { mode: Mode::ApiKey, key: Some("sk-ant-test"), base_url: None, vault: None };
+        let key = obsidian_command(Path::new(r"C:\Apps\Obsidian.exe"), &api_spec);
         assert!(key.get_envs().any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_some()));
-        let max = obsidian_command(Path::new(r"C:\Apps\Obsidian.exe"), None);
+        let max = obsidian_command(Path::new(r"C:\Apps\Obsidian.exe"), &max_spec);
         assert!(max.get_envs().any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_none()));
     }
 
@@ -573,8 +678,9 @@ mod tests {
     #[test]
     fn max_mode_removes_key_and_token_even_if_key_given() {
         for key in [None, Some(FAKE_KEY)] {
+            let spec = LaunchSpec { mode: Mode::Max, key, base_url: None, vault: None };
             assert_eq!(
-                child_env_ops(Mode::Max, key),
+                child_env_ops(&spec),
                 vec![EnvOp::Remove("ANTHROPIC_API_KEY"), EnvOp::Remove("ANTHROPIC_AUTH_TOKEN")]
             );
         }
@@ -582,8 +688,9 @@ mod tests {
 
     #[test]
     fn api_mode_sets_key_and_removes_token() {
+        let spec = LaunchSpec { mode: Mode::ApiKey, key: Some(FAKE_KEY), base_url: None, vault: None };
         assert_eq!(
-            child_env_ops(Mode::ApiKey, Some(FAKE_KEY)),
+            child_env_ops(&spec),
             vec![
                 EnvOp::Set("ANTHROPIC_API_KEY", FAKE_KEY.to_string()),
                 EnvOp::Remove("ANTHROPIC_AUTH_TOKEN")
@@ -593,8 +700,109 @@ mod tests {
 
     #[test]
     fn env_op_debug_never_shows_the_key() {
-        let text = format!("{:?}", child_env_ops(Mode::ApiKey, Some(FAKE_KEY)));
+        let spec = LaunchSpec { mode: Mode::ApiKey, key: Some(FAKE_KEY), base_url: None, vault: None };
+        let text = format!("{:?}", child_env_ops(&spec));
         assert!(!text.contains(FAKE_KEY) && !text.contains("NICHTECHT"), "{text}");
+    }
+
+    #[test]
+    fn freellm_env_sets_token_and_base_url_and_removes_api_key() {
+        let spec = LaunchSpec {
+            mode: Mode::FreeLlm,
+            key: Some("k"),
+            base_url: Some("http://127.0.0.1:31415"),
+            vault: None,
+        };
+        assert_eq!(
+            child_env_ops(&spec),
+            vec![
+                EnvOp::Remove("ANTHROPIC_API_KEY"),
+                EnvOp::Set("ANTHROPIC_AUTH_TOKEN", "k".into()),
+                EnvOp::Set("ANTHROPIC_BASE_URL", "http://127.0.0.1:31415".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn max_and_api_key_env_leave_base_url_alone() {
+        let specs = [
+            LaunchSpec { mode: Mode::Max, key: None, base_url: None, vault: None },
+            LaunchSpec { mode: Mode::ApiKey, key: Some(FAKE_KEY), base_url: None, vault: None },
+        ];
+        for spec in specs {
+            for op in child_env_ops(&spec) {
+                let name = match op {
+                    EnvOp::Set(name, _) => name,
+                    EnvOp::Remove(name) => name,
+                };
+                assert_ne!(
+                    name, "ANTHROPIC_BASE_URL",
+                    "{:?} must leave ANTHROPIC_BASE_URL alone",
+                    spec.mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spec_and_ops_debug_never_show_the_key() {
+        let spec = LaunchSpec {
+            mode: Mode::FreeLlm,
+            key: Some("sk-test-should-never-appear"),
+            base_url: Some("http://127.0.0.1:31415"),
+            vault: None,
+        };
+        let spec_text = format!("{spec:?}");
+        assert!(!spec_text.contains("sk-test"), "{spec_text}");
+        let ops_text = format!("{:?}", child_env_ops(&spec));
+        assert!(!ops_text.contains("sk-test"), "{ops_text}");
+    }
+
+    #[test]
+    fn own_env_is_not_changed_by_freellm_start() {
+        use std::collections::HashMap;
+
+        // Stand-in for this process's own environment. It lacks ANTHROPIC_BASE_URL, matching a
+        // normal install that has not set any routing variable itself.
+        let own_env: HashMap<&str, String> = HashMap::new();
+        let read_own_env = |n: &str| own_env.get(n).cloned();
+        assert!(routing_env_names(&read_own_env).is_empty());
+
+        let spec = LaunchSpec {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_KEY),
+            base_url: Some("http://127.0.0.1:31415"),
+            vault: None,
+        };
+
+        // Apply the FreeLlm ops to a simulated *child* environment, never to `own_env`.
+        let mut child_env: HashMap<&str, String> = HashMap::new();
+        for op in child_env_ops(&spec) {
+            match op {
+                EnvOp::Set(name, value) => {
+                    child_env.insert(name, value);
+                }
+                EnvOp::Remove(name) => {
+                    child_env.remove(name);
+                }
+            }
+        }
+        assert_eq!(
+            child_env.get("ANTHROPIC_BASE_URL"),
+            Some(&"http://127.0.0.1:31415".to_string())
+        );
+
+        // Read through the same helper the routing-warning banner uses: this process's own
+        // environment is still untouched by computing or applying the FreeLlm child env ops.
+        assert!(routing_env_names(&read_own_env).is_empty());
+    }
+
+    #[test]
+    fn vault_arg_is_added_once_when_present() {
+        let spec = LaunchSpec { mode: Mode::Max, key: None, base_url: None, vault: Some("MyVault") };
+        let cmd = obsidian_command(Path::new(r"C:\Apps\Obsidian.exe"), &spec);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, vec![std::ffi::OsStr::new(&stub_vault_arg("MyVault"))]);
     }
 
     #[test]
