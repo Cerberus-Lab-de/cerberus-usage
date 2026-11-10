@@ -15,7 +15,7 @@ use crate::i18n::{tr, tr_args};
 use crate::settings::{Settings, load as load_settings};
 use crate::log_scan::{ScanState, ScanStats, load_state_checked, save_state, scan};
 use crate::pricing::PriceTable;
-use crate::report::{Report, build};
+use crate::report::{Report, build_with};
 use crate::secrets::SecretStore;
 
 /// Minimum gap between intermediate progress snapshots.
@@ -48,6 +48,9 @@ pub struct WorkerConfig {
     /// `settings.json` (see `settings::default_path`). `None` when it cannot be determined:
     /// no balance, no alerts, and `Snapshot::settings_error` says why.
     pub settings_path: Option<PathBuf>,
+    /// FreeLLM time windows shared with the tray's mode poller. `None` when FreeLLM tracking is
+    /// unavailable: every record is then priced as Claude usage (same as `build(...)`).
+    pub free: Option<crate::freellm_windows::SharedFree>,
 }
 
 /// What the UI gets from the worker. `report` is `None` only while the very
@@ -290,10 +293,16 @@ fn tick(cfg: &WorkerConfig, core: &mut Core, tx: &Sender<Snapshot>, notify: &dyn
         };
     }
 
-    // After a failed scan keep the previous report; otherwise build a fresh one.
+    // After a failed scan keep the previous report; otherwise build a fresh one. The free-window
+    // snapshot is cloned out and the lock released before the (possibly large) report build runs.
+    let windows: Vec<crate::freellm_windows::Window> = cfg
+        .free
+        .as_ref()
+        .map(|f| crate::freellm_windows::lock(f).tracker.windows().to_vec())
+        .unwrap_or_default();
     let report = match (scan_failed, core.last_report.clone()) {
         (true, Some(previous)) => previous,
-        _ => build(&core.state, &core.prices, Local::now()),
+        _ => build_with(&core.state, &core.prices, Local::now(), &windows),
     };
     core.last_report = Some(report.clone());
 
@@ -360,6 +369,32 @@ mod tests {
         .to_string()
     }
 
+    /// A line like `usage_line`, but carrying a top-level `entrypoint` field.
+    fn usage_line_with_entrypoint(id: &str, entrypoint: &str) -> String {
+        json!({
+            "timestamp": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "cwd": "C:\\Work\\demo-project",
+            "sessionId": "sess-1",
+            "isSidechain": false,
+            "entrypoint": entrypoint,
+            "message": {
+                "id": id,
+                "model": "claude-sonnet-5",
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cache_read_input_tokens": 20,
+                    "cache_creation_input_tokens": 30,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 30,
+                        "ephemeral_1h_input_tokens": 0
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
     fn write_log(root: &Path, rel: &str, ids: &[&str]) {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -378,6 +413,7 @@ mod tests {
             http: Arc::new(FakeHttp::new(vec![])),
             api_interval: crate::analytics::DEFAULT_API_INTERVAL,
             settings_path: Some(dir.join("data").join("settings.json")),
+            free: None,
         }
     }
 
@@ -475,6 +511,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(notified.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn worker_passes_windows_to_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), Duration::from_secs(60));
+        let path = cfg.logs_root.join("p").join("a.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, usage_line_with_entrypoint("free1", "sdk-ts") + "\n").unwrap();
+
+        let now = Utc::now();
+        let window_path = dir.path().join("freellm-windows.json");
+        let mut tracker = crate::freellm_windows::Tracker::load(&window_path, now, None);
+        tracker
+            .on_spawn(crate::launcher::Mode::FreeLlm, now - chrono::Duration::hours(1))
+            .unwrap();
+        let shared: crate::freellm_windows::SharedFree = Arc::new(std::sync::Mutex::new(
+            crate::freellm_windows::FreeShared { tracker, locked_vault_open: false },
+        ));
+        cfg.free = Some(shared);
+
+        let rx = spawn_worker(cfg, noop());
+        let (_, snap) = until_report(&rx);
+        let report = snap.report.unwrap();
+        assert_eq!(report.free_today.requests, 1, "the sdk-ts line inside the window is free");
+        assert_eq!(report.today.requests, 0, "it must not also show up as Claude cost");
     }
 
     #[test]

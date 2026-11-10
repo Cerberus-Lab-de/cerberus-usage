@@ -665,6 +665,9 @@ impl CerberusApp {
                 http: Arc::new(UreqHttp::new()),
                 api_interval: DEFAULT_API_INTERVAL,
                 settings_path: crate::settings::default_path().ok(),
+                // Wired up once the tray owns a `SharedFree` tracker (not yet: this task only
+                // adds the field); until then every record is priced as Claude usage.
+                free: None,
             },
             Box::new(move || notify_ctx.request_repaint()),
         );

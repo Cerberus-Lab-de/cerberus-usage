@@ -44,6 +44,20 @@ impl Bucket {
             None => self.unpriced_requests = self.unpriced_requests.saturating_add(1),
         }
     }
+
+    /// Like `add`, but for a free (FreeLLM) request: tokens are counted, cost never is. Unlike
+    /// `add(r, None)`, this does not count towards `unpriced_requests` either, since the request
+    /// is free by attribution, not because it has no list price.
+    fn add_free(&mut self, r: &UsageRecord) {
+        self.requests = self.requests.saturating_add(1);
+        self.input = self.input.saturating_add(r.input);
+        self.cache_read = self.cache_read.saturating_add(r.cache_read);
+        self.cache_write = self
+            .cache_write
+            .saturating_add(r.cache_5m)
+            .saturating_add(r.cache_1h);
+        self.output = self.output.saturating_add(r.output);
+    }
 }
 
 /// An active rate-limit pause (a rejected quota event whose reset lies in the future).
@@ -70,6 +84,13 @@ pub struct Report {
     /// Last 31 local days including today, only days with usage, newest day first.
     pub by_day: Vec<(NaiveDate, Bucket)>,
     pub pause: Option<Pause>,
+    /// FreeLLM usage (entrypoint `sdk-ts` inside a tracked free window) for today. Always
+    /// `cost_nano == 0` and `unpriced_requests == 0`: free requests are never priced.
+    pub free_today: Bucket,
+    /// Same scope as `free_today`, for the current local calendar month.
+    pub free_month: Bucket,
+    /// Same window and order as `by_day`, holding only the free share of each day.
+    pub free_by_day: Vec<(NaiveDate, Bucket)>,
 }
 
 fn sorted_by_cost(map: HashMap<String, Bucket>) -> Vec<(String, Bucket)> {
@@ -78,8 +99,23 @@ fn sorted_by_cost(map: HashMap<String, Bucket>) -> Vec<(String, Bucket)> {
     v
 }
 
-/// Build the report as seen at `now`. Generic over the time zone so tests can use a fixed offset.
+/// Build the report as seen at `now`, as if no FreeLLM window ever existed: every record is
+/// priced as Claude usage. Generic over the time zone so tests can use a fixed offset.
 pub fn build<Tz: TimeZone>(state: &ScanState, prices: &PriceTable, now: DateTime<Tz>) -> Report {
+    build_with(state, prices, now, &[])
+}
+
+/// Like [`build`], but records whose `entrypoint` and timestamp fall inside one of `windows` are
+/// counted as free instead of as Claude cost (see [`crate::freellm_windows::is_free`]). Free
+/// records are excluded from every other bucket and list below, and from `by_day`/`by_project`/
+/// `by_model`/`today_by_project`/`today_by_model`; the Max pause logic does not look at records at
+/// all and is unaffected either way.
+pub fn build_with<Tz: TimeZone>(
+    state: &ScanState,
+    prices: &PriceTable,
+    now: DateTime<Tz>,
+    windows: &[crate::freellm_windows::Window],
+) -> Report {
     let tz = now.timezone();
     let today = now.date_naive();
     let first_day = today - Duration::days(DAY_WINDOW - 1);
@@ -92,10 +128,25 @@ pub fn build<Tz: TimeZone>(state: &ScanState, prices: &PriceTable, now: DateTime
     let mut by_day: HashMap<NaiveDate, Bucket> = HashMap::new();
     let mut today_by_project: HashMap<String, Bucket> = HashMap::new();
     let mut today_by_model: HashMap<String, Bucket> = HashMap::new();
+    let mut free_by_day: HashMap<NaiveDate, Bucket> = HashMap::new();
 
     for r in state.records.values() {
-        let cost = prices.cost_nanousd(r);
         let day = r.ts.with_timezone(&tz).date_naive();
+
+        if crate::freellm_windows::is_free(windows, r.ts, r.entrypoint.as_deref(), now_utc) {
+            if day == today {
+                report.free_today.add_free(r);
+            }
+            if day.year() == today.year() && day.month() == today.month() {
+                report.free_month.add_free(r);
+            }
+            if day >= first_day && day <= today {
+                free_by_day.entry(day).or_default().add_free(r);
+            }
+            continue;
+        }
+
+        let cost = prices.cost_nanousd(r);
 
         if day == today {
             report.today.add(r, cost);
@@ -122,6 +173,9 @@ pub fn build<Tz: TimeZone>(state: &ScanState, prices: &PriceTable, now: DateTime
     let mut days: Vec<_> = by_day.into_iter().collect();
     days.sort_by(|a, b| b.0.cmp(&a.0));
     report.by_day = days;
+    let mut free_days: Vec<_> = free_by_day.into_iter().collect();
+    free_days.sort_by(|a, b| b.0.cmp(&a.0));
+    report.free_by_day = free_days;
 
     report.pause = state
         .quota
@@ -166,6 +220,7 @@ mod tests {
             output: 0,
             speed: None,
             geo: None,
+            entrypoint: None,
         }
     }
 
@@ -378,5 +433,124 @@ mod tests {
         assert_eq!(models, ["claude-sonnet-5-5", "claude-opus-5-5"]);
         // The month lists still include the earlier day.
         assert_eq!(rep.by_project.len(), 3);
+    }
+
+    /// A FreeLLM window covering `2026-11-04T09:00:00Z` to `2026-11-04T11:00:00Z`.
+    fn free_window() -> [crate::freellm_windows::Window; 1] {
+        [crate::freellm_windows::Window {
+            start: utc("2026-11-04T09:00:00Z"),
+            end: Some(utc("2026-11-04T11:00:00Z")),
+            last_seen: utc("2026-11-04T10:00:00Z"),
+        }]
+    }
+
+    #[test]
+    fn free_sdk_ts_line_costs_nothing_and_is_nowhere_else() {
+        let mut r = rec("free1", "2026-11-04T10:00:00Z", "claude-opus-5-5", "p");
+        r.input = 10_000;
+        r.cache_read = 40_000;
+        r.entrypoint = Some("sdk-ts".into());
+        let st = state(vec![r], vec![]);
+        let windows = free_window();
+        let rep = build_with(&st, &PriceTable::embedded(), cet("2026-11-04T12:00:00Z"), &windows);
+
+        assert_eq!(rep.free_today.requests, 1);
+        assert_eq!(rep.free_today.input, 10_000);
+        assert_eq!(rep.free_today.cache_read, 40_000);
+        assert_eq!(rep.free_today.cost_nano, 0);
+        assert_eq!(rep.free_today.unpriced_requests, 0);
+        assert_eq!(rep.free_month.requests, 1);
+        assert_eq!(rep.free_month.cost_nano, 0);
+        assert_eq!(rep.free_by_day.len(), 1);
+        assert_eq!(rep.free_by_day[0].1.requests, 1);
+
+        assert_eq!(rep.today.requests, 0);
+        assert_eq!(rep.month.requests, 0);
+        assert_eq!(rep.last_5h.requests, 0);
+        assert!(rep.by_day.is_empty());
+        assert!(rep.by_project.is_empty());
+        assert!(rep.by_model.is_empty());
+        assert!(rep.today_by_project.is_empty());
+        assert!(rep.today_by_model.is_empty());
+    }
+
+    #[test]
+    fn cli_line_in_same_window_stays_claude_cost() {
+        let mut r = rec("cli1", "2026-11-04T10:00:00Z", "claude-opus-5-5", "p");
+        r.input = 10_000;
+        r.entrypoint = Some("cli".into());
+        let st = state(vec![r], vec![]);
+        let windows = free_window();
+        let rep = build_with(&st, &PriceTable::embedded(), cet("2026-11-04T12:00:00Z"), &windows);
+
+        assert_eq!(rep.today.requests, 1);
+        assert!(rep.today.cost_nano > 0);
+        assert_eq!(rep.free_today.requests, 0);
+        assert_eq!(rep.free_month.requests, 0);
+        assert!(rep.free_by_day.is_empty());
+    }
+
+    #[test]
+    fn line_without_entrypoint_is_never_free() {
+        let r = rec("none1", "2026-11-04T10:00:00Z", "claude-opus-5-5", "p");
+        let st = state(vec![r], vec![]);
+        let windows = free_window();
+        let rep = build_with(&st, &PriceTable::embedded(), cet("2026-11-04T12:00:00Z"), &windows);
+
+        assert_eq!(rep.today.requests, 1);
+        assert_eq!(rep.free_today.requests, 0);
+    }
+
+    #[test]
+    fn free_bucket_does_not_touch_balance_or_budget() {
+        let quota = vec![ev(
+            "2026-11-04T11:00:00Z",
+            "rejected",
+            Some("2026-11-04T15:00:00Z"),
+            Some("five_hour"),
+        )];
+        let mut free_rec = rec("free1", "2026-11-04T10:00:00Z", "claude-opus-5-5", "p");
+        free_rec.input = 10_000;
+        free_rec.entrypoint = Some("sdk-ts".into());
+        let windows = free_window();
+
+        let settings = crate::settings::Settings {
+            monthly_budget_nano: Some(1),
+            ..crate::settings::Settings::default()
+        };
+        let now = cet("2026-11-04T12:00:00Z");
+
+        let baseline_state = state(vec![], quota.clone());
+        let with_free_state = state(vec![free_rec], quota);
+
+        let baseline = build_with(&baseline_state, &PriceTable::embedded(), now, &windows);
+        let with_free = build_with(&with_free_state, &PriceTable::embedded(), now, &windows);
+
+        assert_eq!(baseline.pause, with_free.pause, "pause detection is untouched by the free bucket");
+
+        let a1 = crate::balance::alerts(&settings, Some(0), None, baseline.pause.as_ref(), utc("2026-11-04T12:00:00Z"));
+        let a2 = crate::balance::alerts(&settings, Some(0), None, with_free.pause.as_ref(), utc("2026-11-04T12:00:00Z"));
+        assert_eq!(a1, a2, "a free-bucket run must not change balance/budget alerts");
+    }
+
+    #[test]
+    fn build_without_windows_equals_old_behaviour() {
+        let mut sdk = rec("sdk", "2026-11-04T10:00:00Z", "claude-opus-5-5", "p");
+        sdk.input = 1_000;
+        sdk.entrypoint = Some("sdk-ts".into());
+        let mut cli = rec("cli", "2026-11-04T10:01:00Z", "claude-opus-5-5", "p");
+        cli.input = 2_000;
+        cli.entrypoint = Some("cli".into());
+        let st = state(vec![sdk, cli], vec![]);
+        let now = cet("2026-11-04T12:00:00Z");
+
+        let rep = build(&st, &PriceTable::embedded(), now);
+        let rep_with = build_with(&st, &PriceTable::embedded(), now, &[]);
+
+        assert_eq!(rep, rep_with, "build is a thin wrapper around build_with(&[])");
+        assert_eq!(rep.today.requests, 2, "without windows nothing is free, as before this feature existed");
+        assert_eq!(rep.free_today, Bucket::default());
+        assert_eq!(rep.free_month, Bucket::default());
+        assert!(rep.free_by_day.is_empty());
     }
 }

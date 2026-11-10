@@ -125,6 +125,7 @@ mod tests {
             output: 0,
             speed: None,
             geo: None,
+            entrypoint: None,
         }
     }
 

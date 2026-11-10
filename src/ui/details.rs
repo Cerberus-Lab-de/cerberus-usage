@@ -413,6 +413,9 @@ mod tests {
             today_by_model: vec![],
             by_day: vec![(today, b(5)), (today - chrono::Duration::days(1), Bucket { requests: 2, unpriced_requests: 2, ..Bucket::default() })],
             pause: Some(Pause { until: chrono::Utc::now(), limit_type: "seven_day".into() }),
+            free_today: Bucket::default(),
+            free_month: Bucket::default(),
+            free_by_day: Vec::new(),
         };
         let balance = BalanceCard::Estimate { value: "$1.00".into(), deducted: false, details: vec!["Startwert".into()], note: Some("n".into()) };
         let data = DetailData { report: &report, balance: &balance, balance_error: Some(&ApiError::NotAvailable) };
