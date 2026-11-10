@@ -21,6 +21,8 @@ pub mod palette {
     pub const MUTED: Color32 = Color32::from_rgb(0x9B, 0xB1, 0xC9);
     pub const OK_GREEN: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x97);
     pub const NEUTRAL: Color32 = Color32::from_rgb(0x6F, 0x86, 0xA3);
+    /// The locked-vault banner fill.
+    pub const RED: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
 }
 
 /// Selected-text background: a darker cyan so `TEXT` on it keeps 4.5:1 (CYAN_DARK gives about 3.3).

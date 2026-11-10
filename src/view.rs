@@ -24,6 +24,9 @@ pub enum Tone {
     AmberOutline,
     Neutral,
     Cyan,
+    CyanOutline,
+    /// The locked-vault banner; never a mode.
+    Red,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +318,15 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn new_tones_have_a_color_and_none_is_green() {
+        for t in [Tone::CyanOutline, Tone::Red] {
+            assert_ne!(t, Tone::Green);
+        }
+        assert_ne!(Tone::CyanOutline, Tone::Red);
+        assert_ne!(Tone::CyanOutline, Tone::Cyan);
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod drawer;
 pub mod theme;
 mod updates;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -31,12 +32,12 @@ use crate::report::Bucket;
 use crate::settings::Settings;
 use crate::config_store::{ConfigStore, KeyStore, MigrationResult, migrate_keys};
 use crate::secrets::{KeyringStore, SecretError, SecretStore, Slot, validate_key};
-use crate::tray::{CloseAction, Tray, WindowControl, icon_state, tooltip};
+use crate::tray::{CloseAction, Tray, TooltipInput, WindowControl, icon_state, tooltip};
 use crate::view::{
     DetailKind, EscTarget, GrowAction, GrowState, differs_from_request, esc_may_close, esc_target, grow_cap, growth_for,
     mode_card_with_routing, shrink_to, toggle_detail,
 };
-use banners::{BannerInput, banner_items, banner_strip, closable_index};
+use banners::{BannerAction, BannerEvent, BannerInput, BannerItem, banner_items, banner_strip};
 use details::{DetailData, DetailView, animated_area, effective_tab};
 use drawer::{Notes, Section};
 use theme::palette::{BG, MUTED, PANEL};
@@ -622,6 +623,9 @@ pub struct CerberusApp {
     lang_problems: Vec<crate::i18n::LangProblem>,
     /// The drawer was open in the previous frame (a change to open triggers the folder scan).
     drawer_was_open: bool,
+    /// Keys of banners the user closed this run; a banner with that `dismiss_key` stays hidden
+    /// until the key is cleared (currently only ever "notice", cleared once the notice is gone).
+    dismissed_banners: HashSet<String>,
 }
 
 /// A request younger than this may not have reached the window yet.
@@ -736,6 +740,7 @@ impl CerberusApp {
             languages: crate::i18n::available(),
             lang_problems,
             drawer_was_open: false,
+            dismissed_banners: HashSet::new(),
         }
     }
 
@@ -774,7 +779,16 @@ impl CerberusApp {
         self.state.apply_answer(proc_answer(self.obsidian_running.load(Ordering::Relaxed)), now);
         self.state.tick_notice(now);
         if let (Some(tray), Some(snapshot)) = (self.tray.as_mut(), &self.state.snapshot) {
-            tray.update(tooltip(snapshot, self.state.mode, !self.routing_names.is_empty()), icon_state(&snapshot.alerts));
+            let tip = tooltip(&TooltipInput {
+                snapshot,
+                mode: self.state.mode,
+                routing_active: !self.routing_names.is_empty(),
+                // Task 10 wires the real value from the shared FreeLLM/vault state.
+                locked_vault_open: false,
+                // Plan B's Max-limit hint; always absent in Plan A.
+                limits: None,
+            });
+            tray.update(tip, icon_state(&snapshot.alerts));
         }
 
         self.update.set_launch_running(self.launch_running());
@@ -865,19 +879,33 @@ impl eframe::App for CerberusApp {
         self.track_window_size(&ctx);
         self.handle_escape(&ctx);
 
+        // The notice is gone (dismissed or expired): let a later, distinct notice reuse the id.
+        if self.state.notice.is_none() {
+            self.dismissed_banners.remove("notice");
+        }
         let items = self.banners();
         egui::Panel::top("top-bar")
             .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(12, 8)))
             .show(ui, |ui| cockpit::top_bar(ui, &self.logo, &mut self.drawer_open));
         if !items.is_empty() {
-            let closable = closable_index(items.len(), self.state.notice.is_some(), self.state.notice_expires());
-            let closed = egui::Panel::top("banner-strip")
+            let event = egui::Panel::top("banner-strip")
                 .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(12, 8)))
                 .show_separator_line(false)
-                .show(ui, |ui| banner_strip(ui, &items, closable))
+                .show(ui, |ui| banner_strip(ui, &items))
                 .inner;
-            if closed {
-                self.state.dismiss_notice();
+            match event {
+                Some(BannerEvent::Dismiss(key)) => {
+                    if key == "notice" {
+                        self.state.dismiss_notice();
+                    }
+                    self.dismissed_banners.insert(key);
+                }
+                Some(BannerEvent::Action(BannerAction::CloseObsidian)) => {
+                    // TODO(Task 10): run launcher::close_obsidian on a worker thread and show the
+                    // outcome as a notice. Unreachable in Plan A: locked_vault_open is always false,
+                    // so this banner (and its action) can never appear yet.
+                }
+                None => {}
             }
         }
         // Below the top bar and the banner strip: where the backdrop and the drawer go.
@@ -903,17 +931,20 @@ impl eframe::App for CerberusApp {
 // ---- drawing -------------------------------------------------------------------------------------
 
 impl CerberusApp {
-    /// Every v1 banner, in severity colours. The notice, if any, is always the last one.
-    fn banners(&self) -> Vec<(crate::view::Tone, String)> {
+    /// Every v1 banner, in severity colours. The notice, if any, is always the last one. Items the
+    /// user already dismissed this run are dropped before drawing.
+    fn banners(&self) -> Vec<BannerItem> {
         let snapshot = self.state.snapshot.as_ref();
         let pause_text = snapshot
             .and_then(|s| s.report.as_ref())
             .and_then(|r| r.pause.as_ref())
             .map(|pause| pause_text(pause.until.with_timezone(&Local), Local::now(), &pause.limit_type));
         let alerts: &[crate::balance::Alert] = snapshot.map_or(&[], |s| s.alerts.as_slice());
-        banner_items(&BannerInput {
+        let mut items = banner_items(&BannerInput {
             quit_waiting: self.control.quit_waiting(),
             routing_names: &self.routing_names,
+            // Task 10 wires the real value from the shared FreeLLM/vault state.
+            locked_vault_open: false,
             worker_gone: self.state.worker_gone,
             pause_text,
             scan_error: snapshot.and_then(|s| s.scan_error.as_deref()),
@@ -921,7 +952,10 @@ impl CerberusApp {
             settings_path: self.state.settings_path.as_deref(),
             alerts,
             notice: self.state.notice.as_ref(),
-        })
+            notice_expires: self.state.notice_expires(),
+        });
+        items.retain(|item| item.dismiss_key.as_deref().is_none_or(|k| !self.dismissed_banners.contains(k)));
+        items
     }
 
     /// Opens, switches or closes the detail area and queues the matching window change.

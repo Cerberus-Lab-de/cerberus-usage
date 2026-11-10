@@ -47,6 +47,9 @@ fn mode_colors(tone: Tone) -> (Color32, Stroke, Color32) {
         Tone::AmberOutline => (PANEL, Stroke::new(1.5, AMBER), AMBER),
         Tone::Neutral => (PANEL, Stroke::new(1.0, NEUTRAL.gamma_multiply(0.6)), TEXT),
         Tone::Cyan => (PANEL.lerp_to_gamma(CYAN, 0.10), Stroke::new(1.0, CYAN.gamma_multiply(0.6)), CYAN),
+        Tone::CyanOutline => (PANEL, Stroke::new(1.5, CYAN), CYAN),
+        // Never a real mode; kept solid (like the red banner) only so the match stays exhaustive.
+        Tone::Red => (RED, Stroke::new(1.0, RED), BG),
     }
 }
 
@@ -425,16 +428,22 @@ mod tests {
 
     #[test]
     fn green_is_only_the_max_card_and_its_text_stays_readable() {
-        for tone in [Tone::Amber, Tone::AmberOutline, Tone::Neutral] {
+        for tone in [Tone::Amber, Tone::AmberOutline, Tone::Neutral, Tone::Cyan, Tone::CyanOutline, Tone::Red] {
             let (fill, stroke, title) = mode_colors(tone);
             assert_ne!(title, OK_GREEN, "{tone:?}");
             assert_ne!(stroke.color, OK_GREEN, "{tone:?}");
             assert_ne!(fill, OK_GREEN);
         }
-        for tone in [Tone::Green, Tone::Amber, Tone::AmberOutline, Tone::Neutral] {
+        for tone in
+            [Tone::Green, Tone::Amber, Tone::AmberOutline, Tone::Neutral, Tone::Cyan, Tone::CyanOutline, Tone::Red]
+        {
             let (fill, _, title) = mode_colors(tone);
             assert!(contrast_ratio(title, fill) >= 4.5, "{tone:?} title");
-            assert!(contrast_ratio(MUTED, fill) >= 4.5, "{tone:?} hint");
+            // Red is never a real mode card (no hint line is ever drawn on it), so the generic
+            // MUTED-hint check only applies to tones the mode card actually uses.
+            if tone != Tone::Red {
+                assert!(contrast_ratio(MUTED, fill) >= 4.5, "{tone:?} hint");
+            }
         }
         assert!(contrast_ratio(AMBER, PANEL2) >= 4.5, "API-Key button text");
     }
