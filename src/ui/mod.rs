@@ -24,12 +24,16 @@ use crate::update_worker::spawn_update_checker;
 use crate::cards::{BalanceCard, api_card, balance_card};
 use crate::format::{cost_note, format_time_by, outcome_message, pause_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
-use crate::launcher::{LaunchOutcome, LaunchRequest, Mode, System, WindowsSystem, close_obsidian, launch, routing_env_names};
+use crate::launcher::{
+    LaunchOutcome, LaunchRequest, Mode, System, WindowsSystem, close_obsidian, is_customer_for_launch, launch,
+    routing_env_names,
+};
 use crate::paths::{Env, real_env, resolve_logs_root};
 use crate::paths_ui::PathsPanel;
 use crate::pricing::{PriceTable, format_usd};
 use crate::report::Bucket;
 use crate::settings::Settings;
+use crate::vaults::{Vault, VaultSettings, default_vault, obsidian_json_path, read_vaults};
 use crate::config_store::{ConfigStore, KeyStore, MigrationResult, migrate_keys};
 use crate::secrets::{KeyringStore, SecretError, SecretStore, Slot, validate_key};
 use crate::tray::{CloseAction, Tray, TooltipInput, WindowControl, icon_state, tooltip};
@@ -81,6 +85,41 @@ pub struct Notice {
     pub text: String,
 }
 
+/// Which confirm dialog is open: the existing "Obsidian is running, close it?" one, the FreeLLM
+/// data-handling warning (shown once per run), or "this vault has customer data, really start?"
+/// (shown every time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmKind {
+    Close,
+    FreeLlmWarning,
+    CustomerData,
+}
+
+/// A confirm dialog waiting for the user's answer, and what to relaunch once it is given.
+/// `customer_confirmed`: whether the FreeLLM customer-data gate was already confirmed for this
+/// launch attempt, carried forward so a `Close` dialog that follows does not lose it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingConfirm {
+    pub mode: Mode,
+    pub kind: ConfirmKind,
+    pub customer_confirmed: bool,
+}
+
+/// Whether the FreeLLM data-handling warning still needs to be shown: once per app run, not once
+/// per launch attempt.
+fn needs_freellm_warning(warned: bool) -> bool {
+    !warned
+}
+
+/// The secret-store slot that holds the credential for `mode`, if any (`Max` needs none).
+fn key_slot_for(mode: Mode) -> Option<Slot> {
+    match mode {
+        Mode::Max => None,
+        Mode::ApiKey => Some(Slot::ApiKey),
+        Mode::FreeLlm => Some(Slot::FreeLlmKey),
+    }
+}
+
 /// Everything the window shows. Typed key text lives in `key_input` until it is saved (or deleted).
 /// `settings` is a copy of the settings file, so it also holds the stored keys as `StoredKey`: DPAPI
 /// blobs by default, the readable key itself in plain-text mode. No code path displays those values.
@@ -98,8 +137,23 @@ pub struct AppState {
     ignore_closed_until: Option<Instant>,
     /// A launch is in flight: mode and whether closing Obsidian was confirmed.
     pub launching: Option<(Mode, bool)>,
-    /// Waiting for the user to confirm closing Obsidian before starting in this mode.
-    pub confirm: Option<Mode>,
+    /// Waiting for the user to confirm closing Obsidian, the FreeLLM data warning, or opening a
+    /// customer vault, before starting (or relaunching) in this mode.
+    pub confirm: Option<PendingConfirm>,
+    /// Whether `confirmed_customer_data` was already true for the launch attempt currently in
+    /// flight (or the one that just finished): read by `apply_outcome` so a `NeedsConfirmation`
+    /// that follows an already-confirmed customer vault keeps that confirmation on the relaunch,
+    /// instead of silently resetting it and looping back to the customer-data dialog.
+    pending_customer_confirmed: bool,
+    /// The FreeLLM data-handling warning has already been shown once this run (shown at most once
+    /// per app run, not once per launch attempt).
+    pub freellm_warned: bool,
+    /// The vault list for the picker row, read once at startup (see `CerberusApp::new`); never
+    /// refreshed live.
+    pub vaults: Vec<Vault>,
+    /// The vault id the user picked (or the default), passed to `launch` for FreeLlm (and any
+    /// other mode, so the same vault reopens next time).
+    pub selected_vault: Option<String>,
     pub notice: Option<Notice>,
     /// When the current notice removes itself (only the "started" notice does).
     notice_expires: Option<Instant>,
@@ -151,6 +205,10 @@ impl AppState {
             ignore_closed_until: None,
             launching: None,
             confirm: None,
+            pending_customer_confirmed: false,
+            freellm_warned: false,
+            vaults: Vec::new(),
+            selected_vault: None,
             notice: None,
             notice_expires: None,
             key_input: String::new(),
@@ -323,7 +381,21 @@ impl AppState {
     pub fn apply_outcome(&mut self, mode: Mode, outcome: LaunchOutcome, now: Instant) {
         self.launching = None;
         match outcome {
-            LaunchOutcome::NeedsConfirmation => self.confirm = Some(mode),
+            // The customer-data gate was already confirmed for this attempt (or not: `false` is the
+            // correct default for every non-FreeLLM attempt, which never sets this flag anyway):
+            // carried forward so the close dialog's "yes" relaunches without losing it.
+            LaunchOutcome::NeedsConfirmation => {
+                self.confirm = Some(PendingConfirm {
+                    mode,
+                    kind: ConfirmKind::Close,
+                    customer_confirmed: self.pending_customer_confirmed,
+                });
+            }
+            // Shown every time (never suppressed like the FreeLLM warning): opening a customer
+            // vault is a per-launch decision, not a one-off app-run notice.
+            LaunchOutcome::NeedsCustomerConfirmation => {
+                self.confirm = Some(PendingConfirm { mode, kind: ConfirmKind::CustomerData, customer_confirmed: false });
+            }
             LaunchOutcome::Started => {
                 self.apply_started(mode, now);
                 self.set_notice(outcome_message(mode, outcome).map(|text| Notice { kind: NoticeKind::Info, text }));
@@ -530,34 +602,62 @@ fn spawn_close_obsidian(ctx: egui::Context) -> Receiver<LaunchOutcome> {
     rx
 }
 
-/// Runs `launch` on its own thread (it may wait ~20 s for Obsidian to close). The API key is read here,
-/// handed to `launch` and dropped right after.
-fn spawn_launch(mode: Mode, confirmed_close: bool, ctx: egui::Context) -> Receiver<LaunchMsg> {
+/// Everything one `spawn_launch` call needs, owned so the launch thread needs no borrow back into
+/// the UI state: the mode, the two confirmations already given (if any), and the vault to open.
+struct LaunchInputs {
+    mode: Mode,
+    confirmed_close: bool,
+    confirmed_customer_data: bool,
+    vault: Option<String>,
+}
+
+/// Runs `launch` on its own thread (it may wait ~20 s for Obsidian to close). The credential, the
+/// settings (for the FreeLLM URL, the customer-vault gate and `last_started_vault`) and the
+/// customer-data decision are all read/written here, never on the UI thread.
+fn spawn_launch(inputs: LaunchInputs, shared: crate::freellm_windows::SharedFree, ctx: egui::Context) -> Receiver<LaunchMsg> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let msg = {
-            let key = match mode {
-                Mode::Max => Ok(None),
-                Mode::ApiKey => key_store(crate::settings::default_path().ok().as_deref()).get(Slot::ApiKey),
-                Mode::FreeLlm => key_store(crate::settings::default_path().ok().as_deref()).get(Slot::FreeLlmKey),
+            let key = match key_slot_for(inputs.mode) {
+                None => Ok(None),
+                Some(slot) => key_store(crate::settings::default_path().ok().as_deref()).get(slot),
             };
             match key {
                 Ok(key) => {
-                    let sys = WindowsSystem { settings_path: crate::settings::default_path().ok() };
-                    // TODO(Task 11): build LaunchRequest from real UI state (FreeLLM URL, chosen
-                    // vault, customer-data gate flags). Until then this mirrors the old
-                    // 4-argument call exactly: no FreeLLM, no vault.
-                    let req = LaunchRequest {
-                        mode,
-                        key: key.as_deref(),
-                        freellm_url: None,
-                        vault: None,
-                        vault_is_customer: false,
-                        allow_customer_vaults: false,
-                        confirmed_close,
-                        confirmed_customer_data: false,
+                    let settings_path = crate::settings::default_path().ok();
+                    let (settings, _settings_error) = match &settings_path {
+                        Some(path) => crate::settings::load(path),
+                        None => (Settings::default(), None),
                     };
-                    LaunchMsg::Done(mode, launch(&sys, &req))
+                    let sys = WindowsSystem { settings_path: settings_path.clone() };
+                    let vault_is_customer = is_customer_for_launch(&settings, inputs.vault.as_deref());
+                    let req = LaunchRequest {
+                        mode: inputs.mode,
+                        key: key.as_deref(),
+                        freellm_url: settings.freellm_url.as_deref(),
+                        vault: inputs.vault.as_deref(),
+                        vault_is_customer,
+                        allow_customer_vaults: settings.freellm_allow_customer_vaults,
+                        confirmed_close: inputs.confirmed_close,
+                        confirmed_customer_data: inputs.confirmed_customer_data,
+                    };
+                    let outcome = launch(&sys, &req);
+                    if outcome == LaunchOutcome::Started {
+                        let now = chrono::Utc::now();
+                        // A fresh start closes any FreeLLM window the tracker still had open
+                        // (`on_spawn` does that for every mode) and opens a new one for `FreeLlm`.
+                        // One-off event at launch time, not a per-poll hot path, so the brief
+                        // extra disk write under the lock (same lock the UI thread only ever
+                        // holds for a quick per-frame read/write) is an acceptable trade for not
+                        // adding a second lock/unlock dance here.
+                        let _ = crate::freellm_windows::lock(&shared).tracker.on_spawn(inputs.mode, now);
+                        if let (Some(vault), Some(path)) = (inputs.vault.clone(), settings_path.as_ref()) {
+                            let mut settings = settings;
+                            settings.last_started_vault = Some(vault);
+                            let _ = crate::settings::save(path, &settings);
+                        }
+                    }
+                    LaunchMsg::Done(inputs.mode, outcome)
                 }
                 Err(e) => LaunchMsg::StoreError(e),
             }
@@ -850,6 +950,16 @@ impl CerberusApp {
             state.set_notice(Some(Notice { kind: NoticeKind::Error, text: notice_text }));
         }
         state.reload_settings();
+        // Read once, like every other startup-only state here; no live refresh (see the struct's
+        // own doc comment on `vaults`).
+        let vault_settings = VaultSettings {
+            freellm_allow_customer_vaults: state.settings.freellm_allow_customer_vaults,
+            vaults_without_customer_data: state.settings.vaults_without_customer_data.clone(),
+            last_started_vault: state.settings.last_started_vault.clone(),
+        };
+        state.vaults = obsidian_json_path().map(|p| read_vaults(&p, &vault_settings)).unwrap_or_default();
+        state.selected_vault =
+            default_vault(&state.vaults, state.settings.last_started_vault.as_deref()).map(|v| v.id.clone());
         // `main` already picked the language and scanned the folder; only the skipped files are taken over.
         let lang_problems = crate::i18n::take_startup_problems();
         let paths = PathsPanel::new(&state.settings);
@@ -1001,15 +1111,32 @@ impl CerberusApp {
         self.launch_rx.is_some() || self.state.launching.is_some()
     }
 
-    fn start_launch(&mut self, ctx: &egui::Context, mode: Mode, confirmed_close: bool) {
+    fn start_launch(&mut self, ctx: &egui::Context, mode: Mode, confirmed_close: bool, confirmed_customer_data: bool) {
         if self.launch_rx.is_some() {
             return;
         }
         self.state.set_notice(None);
         self.state.launching = Some((mode, confirmed_close));
+        self.state.pending_customer_confirmed = confirmed_customer_data;
         self.control.set_launch_busy(ctx, true);
-        self.launch_rx = Some(spawn_launch(mode, confirmed_close, ctx.clone()));
+        let inputs = LaunchInputs {
+            mode,
+            confirmed_close,
+            confirmed_customer_data,
+            vault: self.state.selected_vault.clone(),
+        };
+        self.launch_rx = Some(spawn_launch(inputs, self.free.clone(), ctx.clone()));
         self.update.set_launch_running(true);
+    }
+
+    /// Clicking a mode button: `FreeLlm` shows the data-handling warning first, once per run;
+    /// every other click (and a FreeLlm click once already warned) starts the launch directly.
+    fn handle_mode_click(&mut self, ctx: &egui::Context, mode: Mode) {
+        if mode == Mode::FreeLlm && needs_freellm_warning(self.state.freellm_warned) {
+            self.state.confirm = Some(PendingConfirm { mode, kind: ConfirmKind::FreeLlmWarning, customer_confirmed: false });
+            return;
+        }
+        self.start_launch(ctx, mode, false, false);
     }
 
     fn input_mut(&mut self, slot: Slot) -> &mut String {
@@ -1252,8 +1379,9 @@ impl CerberusApp {
             mode_card_with_routing(self.state.mode, !self.routing_names.is_empty()),
             self.state.launching,
             self.update.start_block_reason().as_deref(),
+            Some(cockpit::VaultPick { list: &self.state.vaults, selected: &mut self.state.selected_vault }),
         ) {
-            self.start_launch(ctx, mode, false);
+            self.handle_mode_click(ctx, mode);
         }
 
         let open = self.detail.is_some();
@@ -1327,15 +1455,21 @@ impl CerberusApp {
     }
 
     fn draw_confirm(&mut self, ctx: &egui::Context) {
-        let Some(mode) = self.state.confirm else { return };
+        let Some(pending) = self.state.confirm else { return };
+        let (mode, kind, customer_confirmed) = (pending.mode, pending.kind, pending.customer_confirmed);
+        let (title, body, yes) = match kind {
+            ConfirmKind::Close => ("confirm.close.title", "confirm.close.body", "confirm.close.yes"),
+            ConfirmKind::FreeLlmWarning => ("freellm.warning.title", "freellm.warning.body", "freellm.warning.yes"),
+            ConfirmKind::CustomerData => ("vault.confirm.title", "vault.confirm.body", "vault.confirm.yes"),
+        };
         let mut answer: Option<bool> = None;
-        egui::Modal::new(egui::Id::unique("confirm-close")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("confirm-dialog")).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading(tr("confirm.close.title"));
-            ui.label(tr("confirm.close.body"));
+            ui.heading(tr(title));
+            ui.label(tr(body));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button(tr("confirm.close.yes")).clicked() {
+                if ui.button(tr(yes)).clicked() {
                     answer = Some(true);
                 }
                 if ui.button(tr("button.cancel")).clicked() {
@@ -1346,7 +1480,14 @@ impl CerberusApp {
         match answer {
             Some(true) => {
                 self.state.confirm = None;
-                self.start_launch(ctx, mode, true);
+                match kind {
+                    ConfirmKind::Close => self.start_launch(ctx, mode, true, customer_confirmed),
+                    ConfirmKind::FreeLlmWarning => {
+                        self.state.freellm_warned = true;
+                        self.start_launch(ctx, mode, false, false);
+                    }
+                    ConfirmKind::CustomerData => self.start_launch(ctx, mode, false, true),
+                }
             }
             Some(false) => self.state.confirm = None,
             None => {}
@@ -1449,12 +1590,73 @@ mod tests {
         s.apply_running(false, now);
         s.launching = Some((Mode::Max, false));
         s.apply_outcome(Mode::Max, LaunchOutcome::NeedsConfirmation, now);
-        assert_eq!(s.confirm, Some(Mode::Max));
+        assert_eq!(s.confirm, Some(PendingConfirm { mode: Mode::Max, kind: ConfirmKind::Close, customer_confirmed: false }));
         assert!(s.launching.is_none() && s.notice.is_none());
 
         s.apply_outcome(Mode::ApiKey, LaunchOutcome::MissingKey, now);
         assert_eq!(s.notice.as_ref().unwrap().kind, NoticeKind::Error);
         assert_eq!(s.mode, ModeDisplay::Closed);
+    }
+
+    #[test]
+    fn needs_freellm_warning_once_per_run() {
+        assert!(needs_freellm_warning(false));
+        assert!(!needs_freellm_warning(true));
+    }
+
+    #[test]
+    fn apply_outcome_customer_confirmation_sets_pending_with_flag() {
+        let now = Instant::now();
+        let mut s = AppState::new();
+        s.apply_outcome(Mode::FreeLlm, LaunchOutcome::NeedsCustomerConfirmation, now);
+        assert_eq!(
+            s.confirm,
+            Some(PendingConfirm { mode: Mode::FreeLlm, kind: ConfirmKind::CustomerData, customer_confirmed: false })
+        );
+        assert!(s.launching.is_none() && s.notice.is_none(), "handled by a dialog, not a toast");
+    }
+
+    #[test]
+    fn apply_outcome_needs_confirmation_keeps_customer_confirmed() {
+        let now = Instant::now();
+        let mut s = AppState::new();
+        // The attempt that just finished had already confirmed the customer-data gate (set by
+        // `start_launch`); `NeedsConfirmation` must carry that forward instead of resetting it.
+        s.pending_customer_confirmed = true;
+        s.apply_outcome(Mode::FreeLlm, LaunchOutcome::NeedsConfirmation, now);
+        assert_eq!(
+            s.confirm,
+            Some(PendingConfirm { mode: Mode::FreeLlm, kind: ConfirmKind::Close, customer_confirmed: true })
+        );
+    }
+
+    #[test]
+    fn apply_outcome_vault_blocked_sets_error_notice() {
+        let now = Instant::now();
+        let mut s = AppState::new();
+        s.apply_outcome(Mode::FreeLlm, LaunchOutcome::VaultBlocked, now);
+        assert!(s.confirm.is_none());
+        let notice = s.notice.as_ref().unwrap();
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(!notice.text.is_empty());
+    }
+
+    #[test]
+    fn esc_cancels_every_confirm_kind() {
+        for kind in [ConfirmKind::Close, ConfirmKind::FreeLlmWarning, ConfirmKind::CustomerData] {
+            assert_eq!(
+                esc_target(false, false, true, false, false),
+                EscTarget::Confirm,
+                "confirm open ({kind:?}) must be the Esc target"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_inputs_pick_key_slot_per_mode() {
+        assert_eq!(key_slot_for(Mode::Max), None);
+        assert_eq!(key_slot_for(Mode::ApiKey), Some(Slot::ApiKey));
+        assert_eq!(key_slot_for(Mode::FreeLlm), Some(Slot::FreeLlmKey));
     }
 
     #[test]

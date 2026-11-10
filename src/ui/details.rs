@@ -446,7 +446,7 @@ mod tests {
                                 }],
                             );
                             let card = crate::view::mode_card(crate::view::ModeDisplay::Max);
-                            crate::ui::cockpit::mode_card_ui(ui, card, Some((crate::launcher::Mode::Max, false)), None);
+                            crate::ui::cockpit::mode_card_ui(ui, card, Some((crate::launcher::Mode::Max, false)), None, None);
                             let figs = crate::ui::cockpit::figures(&report, &balance, true);
                             crate::ui::cockpit::figure_cards(ui, &figs, Some(kind));
                             animated_area(ui, egui::Id::unique("t-area"), openness, |ui| show(ui, kind, &data, &mut view));
@@ -456,6 +456,49 @@ mod tests {
                         output.textures_delta.clear();
                     }
                 }
+            }
+        }
+    }
+
+    /// The vault picker row (one vault, then three) draws without panicking at a narrow and a wide
+    /// window width.
+    #[test]
+    fn mode_card_renders_vault_pickers_without_panicking() {
+        use crate::vaults::Vault;
+        use std::path::PathBuf;
+
+        let make_vaults = |n: usize| -> Vec<Vault> {
+            (0..n)
+                .map(|i| Vault {
+                    id: format!("vault-{i}"),
+                    path: PathBuf::from(format!(r"C:\Vaults\Vault{i}")),
+                    last_opened: None,
+                    is_customer: false,
+                    open: false,
+                })
+                .collect()
+        };
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let card = crate::view::mode_card(crate::view::ModeDisplay::Closed);
+        for width in [360.0, 520.0] {
+            for count in [1, 3] {
+                let vaults = make_vaults(count);
+                let mut selected = vaults.first().map(|v| v.id.clone());
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    crate::ui::cockpit::mode_card_ui(
+                        ui,
+                        card.clone(),
+                        None,
+                        None,
+                        Some(crate::ui::cockpit::VaultPick { list: &vaults, selected: &mut selected }),
+                    );
+                });
+                output.textures_delta.clear();
             }
         }
     }

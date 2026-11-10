@@ -333,11 +333,20 @@ mod tests {
     fn mode_card_green_only_for_max() {
         assert_eq!(mode_card(ModeDisplay::Max).tone, Tone::Green);
         assert_eq!(mode_card(ModeDisplay::ApiKey).tone, Tone::Amber);
+        assert_eq!(mode_card(ModeDisplay::FreeLlm).tone, Tone::Cyan);
         assert_eq!(mode_card(ModeDisplay::Unknown).tone, Tone::AmberOutline);
         assert_eq!(mode_card(ModeDisplay::Closed).tone, Tone::Neutral);
-        for m in [ModeDisplay::ApiKey, ModeDisplay::Unknown, ModeDisplay::Closed] {
+        for m in [ModeDisplay::ApiKey, ModeDisplay::FreeLlm, ModeDisplay::Unknown, ModeDisplay::Closed] {
             assert_ne!(mode_card(m).tone, Tone::Green);
         }
+    }
+
+    #[test]
+    fn mode_card_freellm_is_cyan_with_title_and_hint() {
+        let card = mode_card(ModeDisplay::FreeLlm);
+        assert_eq!(card.tone, Tone::Cyan);
+        assert_eq!(card.title, "FreeLLM");
+        assert!(!card.hint.is_empty() && card.hint != "view.mode.freellm.hint");
     }
 
     #[test]

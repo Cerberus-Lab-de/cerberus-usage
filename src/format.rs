@@ -130,19 +130,18 @@ pub fn outcome_message(mode: Mode, outcome: LaunchOutcome) -> Option<String> {
         LaunchOutcome::NeedsConfirmation => None,
         LaunchOutcome::CloseTimedOut => Some(tr("format.outcome.close_timed_out")),
         LaunchOutcome::ProcessCheckFailed => Some(tr("format.outcome.process_check_failed")),
+        // `MissingKey` is shared between `ApiKey` and `FreeLlm` (see `launcher::launch`'s doc
+        // comment): the text must say which key is missing.
         LaunchOutcome::MissingKey => {
-            Some(tr_args("format.outcome.missing_key", &[("settings", &tr("ui.settings"))]))
+            let key = if mode == Mode::FreeLlm { "format.outcome.missing_freellm_key" } else { "format.outcome.missing_key" };
+            Some(tr_args(key, &[("settings", &tr("ui.settings"))]))
         }
         LaunchOutcome::ObsidianNotFound => Some(tr("format.outcome.not_found")),
         LaunchOutcome::ObsidianUnavailable(e) => Some(e.to_string()),
-        // TODO(Task 11/10): real FreeLLM/vault/close texts (`format.outcome.{freellm_not_running,
-        // freellm_url_invalid,vault_blocked,missing_freellm_key}`, `freellm.warning.*`,
-        // `vault.confirm.*`, a "closed" notice key). Minimal compile fix for now, same approach
-        // Task 4 used for `Mode::FreeLlm`: reuse an existing key, final texts come later.
-        // `NeedsCustomerConfirmation`, like `NeedsConfirmation`, is handled by a dialog, not a toast.
-        LaunchOutcome::FreeLlmNotRunning => Some(tr("format.outcome.not_found")),
-        LaunchOutcome::FreeLlmUrlInvalid => Some(tr("format.outcome.not_found")),
-        LaunchOutcome::VaultBlocked => Some(tr("format.outcome.not_found")),
+        LaunchOutcome::FreeLlmNotRunning => Some(tr("format.outcome.freellm_not_running")),
+        LaunchOutcome::FreeLlmUrlInvalid => Some(tr("format.outcome.freellm_url_invalid")),
+        LaunchOutcome::VaultBlocked => Some(tr("format.outcome.vault_blocked")),
+        // Both are handled by a dialog (`draw_confirm`), never a toast.
         LaunchOutcome::NeedsCustomerConfirmation => None,
         LaunchOutcome::Closed => None,
     }
@@ -239,8 +238,42 @@ mod tests {
     }
 
     #[test]
+    fn freellm_mode_label_in_de_and_en() {
+        use crate::i18n::with_language;
+        assert_eq!(mode_label(Mode::FreeLlm), "FreeLLM");
+        with_language("en", || assert_eq!(mode_label(Mode::FreeLlm), "FreeLLM"));
+    }
+
+    #[test]
+    fn every_new_outcome_has_text_in_de_and_en() {
+        use crate::i18n::with_language;
+        let cases = [
+            (Mode::FreeLlm, LaunchOutcome::FreeLlmNotRunning, "format.outcome.freellm_not_running"),
+            (Mode::FreeLlm, LaunchOutcome::FreeLlmUrlInvalid, "format.outcome.freellm_url_invalid"),
+            (Mode::FreeLlm, LaunchOutcome::VaultBlocked, "format.outcome.vault_blocked"),
+            (Mode::FreeLlm, LaunchOutcome::MissingKey, "format.outcome.missing_freellm_key"),
+        ];
+        for (mode, outcome, key) in cases {
+            for lang in ["de", "en"] {
+                with_language(lang, || {
+                    let text = outcome_message(mode, outcome.clone()).unwrap();
+                    assert!(!text.is_empty(), "{lang}: {key} is empty");
+                    assert_ne!(text, key, "{lang}: {key} has no translated text");
+                });
+            }
+        }
+        // ApiKey's MissingKey must stay on the existing "API key" wording, not the FreeLLM one.
+        with_language("de", || {
+            assert!(outcome_message(Mode::ApiKey, LaunchOutcome::MissingKey).unwrap().contains("API-Key"));
+            assert!(outcome_message(Mode::FreeLlm, LaunchOutcome::MissingKey).unwrap().contains("FreeLLM"));
+        });
+    }
+
+    #[test]
     fn outcome_messages_cover_all_but_confirmation() {
         assert!(outcome_message(Mode::Max, LaunchOutcome::NeedsConfirmation).is_none());
+        assert!(outcome_message(Mode::FreeLlm, LaunchOutcome::NeedsCustomerConfirmation).is_none());
+        assert!(outcome_message(Mode::Max, LaunchOutcome::Closed).is_none());
         for o in [
             LaunchOutcome::Started,
             LaunchOutcome::CloseTimedOut,

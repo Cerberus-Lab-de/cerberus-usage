@@ -12,6 +12,7 @@ use crate::format::{cost_note, progress_text, requests_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
 use crate::launcher::Mode;
 use crate::report::{Bucket, Report};
+use crate::vaults::Vault;
 use crate::view::{DetailKind, ModeCard, Tone};
 
 const CARD_RADIUS: u8 = 10;
@@ -53,14 +54,29 @@ fn mode_colors(tone: Tone) -> (Color32, Stroke, Color32) {
     }
 }
 
-/// The big mode card with both start buttons. Returns the mode whose button was clicked.
-/// While a launch runs both buttons are off and a spinner shows what happens.
-/// `blocked`: why neither button may be used now (an update is running).
+/// The vault list and where to write the user's choice, for the picker row of the mode card.
+/// Hidden entirely when the list is empty (see `mode_card_ui`).
+pub struct VaultPick<'a> {
+    pub list: &'a [Vault],
+    pub selected: &'a mut Option<String>,
+}
+
+/// Short, user-facing label for a vault: its folder name, or the vault id if the path has none
+/// (e.g. a bare drive root).
+fn vault_label(v: &Vault) -> String {
+    v.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| v.id.clone())
+}
+
+/// The big mode card with the three start buttons and, above them, the vault picker. Returns the
+/// mode whose button was clicked. While a launch runs every button is off and a spinner shows what
+/// happens. `blocked`: why no button may be used now (an update is running). `vaults`: the vault
+/// list for the picker row; `None` or an empty list hides the row entirely.
 pub fn mode_card_ui(
     ui: &mut egui::Ui,
     card: ModeCard,
     launching: Option<(Mode, bool)>,
     blocked: Option<&str>,
+    vaults: Option<VaultPick>,
 ) -> Option<Mode> {
     let (fill, stroke, title_color) = mode_colors(card.tone);
     let mut start = None;
@@ -75,8 +91,27 @@ pub fn mode_card_ui(
             ui.label(big(card.title).color(title_color));
             ui.label(RichText::new(card.hint).color(MUTED));
             ui.add_space(4.0);
+            if let Some(pick) = vaults
+                && !pick.list.is_empty()
+            {
+                let shown = pick
+                    .selected
+                    .as_deref()
+                    .and_then(|id| pick.list.iter().find(|v| v.id == id))
+                    .map(vault_label)
+                    .unwrap_or_else(|| tr("vault.picker.label"));
+                egui::ComboBox::from_id_salt("freellm-vault-picker").selected_text(shown).show_ui(ui, |ui| {
+                    for v in pick.list {
+                        let is_sel = pick.selected.as_deref() == Some(v.id.as_str());
+                        if ui.selectable_label(is_sel, vault_label(v)).clicked() {
+                            *pick.selected = Some(v.id.clone());
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
             let idle = launching.is_none() && blocked.is_none();
-            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
             ui.horizontal(|ui| {
                 let max = egui::Button::new(RichText::new(tr("button.start_max")).strong().color(TEXT))
                     .fill(PANEL2)
@@ -101,6 +136,18 @@ pub fn mode_card_ui(
                 };
                 if api.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     start = Some(Mode::ApiKey);
+                }
+                let free = egui::Button::new(RichText::new(tr("button.freellm")).strong().color(CYAN))
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.5, CYAN))
+                    .min_size(vec2(width, 36.0));
+                let free = ui.add_enabled(idle, free);
+                let free = match blocked {
+                    Some(text) => free.on_disabled_hover_text(text),
+                    None => free,
+                };
+                if free.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    start = Some(Mode::FreeLlm);
                 }
             });
             if let Some((_, confirmed)) = launching {
