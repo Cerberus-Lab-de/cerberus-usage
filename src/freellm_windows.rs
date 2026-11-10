@@ -123,6 +123,13 @@ impl Tracker {
     /// Called when Obsidian is spawned with a mode.
     /// Closes any open window at its last_seen, then opens a new one
     /// only for FreeLlm. Saves immediately.
+    ///
+    /// Not yet called from behind a `SharedFree` lock anywhere in production (as of Task 10, the
+    /// launch path still hard-codes `vault: None` and does not touch the tracker at all — see the
+    /// TODO in `ui::spawn_launch`). If a future task wires this in while a `SharedFree` is locked,
+    /// it needs the same lock-released-before-the-write treatment `observe`/`observe_mut` got here:
+    /// this method still saves synchronously under `&mut self` and must not be called while a
+    /// shared lock protecting that `&mut self` is held.
     pub fn on_spawn(&mut self, mode: Mode, now: DateTime<Utc>) -> io::Result<()> {
         // Close any open window
         if let Some(idx) = self.windows.iter().rposition(|w| w.end.is_none()) {
@@ -149,11 +156,32 @@ impl Tracker {
     ///   marks that we've seen it running, saves at most every 30s
     /// - `Some(false)`: not running - closes open window at last_seen
     ///   only if we saw it running or window is >= 60s old
+    ///
+    /// Convenience wrapper around [`Self::observe_mut`] + the save it may trigger. A caller that
+    /// holds this `Tracker` behind a lock shared with other threads (e.g. the UI's per-frame read)
+    /// should use `observe_mut` directly instead and do the disk write after releasing the lock —
+    /// see `observe_mut`'s own doc for why.
     pub fn observe(&mut self, obsidian_running: Option<bool>, now: DateTime<Utc>) -> io::Result<()> {
+        if self.observe_mut(obsidian_running, now) {
+            self.save(now)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The in-memory half of [`Self::observe`]: applies the exact same rules, but never touches
+    /// disk. Returns whether a save is now due (the same throttling/closing rules `observe` always
+    /// had). Exists so a caller holding this `Tracker` behind a shared lock (a `SharedFree`) can
+    /// mutate it and learn "a save is due" without the disk write itself happening while that lock
+    /// is held — a lock shared with a per-frame UI read or another thread must never be held across
+    /// a potentially blocking file write (see `write_windows_atomic`, `Self::path`, `Self::windows`,
+    /// `Self::mark_saved`, which together let the caller do that write after unlocking and then
+    /// record it).
+    pub fn observe_mut(&mut self, obsidian_running: Option<bool>, now: DateTime<Utc>) -> bool {
         match obsidian_running {
             None => {
                 // Unknown: do nothing
-                Ok(())
+                false
             }
             Some(true) => {
                 if let Some(idx) = self.windows.iter().rposition(|w| w.end.is_none()) {
@@ -162,16 +190,9 @@ impl Tracker {
                         self.seen_running_in_current = true;
                     }
                     // Throttle saves to every 30 seconds
-                    let should_save = self.last_save.map_or(true, |last| {
-                        (now - last).num_seconds() >= 30
-                    });
-                    if should_save {
-                        self.save(now)
-                    } else {
-                        Ok(())
-                    }
+                    self.last_save.map_or(true, |last| (now - last).num_seconds() >= 30)
                 } else {
-                    Ok(())
+                    false
                 }
             }
             Some(false) => {
@@ -182,12 +203,12 @@ impl Tracker {
                         || (now - window.start).num_seconds() >= 60
                     {
                         self.windows[idx].end = Some(window.last_seen);
-                        self.save(now)
+                        true
                     } else {
-                        Ok(())
+                        false
                     }
                 } else {
-                    Ok(())
+                    false
                 }
             }
         }
@@ -203,17 +224,38 @@ impl Tracker {
         self.windows.iter().any(|w| w.end.is_none())
     }
 
+    /// The file this tracker persists to. For a caller that extracts `windows()` and this path from
+    /// behind a shared lock to call `write_windows_atomic` after unlocking (see `observe_mut`).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Records that a save at `now` just happened. In memory only: call this after a successful
+    /// `write_windows_atomic` done outside whatever lock protects this tracker (see `observe_mut`).
+    pub fn mark_saved(&mut self, now: DateTime<Utc>) {
+        self.last_save = Some(now);
+    }
+
     /// Saves the windows to disk atomically.
     fn save(&mut self, now: DateTime<Utc>) -> io::Result<()> {
-        let file = WindowsFile {
-            version: 1,
-            windows: self.windows.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-        write_atomic(&self.path, &bytes)?;
+        write_windows_atomic(&self.path, &self.windows)?;
         self.last_save = Some(now);
         Ok(())
     }
+}
+
+/// Writes `windows` to `path` exactly as `Tracker::save` would, but as a free function that needs
+/// neither `&mut Tracker` nor any lock: for a caller that already copied `windows()` and `path()`
+/// out from behind a shared lock (see `Tracker::observe_mut`), so the disk write itself — a
+/// `fs::File::create` + `write_all` + `sync_all` + `fs::rename`, each retried on a transient failure
+/// — never happens while that lock is held.
+pub fn write_windows_atomic(path: &Path, windows: &[Window]) -> io::Result<()> {
+    let file = WindowsFile {
+        version: 1,
+        windows: windows.to_vec(),
+    };
+    let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
+    write_atomic(path, &bytes)
 }
 
 /// Checks if a log record belongs to a FreeLLM window.

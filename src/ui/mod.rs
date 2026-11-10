@@ -597,11 +597,42 @@ fn proc_answer(code: u8) -> Option<bool> {
     }
 }
 
-/// One poll tick's work on the shared FreeLLM state: observes the process answer, and, only while a
-/// FreeLLM window is open, re-reads the vault list and settings to decide whether a customer vault
-/// is currently open. Returns true if anything observable (`free_running` or `locked_vault_open`)
-/// changed, so the caller knows whether to request a repaint. Pure except for the lock and the two
-/// file reads; never holds the lock across either read.
+/// Runs `Tracker::observe_mut` under `shared`'s lock, then — only if a save is now due — persists
+/// the windows to disk with the lock released, re-locking only to record `mark_saved`. The disk
+/// write (`write_windows_atomic`: create, write, `sync_all`, rename, each retried on a transient
+/// failure) never happens while the lock is held: that lock is also taken once per frame by the UI
+/// thread and by the worker thread, so holding it across a write would be the same freeze hazard as
+/// holding it across a file read. A failed write is swallowed (best effort, same as every other
+/// background persistence in this app): the in-memory state is still correct, and a later tick with
+/// a save due will just try again. Returns `(free_running_before, free_running_after)`.
+fn observe_and_persist(
+    shared: &crate::freellm_windows::SharedFree,
+    answer: Option<bool>,
+    now: DateTime<chrono::Utc>,
+) -> (bool, bool) {
+    let (before, after, due_save) = {
+        let mut guard = crate::freellm_windows::lock(shared);
+        let before = guard.tracker.free_running();
+        let needs_save = guard.tracker.observe_mut(answer, now);
+        let after = guard.tracker.free_running();
+        let due_save = needs_save.then(|| (guard.tracker.path().to_path_buf(), guard.tracker.windows().to_vec()));
+        (before, after, due_save)
+    };
+    if let Some((path, windows)) = due_save
+        && crate::freellm_windows::write_windows_atomic(&path, &windows).is_ok()
+    {
+        crate::freellm_windows::lock(shared).tracker.mark_saved(now);
+    }
+    (before, after)
+}
+
+/// One poll tick's work on the shared FreeLLM state: observes the process answer (see
+/// [`observe_and_persist`], which keeps the disk write off this lock), and, only while a FreeLLM
+/// window is open, re-reads the vault list and settings to decide whether a customer vault is
+/// currently open. Returns true if anything observable (`free_running` or `locked_vault_open`)
+/// changed, so the caller knows whether to request a repaint. The lock is never held across a file
+/// read or a disk write: `observe_and_persist` releases it before writing, and the two reads below
+/// (`settings::load`, `read_vaults`) run between two short, separate lock scopes.
 ///
 /// `locked_vault_open` is forced to `false` whenever the settings file is unreadable — not just left
 /// alone — because `settings::load` always returns a usable (default) `Settings` even on failure, and
@@ -614,16 +645,8 @@ fn poll_step(
     vault_file: &Path,
     settings_path: &Path,
 ) -> bool {
-    // Lock held only long enough to observe and read the three bools -- released before either
-    // file read below.
-    let (was_free_running, was_locked, free_running_now) = {
-        let mut guard = crate::freellm_windows::lock(shared);
-        let was_free_running = guard.tracker.free_running();
-        let was_locked = guard.locked_vault_open;
-        let _ = guard.tracker.observe(answer, now);
-        let free_running_now = guard.tracker.free_running();
-        (was_free_running, was_locked, free_running_now)
-    };
+    let was_locked = crate::freellm_windows::lock(shared).locked_vault_open;
+    let (was_free_running, free_running_now) = observe_and_persist(shared, answer, now);
     // Only while a FreeLLM window is open is there anything to warn about; otherwise no vault can
     // be "locked" in the sense this banner cares about, and the file reads are skipped entirely.
     let new_locked = if free_running_now {
@@ -671,12 +694,11 @@ fn spawn_mode_poller(ctx: egui::Context, shared: crate::freellm_windows::SharedF
                         poll_step(&shared, answer, chrono::Utc::now(), &vault_file, &settings_path)
                     }
                     // Without both paths the locked-vault check cannot run; still observe the
-                    // process answer so `free_running` stays accurate.
+                    // process answer (lock-free write, same as `poll_step`) so `free_running`
+                    // stays accurate.
                     _ => {
-                        let mut guard = crate::freellm_windows::lock(&shared);
-                        let before = guard.tracker.free_running();
-                        let _ = guard.tracker.observe(answer, chrono::Utc::now());
-                        before != guard.tracker.free_running()
+                        let (before, after) = observe_and_persist(&shared, answer, chrono::Utc::now());
+                        before != after
                     }
                 };
                 if last != answer || state_changed {
@@ -1961,9 +1983,19 @@ mod tests {
     }
 
     #[test]
-    fn poll_step_with_unreadable_obsidian_json_is_false_not_panic() {
+    fn poll_step_with_unreadable_obsidian_json_does_not_panic_and_recovers_once_readable() {
+        // `read_vaults` already returns an empty list for a missing or malformed `obsidian.json`
+        // (covered directly by `vaults::missing_file_returns_empty` and
+        // `vaults::malformed_json_returns_empty`), so `locked_vault_open(&[])` is trivially `false`
+        // by construction -- asserting only "unreadable -> false" here would prove nothing beyond
+        // "does not panic" (`poll_step` always returning `false` would pass it too). What this test
+        // actually pins down: a malformed file never panics and leaves the flag at its safe
+        // default, AND a later tick where the same path becomes readable with an open customer
+        // vault flips the flag to `true` -- proving `poll_step` really took the vault-reading
+        // branch both times, rather than the first `false` being incidental.
         let dir = tempfile::tempdir().unwrap();
-        let vault_file = dir.path().join("does-not-exist.json"); // read_vaults: missing -> empty, no panic
+        let vault_file = dir.path().join("obsidian.json");
+        std::fs::write(&vault_file, "{ not json").unwrap(); // malformed, not just missing
         let settings_path = dir.path().join("settings.json");
         crate::settings::save(&settings_path, &Settings::default()).unwrap();
         let now = chrono::Utc::now();
@@ -1974,7 +2006,21 @@ mod tests {
         assert!(crate::freellm_windows::lock(&shared).tracker.free_running());
 
         poll_step(&shared, Some(true), now, &vault_file, &settings_path);
-        assert!(!crate::freellm_windows::lock(&shared).locked_vault_open);
+        assert!(
+            !crate::freellm_windows::lock(&shared).locked_vault_open,
+            "malformed obsidian.json must not panic and must default to false"
+        );
+
+        // The file becomes readable, with an open customer vault: the flag must flip to true. If
+        // the earlier `false` had been incidental (e.g. a bug that always returns `false`), this
+        // assertion is what would catch it.
+        write_vault_json(&vault_file, true);
+        let t1 = now + chrono::Duration::seconds(5);
+        poll_step(&shared, Some(true), t1, &vault_file, &settings_path);
+        assert!(
+            crate::freellm_windows::lock(&shared).locked_vault_open,
+            "once the file is readable again with an open customer vault, the flag must flip true"
+        );
     }
 
     #[test]
