@@ -12,7 +12,7 @@ use crate::format::{cost_note, progress_text, requests_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
 use crate::launcher::Mode;
 use crate::report::{Bucket, Report};
-use crate::vaults::Vault;
+use crate::vaults::{Vault, same_path, vault_key};
 use crate::view::{DetailKind, ModeCard, Tone};
 
 const CARD_RADIUS: u8 = 10;
@@ -58,6 +58,7 @@ fn mode_colors(tone: Tone) -> (Color32, Stroke, Color32) {
 /// Hidden entirely when the list is empty (see `mode_card_ui`).
 pub struct VaultPick<'a> {
     pub list: &'a [Vault],
+    /// The picked vault's path (`vaults::vault_key`), never its `obsidian.json` id.
     pub selected: &'a mut Option<String>,
 }
 
@@ -98,25 +99,31 @@ pub fn mode_card_ui(
                     // A single vault: nothing to pick, so no combo — a plain label, per the brief
                     // ("label only for one vault"). Still seeds `selected` so the launch request
                     // carries a vault even if nothing was ever clicked.
-                    if pick.selected.as_deref() != Some(only.id.as_str()) {
-                        *pick.selected = Some(only.id.clone());
+                    // The selection key is the vault path (`vaults::vault_key`), never the id.
+                    let key = vault_key(only);
+                    if pick.selected.as_deref() != Some(key.as_str()) {
+                        *pick.selected = Some(key);
                     }
                     ui.label(RichText::new(vault_label(only)).color(MUTED));
                 } else {
+                    let is_selected = |v: &Vault| pick.selected.as_deref().is_some_and(|s| same_path(s, &vault_key(v)));
                     let shown = pick
-                        .selected
-                        .as_deref()
-                        .and_then(|id| pick.list.iter().find(|v| v.id == id))
+                        .list
+                        .iter()
+                        .find(|v| is_selected(v))
                         .map(vault_label)
                         .unwrap_or_else(|| tr("vault.picker.label"));
+                    let mut clicked = None;
                     egui::ComboBox::from_id_salt("freellm-vault-picker").selected_text(shown).show_ui(ui, |ui| {
                         for v in pick.list {
-                            let is_sel = pick.selected.as_deref() == Some(v.id.as_str());
-                            if ui.selectable_label(is_sel, vault_label(v)).clicked() {
-                                *pick.selected = Some(v.id.clone());
+                            if ui.selectable_label(is_selected(v), vault_label(v)).clicked() {
+                                clicked = Some(vault_key(v));
                             }
                         }
                     });
+                    if clicked.is_some() {
+                        *pick.selected = clicked;
+                    }
                 }
                 ui.add_space(4.0);
             }

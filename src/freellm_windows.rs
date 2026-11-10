@@ -302,6 +302,17 @@ pub fn lock(shared: &SharedFree) -> MutexGuard<'_, FreeShared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Serializes the "snapshot + `write_windows_atomic`" step of every writer of
+/// `freellm-windows.json` (the launch thread and the mode poller), so two writes never race on the
+/// same `.tmp` file and an older snapshot never lands on disk after a newer one. Deliberately a
+/// separate lock from `SharedFree`: it is held across the file write, the `SharedFree` lock never is.
+/// Lock order is always this one first, then `SharedFree` (briefly, for the snapshot), never the
+/// other way round.
+pub fn persist_lock() -> MutexGuard<'static, ()> {
+    static PERSIST: Mutex<()> = Mutex::new(());
+    PERSIST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

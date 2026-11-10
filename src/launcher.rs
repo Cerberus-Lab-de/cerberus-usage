@@ -206,7 +206,9 @@ pub fn launch(sys: &dyn System, req: &LaunchRequest) -> LaunchOutcome {
     // FreeLlm-only checks: URL parse, customer-data gate, TCP preflight. None of these ever
     // touches a running Obsidian; `canonical_url` is kept alive for the `spawn` call below.
     let canonical_url = if req.mode == Mode::FreeLlm {
-        let url = match freellm::parse_local_url(req.freellm_url.unwrap_or("")) {
+        // `None` = no address stored: use the default, exactly as the settings doc and the drawer's
+        // placeholder promise.
+        let url = match freellm::parse_local_url(req.freellm_url.unwrap_or(freellm::DEFAULT_URL)) {
             Ok(u) => u,
             Err(_) => return LaunchOutcome::FreeLlmUrlInvalid,
         };
@@ -883,8 +885,29 @@ mod tests {
         assert_eq!(launch(&sys, &req), LaunchOutcome::Started);
         let spec = sys.last_spec();
         assert_eq!(spec.mode, Mode::FreeLlm);
+        assert_eq!(spec.key, Some(FAKE_FREELLM_KEY.to_string()), "the FreeLLM key reaches spawn");
         assert_eq!(spec.vault, Some(r"C:\Vaults\Mine".to_string()));
         assert_eq!(spec.base_url, Some("http://localhost:31415".to_string()));
+    }
+
+    #[test]
+    fn freellm_with_no_stored_url_uses_default() {
+        // `Settings.freellm_url: None` means "use the default address" (UI hint, settings doc).
+        // `launch` must apply `freellm::DEFAULT_URL`, not fail on an empty string.
+        let sys = FakeSystem::new(true, 0);
+        let req = LaunchRequest {
+            mode: Mode::FreeLlm,
+            key: Some(FAKE_FREELLM_KEY),
+            freellm_url: None,
+            vault: Some(r"C:\Vaults\NonCustomer"),
+            vault_is_customer: false,
+            allow_customer_vaults: false,
+            confirmed_close: false,
+            confirmed_customer_data: false,
+        };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::Started);
+        assert_eq!(sys.count("tcp_reachable"), 1, "the preflight ran against the default address");
+        assert_eq!(sys.last_spec().base_url, Some(freellm::DEFAULT_URL.to_string()));
     }
 
     #[test]

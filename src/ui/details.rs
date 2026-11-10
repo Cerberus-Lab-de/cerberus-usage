@@ -538,7 +538,12 @@ mod tests {
                 });
                 output.textures_delta.clear();
                 if count == 1 {
-                    assert_eq!(selected, Some(vaults[0].id.clone()), "width {width}: single vault must self-select");
+                    // The selection key is the vault PATH, never the obsidian.json id.
+                    assert_eq!(
+                        selected,
+                        Some(vaults[0].path.to_string_lossy().into_owned()),
+                        "width {width}: single vault must self-select by path"
+                    );
                 } else {
                     assert_eq!(selected, None, "width {width}: the combo must never force a pick on its own");
                 }

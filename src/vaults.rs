@@ -40,9 +40,10 @@ pub struct Vault {
 pub struct VaultSettings {
     /// FreeLLM may open vaults that contain customer data. Default false.
     pub freellm_allow_customer_vaults: bool,
-    /// Vault ids that do NOT contain customer data. Inverted so "unknown" = customer.
+    /// Vault paths (see [`vault_key`]) that do NOT contain customer data. Inverted so "unknown" =
+    /// customer. Compared with [`same_path`].
     pub vaults_without_customer_data: Vec<String>,
-    /// The vault id last started (any mode), used for default ordering.
+    /// The vault path (see [`vault_key`]) last started (any mode), used for the default pick.
     pub last_started_vault: Option<String>,
 }
 
@@ -55,10 +56,17 @@ pub enum LaunchGate {
     BlockCustomer,
 }
 
+/// The one key that identifies a vault everywhere in this app: its path as text. Used for the
+/// picker selection, `last_started_vault`, `vaults_without_customer_data` and the launch itself
+/// (`obsidian://open?path=…`). The `obsidian.json` id is never used as a key.
+pub fn vault_key(v: &Vault) -> String {
+    v.path.to_string_lossy().into_owned()
+}
+
 /// Reads and parses `obsidian.json` from the given path.
 /// Returns `Ok(Vec<Vault>)` sorted by last-opened desc, then path.
 /// Missing/empty/malformed file -> empty list (no panic).
-/// Unknown vault ids are treated as customer vaults (inverted list).
+/// A vault whose path is not in `vaults_without_customer_data` is a customer vault (inverted list).
 pub fn read_vaults(
     obsidian_json_path: &Path,
     settings: &VaultSettings,
@@ -88,7 +96,10 @@ pub fn read_vaults(
             let last_opened = v.ts.and_then(|ms| {
                 DateTime::from_timestamp_millis(ms as i64)
             });
-            let is_customer = !settings.vaults_without_customer_data.contains(&id);
+            // Keyed by path, with the same rule as `Settings::vault_is_customer`, so the two can
+            // never disagree about the same vault.
+            let key = path.to_string_lossy();
+            let is_customer = !settings.vaults_without_customer_data.iter().any(|p| same_path(p, &key));
             let open = v.open.unwrap_or(false);
             Some(Vault {
                 id,
@@ -113,12 +124,14 @@ pub fn read_vaults(
     vaults
 }
 
-/// The default vault for launch: last-started if still present, else first in sorted order.
+/// The default vault for launch: last-started (a vault path, compared with [`same_path`]) if still
+/// present, else first in sorted order.
 pub fn default_vault<'a>(vaults: &'a [Vault], last_started: Option<&str>) -> Option<&'a Vault> {
-    if let Some(id) = last_started
-        && let Some(v) = vaults.iter().find(|v| v.id == id) {
-            return Some(v);
-        }
+    if let Some(last) = last_started
+        && let Some(v) = vaults.iter().find(|v| same_path(&v.path.to_string_lossy(), last))
+    {
+        return Some(v);
+    }
     vaults.first()
 }
 
@@ -131,13 +144,12 @@ pub fn check_launch_gate(vault: &Vault, settings: &VaultSettings) -> LaunchGate 
     }
 }
 
-/// Whether a customer vault is currently open in Obsidian. An always-on safety reminder for the
-/// locked-vault banner while a FreeLLM session is active: deliberately simple, and deliberately NOT
-/// gated by `freellm_allow_customer_vaults` — that switch only affects whether FreeLLM may launch a
-/// customer vault in the first place (`check_launch_gate`), not whether the user is reminded that one
-/// is open right now.
-pub fn locked_vault_open(vaults: &[Vault]) -> bool {
-    vaults.iter().any(|v| v.open && v.is_customer)
+/// Whether a *locked* vault is currently open in Obsidian: a customer vault while the
+/// `freellm_allow_customer_vaults` switch is off (spec: "Ist ein gesperrter Vault geöffnet
+/// (Schalter aus)"). With the switch on no vault is locked for FreeLLM, so this is always `false`.
+/// Drives the locked-vault banner while a FreeLLM window is open.
+pub fn locked_vault_open(vaults: &[Vault], allow_customer_vaults: bool) -> bool {
+    !allow_customer_vaults && vaults.iter().any(|v| v.open && v.is_customer)
 }
 
 /// Path to Obsidian's own vault list (`obsidian.json`). In a debug build, `CERBERUS_USAGE_OBSIDIAN_JSON`
@@ -163,8 +175,24 @@ pub fn obsidian_json_path() -> Option<PathBuf> {
 pub fn build_obsidian_uri(vault_path: &Path) -> String {
     // Convert to string with forward slashes for consistent encoding on Windows
     let path_str = vault_path.to_string_lossy().replace('\\', "/");
-    let encoded = urlencoding::encode(&path_str);
-    format!("obsidian://open?path={}", encoded)
+    format!("obsidian://open?path={}", percent_encode(&path_str))
+}
+
+/// RFC 3986 percent-encoding: every byte of the UTF-8 form outside the unreserved set
+/// `A-Z a-z 0-9 - . _ ~` becomes `%XX` (uppercase hex). Hand-written on purpose (no URL crate).
+fn percent_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len() * 3);
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Compares two path strings for equality without touching the filesystem.
@@ -265,26 +293,28 @@ mod tests {
     }
 
     #[test]
-    fn unknown_vault_id_is_customer() {
+    fn unknown_vault_path_is_customer() {
         let dir = tempdir().unwrap();
         let json = r#"{"vaults": {"id1": {"path": "C:\\A", "ts": 1000}}}"#;
         let path = write_json(dir.path(), json);
         let settings = VaultSettings {
-            vaults_without_customer_data: vec!["id2".to_string()], // id1 NOT in list
+            // Only another vault's path is listed; the id of this one must not count either.
+            vaults_without_customer_data: vec![r"C:\B".to_string(), "id1".to_string()],
             ..Default::default()
         };
         let v = read_vaults(&path, &settings);
         assert_eq!(v.len(), 1);
-        assert!(v[0].is_customer); // inverted list: id1 not in list -> customer
+        assert!(v[0].is_customer); // inverted list: C:\A not in list -> customer
     }
 
     #[test]
-    fn vault_in_allowlist_is_not_customer() {
+    fn vault_path_in_allowlist_is_not_customer() {
         let dir = tempdir().unwrap();
         let json = r#"{"vaults": {"id1": {"path": "C:\\A", "ts": 1000}}}"#;
         let path = write_json(dir.path(), json);
         let settings = VaultSettings {
-            vaults_without_customer_data: vec!["id1".to_string()],
+            // Same normalization as `Settings::vault_is_customer`: case, `/` vs `\`, trailing separator.
+            vaults_without_customer_data: vec!["c:/a/".to_string()],
             ..Default::default()
         };
         let v = read_vaults(&path, &settings);
@@ -297,9 +327,55 @@ mod tests {
             Vault { id: "a".into(), path: "C:\\A".into(), last_opened: None, is_customer: false, open: false },
             Vault { id: "b".into(), path: "C:\\B".into(), last_opened: None, is_customer: false, open: false },
         ];
-        assert_eq!(default_vault(&v, Some("b")), Some(&v[1]));
-        assert_eq!(default_vault(&v, Some("c")), Some(&v[0])); // unknown -> first
+        // `last_started` is a vault path (see `vault_key`), compared like every other vault path.
+        assert_eq!(default_vault(&v, Some(r"C:\B")), Some(&v[1]));
+        assert_eq!(default_vault(&v, Some("c:/b/")), Some(&v[1]));
+        assert_eq!(default_vault(&v, Some("b")), Some(&v[0]), "an id is not a path -> first");
+        assert_eq!(default_vault(&v, Some(r"C:\C")), Some(&v[0])); // unknown -> first
         assert_eq!(default_vault(&v, None), Some(&v[0]));
+    }
+
+    #[test]
+    fn vault_key_is_the_path() {
+        let v = Vault { id: "a1b2c3d4e5f6a7b8".into(), path: r"C:\Vaults\Mine".into(), last_opened: None, is_customer: true, open: false };
+        assert_eq!(vault_key(&v), r"C:\Vaults\Mine");
+    }
+
+    #[test]
+    fn read_vaults_customer_flag_agrees_with_settings_after_a_toggle() {
+        // The two classification paths (`Vault.is_customer` from `read_vaults`, and
+        // `Settings::vault_is_customer` used by the launch gate and the drawer) must never disagree.
+        let dir = tempdir().unwrap();
+        let json = r#"{"vaults": {
+            "a1b2c3d4e5f6a7b8": {"path": "C:\\Vaults\\Alpha", "ts": 2},
+            "0011223344556677": {"path": "C:\\Vaults\\Beta", "ts": 1}
+        }}"#;
+        let file = write_json(dir.path(), json);
+        let to_vault_settings = |s: &crate::settings::Settings| VaultSettings {
+            freellm_allow_customer_vaults: s.freellm_allow_customer_vaults,
+            vaults_without_customer_data: s.vaults_without_customer_data.clone(),
+            last_started_vault: s.last_started_vault.clone(),
+        };
+        let mut settings = crate::settings::Settings::default();
+        let agree = |settings: &crate::settings::Settings| {
+            let list = read_vaults(&file, &to_vault_settings(settings));
+            assert_eq!(list.len(), 2);
+            for v in &list {
+                assert_eq!(v.is_customer, settings.vault_is_customer(&vault_key(v)), "{:?}", v.path);
+            }
+            list
+        };
+        assert!(agree(&settings).iter().all(|v| v.is_customer), "unknown = customer");
+
+        // Toggle with the exact key the drawer uses (`vault_key`).
+        let alpha = agree(&settings).into_iter().find(|v| v.path.ends_with("Alpha")).unwrap();
+        settings.set_vault_customer(&vault_key(&alpha), false);
+        let list = agree(&settings);
+        assert!(!list.iter().find(|v| v.path.ends_with("Alpha")).unwrap().is_customer);
+        assert!(list.iter().find(|v| v.path.ends_with("Beta")).unwrap().is_customer);
+
+        settings.set_vault_customer(&vault_key(&alpha), true);
+        assert!(agree(&settings).iter().all(|v| v.is_customer));
     }
 
     #[test]
@@ -329,20 +405,19 @@ mod tests {
         let open_non_customer = Vault { id: "b".into(), path: "C:\\B".into(), last_opened: None, is_customer: false, open: true };
         let closed_customer = Vault { id: "c".into(), path: "C:\\C".into(), last_opened: None, is_customer: true, open: false };
 
-        assert!(locked_vault_open(&[open_customer.clone()]));
-        assert!(!locked_vault_open(&[open_non_customer]));
-        assert!(!locked_vault_open(&[closed_customer]));
-        assert!(!locked_vault_open(&[]));
+        assert!(locked_vault_open(std::slice::from_ref(&open_customer), false));
+        assert!(!locked_vault_open(&[open_non_customer], false));
+        assert!(!locked_vault_open(&[closed_customer], false));
+        assert!(!locked_vault_open(&[], false));
     }
 
     #[test]
-    fn locked_vault_open_ignores_the_allow_customer_vaults_switch() {
-        // Deliberate: this is a safety reminder banner, not the launch gate. It fires regardless
-        // of whether the user already flipped `freellm_allow_customer_vaults` on. The function
-        // itself takes no settings at all, so there is nothing to flip here -- this test documents
-        // that fact against the brief's explicit requirement.
+    fn locked_vault_open_respects_the_allow_customer_vaults_switch() {
+        // Spec: "Ist ein gesperrter Vault geöffnet (Schalter aus)". With the switch on, a customer
+        // vault is not locked for FreeLLM, so there is nothing to warn about.
         let open_customer = Vault { id: "a".into(), path: "C:\\A".into(), last_opened: None, is_customer: true, open: true };
-        assert!(locked_vault_open(&[open_customer]));
+        assert!(locked_vault_open(std::slice::from_ref(&open_customer), false), "switch off -> banner");
+        assert!(!locked_vault_open(&[open_customer], true), "switch on -> no banner");
     }
 
     #[test]
@@ -359,6 +434,19 @@ mod tests {
         assert!(uri.contains("%20")); // space
         assert!(uri.contains("%26")); // &
         assert!(uri.contains("%23")); // #
+    }
+
+    #[test]
+    fn percent_encode_keeps_only_the_unreserved_set() {
+        assert_eq!(percent_encode("AZaz09-._~"), "AZaz09-._~");
+        assert_eq!(percent_encode("C:/My Vaults/Test & Vault#1"), "C%3A%2FMy%20Vaults%2FTest%20%26%20Vault%231");
+        assert_eq!(percent_encode("%+?=\\"), "%25%2B%3F%3D%5C");
+        // Non-ASCII: each UTF-8 byte, uppercase hex.
+        assert_eq!(percent_encode("Kundenä€"), "Kunden%C3%A4%E2%82%AC");
+        assert_eq!(
+            build_obsidian_uri(Path::new(r"C:\Obsidian\Cerberus-Labs")),
+            "obsidian://open?path=C%3A%2FObsidian%2FCerberus-Labs"
+        );
     }
 
     #[test]

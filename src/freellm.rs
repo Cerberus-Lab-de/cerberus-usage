@@ -41,9 +41,14 @@ pub struct LocalUrl {
 }
 
 impl LocalUrl {
-    /// Canonical `scheme://host:port` without trailing slash.
+    /// Canonical `scheme://host:port` without trailing slash. An IPv6 literal host (`::1`) is
+    /// bracketed (`http://[::1]:31415`), so the result parses back through `parse_local_url`.
     pub fn to_base_url(&self) -> String {
-        format!("{}://{}:{}", self.scheme.as_str(), self.host, self.port)
+        if self.host.contains(':') {
+            format!("{}://[{}]:{}", self.scheme.as_str(), self.host, self.port)
+        } else {
+            format!("{}://{}:{}", self.scheme.as_str(), self.host, self.port)
+        }
     }
 }
 
@@ -233,6 +238,58 @@ mod tests {
         assert_eq!(parse_local_url("http://localhost/v1?x=1"), Err(UrlError::Path));
         assert_eq!(parse_local_url(""), Err(UrlError::Empty));
         assert_eq!(parse_local_url("   "), Err(UrlError::Empty));
+    }
+
+    #[test]
+    fn base_url_round_trips_for_every_accepted_host() {
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            for scheme in [Scheme::Http, Scheme::Https] {
+                let u = LocalUrl { scheme, host: host.to_string(), port: 31413 };
+                let base = u.to_base_url();
+                assert_eq!(parse_local_url(&base), Ok(u.clone()), "{base}");
+            }
+        }
+        let v6 = LocalUrl { scheme: Scheme::Http, host: "::1".into(), port: 31413 };
+        assert_eq!(v6.to_base_url(), "http://[::1]:31413", "IPv6 literals are bracketed");
+    }
+
+    #[test]
+    fn preflight_reaches_a_listening_local_port() {
+        // Never the real FreeLLMAPI port: an ephemeral port picked by the OS.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = LocalUrl { scheme: Scheme::Http, host: "127.0.0.1".into(), port };
+        assert!(preflight(&url, Duration::from_secs(1)));
+        drop(listener); // kept alive across the preflight on purpose
+    }
+
+    #[test]
+    fn preflight_reaches_a_listening_ipv6_loopback_port() {
+        // Skipped (not failed) on a machine without IPv6 loopback.
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else { return };
+        let port = listener.local_addr().unwrap().port();
+        let url = LocalUrl { scheme: Scheme::Http, host: "::1".into(), port };
+        assert!(preflight(&url, Duration::from_secs(1)));
+        drop(listener);
+    }
+
+    #[test]
+    fn preflight_fails_against_a_closed_local_port() {
+        // Bind, read the port, close it again, then connect: nothing listens there any more. Up to
+        // three fresh ports in case another process grabbed the freed one in between.
+        let mut reached = true;
+        for _ in 0..3 {
+            let port = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            let url = LocalUrl { scheme: Scheme::Http, host: "127.0.0.1".into(), port };
+            reached = preflight(&url, Duration::from_secs(1));
+            if !reached {
+                break;
+            }
+        }
+        assert!(!reached, "a closed port must not count as reachable");
     }
 
     #[test]

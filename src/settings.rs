@@ -76,9 +76,10 @@ pub struct Settings {
     pub freellm_url: Option<String>,
     /// FreeLLM may open vaults that contain customer data. Default false.
     pub freellm_allow_customer_vaults: bool,
-    /// Vault ids that do NOT contain customer data. Inverted so "unknown" = customer.
+    /// Vault paths (`vaults::vault_key`) that do NOT contain customer data. Inverted so "unknown" =
+    /// customer.
     pub vaults_without_customer_data: Vec<String>,
-    /// The vault id last started (any mode), used for default ordering.
+    /// The vault path (`vaults::vault_key`) last started (any mode), used for the default pick.
     pub last_started_vault: Option<String>,
 }
 

@@ -340,6 +340,19 @@ impl CerberusApp {
         }
     }
 
+    /// Reads `obsidian.json` for the "Vaults" section. Only when the drawer opens, never per frame.
+    /// Only paths and labels are used from it: each checkbox state comes from the in-memory
+    /// `Settings::vault_is_customer`, so a toggle needs no re-read.
+    fn reload_drawer_vaults(&mut self) {
+        let vault_settings = vaults::VaultSettings {
+            freellm_allow_customer_vaults: self.state.settings.freellm_allow_customer_vaults,
+            vaults_without_customer_data: self.state.settings.vaults_without_customer_data.clone(),
+            last_started_vault: self.state.settings.last_started_vault.clone(),
+        };
+        self.drawer_vaults =
+            vaults::obsidian_json_path().map(|p| vaults::read_vaults(&p, &vault_settings)).unwrap_or_default();
+    }
+
     /// Reads the language folder again. Only when the drawer opens, never per frame.
     fn rescan_languages(&mut self) {
         self.lang_problems = crate::i18n::app_lang_dir().as_deref().map(crate::i18n::scan_folder).unwrap_or_default();
@@ -518,6 +531,7 @@ impl CerberusApp {
     pub(super) fn draw_drawer(&mut self, ctx: &egui::Context, body: egui::Rect) {
         if self.drawer_open && !self.drawer_was_open {
             self.rescan_languages();
+            self.reload_drawer_vaults();
         }
         self.drawer_was_open = self.drawer_open;
         let t = ctx.animate_bool_with_time(egui::Id::unique("settings-drawer"), self.drawer_open, SLIDE_SECONDS);
@@ -810,19 +824,13 @@ impl CerberusApp {
     /// vault's path is in `vaults_without_customer_data` (`Settings::vault_is_customer`). An empty
     /// list shows a hint instead of an empty section.
     fn draw_vaults_section(&mut self, ui: &mut egui::Ui, can_save: bool) {
-        let vault_settings = vaults::VaultSettings {
-            freellm_allow_customer_vaults: self.state.settings.freellm_allow_customer_vaults,
-            vaults_without_customer_data: self.state.settings.vaults_without_customer_data.clone(),
-            last_started_vault: self.state.settings.last_started_vault.clone(),
-        };
-        let list = vaults::obsidian_json_path().map(|p| vaults::read_vaults(&p, &vault_settings)).unwrap_or_default();
-        if list.is_empty() {
+        if self.drawer_vaults.is_empty() {
             hint(ui, &tr("vault.drawer.empty"));
             return;
         }
         let mut toggled: Option<(String, bool)> = None;
-        for v in &list {
-            let path = v.path.to_string_lossy().into_owned();
+        for v in &self.drawer_vaults {
+            let path = vaults::vault_key(v);
             let mut customer = self.state.settings.vault_is_customer(&path);
             ui.horizontal_wrapped(|ui| {
                 ui.label(vault_label(v));

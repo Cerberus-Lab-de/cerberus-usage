@@ -33,7 +33,7 @@ use crate::paths_ui::PathsPanel;
 use crate::pricing::{PriceTable, format_usd};
 use crate::report::Bucket;
 use crate::settings::Settings;
-use crate::vaults::{Vault, VaultSettings, default_vault, obsidian_json_path, read_vaults};
+use crate::vaults::{Vault, VaultSettings, default_vault, obsidian_json_path, read_vaults, vault_key};
 use crate::config_store::{ConfigStore, KeyStore, MigrationResult, migrate_keys};
 use crate::secrets::{KeyringStore, SecretError, SecretStore, Slot, validate_key};
 use crate::tray::{CloseAction, Tray, TooltipInput, WindowControl, icon_state, tooltip};
@@ -151,7 +151,8 @@ pub struct AppState {
     /// The vault list for the picker row, read once at startup (see `CerberusApp::new`); never
     /// refreshed live.
     pub vaults: Vec<Vault>,
-    /// The vault id the user picked (or the default), passed to `launch` for FreeLlm (and any
+    /// The path (`vaults::vault_key`, never the `obsidian.json` id) of the vault the user picked
+    /// (or the default), passed to `launch` for FreeLlm (and any
     /// other mode, so the same vault reopens next time).
     pub selected_vault: Option<String>,
     pub notice: Option<Notice>,
@@ -611,6 +612,28 @@ struct LaunchInputs {
     vault: Option<String>,
 }
 
+/// The `LaunchRequest` for `inputs`, the resolved `key` and the freshly loaded `settings`: the FreeLLM
+/// address, the customer-data gate (keyed by the vault path, same as the drawer's checkboxes) and
+/// the switch. Pure, so the picker -> launch chain is testable without a real Obsidian.
+fn launch_request<'a>(inputs: &'a LaunchInputs, key: Option<&'a str>, settings: &'a Settings) -> LaunchRequest<'a> {
+    LaunchRequest {
+        mode: inputs.mode,
+        key,
+        freellm_url: settings.freellm_url.as_deref(),
+        vault: inputs.vault.as_deref(),
+        vault_is_customer: is_customer_for_launch(settings, inputs.vault.as_deref()),
+        allow_customer_vaults: settings.freellm_allow_customer_vaults,
+        confirmed_close: inputs.confirmed_close,
+        confirmed_customer_data: inputs.confirmed_customer_data,
+    }
+}
+
+/// The picker's initial selection at startup: the last-started vault if still listed, else the
+/// first one — as its key (the path, see `vaults::vault_key`), never its `obsidian.json` id.
+fn initial_selected_vault(vaults: &[Vault], last_started: Option<&str>) -> Option<String> {
+    default_vault(vaults, last_started).map(vault_key)
+}
+
 /// Runs `launch` on its own thread (it may wait ~20 s for Obsidian to close). The credential, the
 /// settings (for the FreeLLM URL, the customer-vault gate and `last_started_vault`) and the
 /// customer-data decision are all read/written here, never on the UI thread.
@@ -630,18 +653,7 @@ fn spawn_launch(inputs: LaunchInputs, shared: crate::freellm_windows::SharedFree
                         None => (Settings::default(), None),
                     };
                     let sys = WindowsSystem { settings_path: settings_path.clone() };
-                    let vault_is_customer = is_customer_for_launch(&settings, inputs.vault.as_deref());
-                    let req = LaunchRequest {
-                        mode: inputs.mode,
-                        key: key.as_deref(),
-                        freellm_url: settings.freellm_url.as_deref(),
-                        vault: inputs.vault.as_deref(),
-                        vault_is_customer,
-                        allow_customer_vaults: settings.freellm_allow_customer_vaults,
-                        confirmed_close: inputs.confirmed_close,
-                        confirmed_customer_data: inputs.confirmed_customer_data,
-                    };
-                    let outcome = launch(&sys, &req);
+                    let outcome = launch(&sys, &launch_request(&inputs, key.as_deref(), &settings));
                     if outcome == LaunchOutcome::Started {
                         let now = chrono::Utc::now();
                         // A fresh start closes any FreeLLM window the tracker still had open
@@ -711,20 +723,32 @@ fn observe_and_persist(
     answer: Option<bool>,
     now: DateTime<chrono::Utc>,
 ) -> (bool, bool) {
-    let (before, after, due_save) = {
+    let (before, after, needs_save) = {
         let mut guard = crate::freellm_windows::lock(shared);
         let before = guard.tracker.free_running();
         let needs_save = guard.tracker.observe_mut(answer, now);
         let after = guard.tracker.free_running();
-        let due_save = needs_save.then(|| (guard.tracker.path().to_path_buf(), guard.tracker.windows().to_vec()));
-        (before, after, due_save)
+        (before, after, needs_save)
     };
-    if let Some((path, windows)) = due_save
-        && crate::freellm_windows::write_windows_atomic(&path, &windows).is_ok()
-    {
-        crate::freellm_windows::lock(shared).tracker.mark_saved(now);
+    if needs_save {
+        persist_snapshot(shared, now);
     }
     (before, after)
+}
+
+/// Writes the tracker's current windows to disk under `freellm_windows::persist_lock` (so the
+/// launch thread and the poller never write concurrently), taking the snapshot only once that lock
+/// is held, so the last write on disk is always the newest state. The `SharedFree` lock is held only
+/// for the snapshot and for `mark_saved`, never across the write.
+fn persist_snapshot(shared: &crate::freellm_windows::SharedFree, now: DateTime<chrono::Utc>) {
+    let _persist = crate::freellm_windows::persist_lock();
+    let (path, windows) = {
+        let guard = crate::freellm_windows::lock(shared);
+        (guard.tracker.path().to_path_buf(), guard.tracker.windows().to_vec())
+    };
+    if crate::freellm_windows::write_windows_atomic(&path, &windows).is_ok() {
+        crate::freellm_windows::lock(shared).tracker.mark_saved(now);
+    }
 }
 
 /// Runs `Tracker::on_spawn_mut` under `shared`'s lock, then persists the windows to disk with the
@@ -733,14 +757,8 @@ fn observe_and_persist(
 /// poll tick. `on_spawn_mut` always needs a save, so this never skips the write the way
 /// `observe_and_persist` can.
 fn on_spawn_and_persist(shared: &crate::freellm_windows::SharedFree, mode: Mode, now: DateTime<chrono::Utc>) {
-    let (path, windows) = {
-        let mut guard = crate::freellm_windows::lock(shared);
-        guard.tracker.on_spawn_mut(mode, now);
-        (guard.tracker.path().to_path_buf(), guard.tracker.windows().to_vec())
-    };
-    if crate::freellm_windows::write_windows_atomic(&path, &windows).is_ok() {
-        crate::freellm_windows::lock(shared).tracker.mark_saved(now);
-    }
+    crate::freellm_windows::lock(shared).tracker.on_spawn_mut(mode, now);
+    persist_snapshot(shared, now);
 }
 
 /// One poll tick's work on the shared FreeLLM state: observes the process answer (see
@@ -777,7 +795,7 @@ fn poll_step(
                 last_started_vault: settings.last_started_vault.clone(),
             };
             let vaults = crate::vaults::read_vaults(vault_file, &vault_settings);
-            crate::vaults::locked_vault_open(&vaults)
+            crate::vaults::locked_vault_open(&vaults, settings.freellm_allow_customer_vaults)
         }
     } else {
         false
@@ -785,6 +803,35 @@ fn poll_step(
     let mut guard = crate::freellm_windows::lock(shared);
     guard.locked_vault_open = new_locked;
     was_free_running != free_running_now || was_locked != new_locked
+}
+
+/// One mode-poller iteration after a process check. Returns `(display_answer, state_changed)`.
+///
+/// The check result has two consumers that deliberately diverge on a failed check:
+/// - the mode display gets [`poll_answer`] (a failed check keeps the last answer, so the mode
+///   does not flicker to "closed" or "unknown" on one blocked `tasklist`);
+/// - the FreeLLM tracker gets the raw result (`Err` -> `None`, "unknown"), so a check that never
+///   answered can neither extend an open window nor close it after the spawn grace.
+fn poll_tick(
+    shared: &crate::freellm_windows::SharedFree,
+    check: std::io::Result<bool>,
+    last: Option<bool>,
+    now: DateTime<chrono::Utc>,
+    vault_file: Option<&Path>,
+    settings_path: Option<&Path>,
+) -> (Option<bool>, bool) {
+    let tracker_answer = check.as_ref().ok().copied();
+    let display_answer = poll_answer(check, last);
+    let state_changed = match (vault_file, settings_path) {
+        (Some(vault_file), Some(settings_path)) => poll_step(shared, tracker_answer, now, vault_file, settings_path),
+        // Without both paths the locked-vault check cannot run; still observe the process answer
+        // (lock-free write, same as `poll_step`) so `free_running` stays accurate.
+        _ => {
+            let (before, after) = observe_and_persist(shared, tracker_answer, now);
+            before != after
+        }
+    };
+    (display_answer, state_changed)
 }
 
 /// Polls `obsidian_running()` in the background; the latest answer is in the returned state
@@ -801,23 +848,17 @@ fn spawn_mode_poller(ctx: egui::Context, shared: crate::freellm_windows::SharedF
             // The image name follows the Obsidian path from the settings.
             // Unknown image name (unreadable settings): keep the last answer.
             if let Some(image) = sys.current_image_name() {
-                // A failed check keeps the last answer instead of showing "closed".
-                let answer = poll_answer(sys.obsidian_running(&image), last);
-                out.store(proc_code(answer), Ordering::Relaxed);
                 let settings_path = crate::settings::default_path().ok();
                 let vault_file = crate::vaults::obsidian_json_path();
-                let state_changed = match (vault_file, settings_path) {
-                    (Some(vault_file), Some(settings_path)) => {
-                        poll_step(&shared, answer, chrono::Utc::now(), &vault_file, &settings_path)
-                    }
-                    // Without both paths the locked-vault check cannot run; still observe the
-                    // process answer (lock-free write, same as `poll_step`) so `free_running`
-                    // stays accurate.
-                    _ => {
-                        let (before, after) = observe_and_persist(&shared, answer, chrono::Utc::now());
-                        before != after
-                    }
-                };
+                let (answer, state_changed) = poll_tick(
+                    &shared,
+                    sys.obsidian_running(&image),
+                    last,
+                    chrono::Utc::now(),
+                    vault_file.as_deref(),
+                    settings_path.as_deref(),
+                );
+                out.store(proc_code(answer), Ordering::Relaxed);
                 if last != answer || state_changed {
                     last = answer;
                     ctx.request_repaint();
@@ -883,6 +924,9 @@ pub struct CerberusApp {
     lang_problems: Vec<crate::i18n::LangProblem>,
     /// The drawer was open in the previous frame (a change to open triggers the folder scan).
     drawer_was_open: bool,
+    /// The vault list for the drawer's "Vaults" section, read from `obsidian.json` when the drawer
+    /// opens (same edge as the language scan), never on every frame.
+    drawer_vaults: Vec<Vault>,
     /// Keys of banners the user closed this run; a banner with that `dismiss_key` stays hidden
     /// until the key is cleared (currently only ever "notice", cleared once the notice is gone).
     dismissed_banners: HashSet<String>,
@@ -975,8 +1019,7 @@ impl CerberusApp {
             last_started_vault: state.settings.last_started_vault.clone(),
         };
         state.vaults = obsidian_json_path().map(|p| read_vaults(&p, &vault_settings)).unwrap_or_default();
-        state.selected_vault =
-            default_vault(&state.vaults, state.settings.last_started_vault.as_deref()).map(|v| v.id.clone());
+        state.selected_vault = initial_selected_vault(&state.vaults, state.settings.last_started_vault.as_deref());
         // `main` already picked the language and scanned the folder; only the skipped files are taken over.
         let lang_problems = crate::i18n::take_startup_problems();
         let paths = PathsPanel::new(&state.settings);
@@ -1019,6 +1062,7 @@ impl CerberusApp {
             languages: crate::i18n::available(),
             lang_problems,
             drawer_was_open: false,
+            drawer_vaults: Vec::new(),
             dismissed_banners: HashSet::new(),
         }
     }
@@ -2178,8 +2222,8 @@ mod tests {
         let now = chrono::Utc::now();
         let shared = fresh_shared(dir.path(), now);
 
-        // "cust" is not in `vaults_without_customer_data` -> counts as a customer vault (inverted
-        // list, same rule as `vaults::unknown_vault_id_is_customer`). It is open, but no FreeLLM
+        // `C:\Cust` is not in `vaults_without_customer_data` -> counts as a customer vault (inverted
+        // list, same rule as `vaults::unknown_vault_path_is_customer`). It is open, but no FreeLLM
         // window exists yet: the flag stays false.
         write_vault_json(&vault_file, true);
         poll_step(&shared, Some(true), now, &vault_file, &settings_path);
@@ -2256,7 +2300,7 @@ mod tests {
     fn poll_step_with_unreadable_settings_is_false_not_a_false_alarm() {
         let dir = tempfile::tempdir().unwrap();
         let vault_file = dir.path().join("obsidian.json");
-        // Open, unknown id -> counts as a customer vault by the inverted-list rule.
+        // Open, unlisted path -> counts as a customer vault by the inverted-list rule.
         write_vault_json(&vault_file, true);
         let settings_path = dir.path().join("settings.json");
         std::fs::write(&settings_path, "{ not json").unwrap(); // settings::load returns an error
@@ -2269,6 +2313,175 @@ mod tests {
         // vault count as a customer -> a false alarm (`true`). Must stay `false` instead.
         poll_step(&shared, Some(true), now, &vault_file, &settings_path);
         assert!(!crate::freellm_windows::lock(&shared).locked_vault_open);
+    }
+
+    #[test]
+    fn failed_process_check_reaches_the_tracker_as_unknown() {
+        let failed = || Err(std::io::Error::other("tasklist blocked"));
+        let open_window = |shared: &crate::freellm_windows::SharedFree| {
+            crate::freellm_windows::lock(shared).tracker.windows().last().cloned().expect("a window")
+        };
+
+        // 1) Seen running, then the check fails: the display keeps "running", but the tracker must
+        //    not extend `last_seen` on a check that never answered.
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = chrono::Utc::now();
+        let shared = fresh_shared(dir.path(), t0);
+        crate::freellm_windows::lock(&shared).tracker.on_spawn(Mode::FreeLlm, t0).unwrap();
+        let t1 = t0 + chrono::Duration::seconds(5);
+        let (shown, _) = poll_tick(&shared, Ok(true), None, t1, None, None);
+        assert_eq!(shown, Some(true));
+        assert_eq!(open_window(&shared).last_seen, t1);
+        let t2 = t1 + chrono::Duration::seconds(30);
+        let (shown, changed) = poll_tick(&shared, failed(), Some(true), t2, None, None);
+        assert_eq!(shown, Some(true), "display continuity: a failed check keeps the last answer");
+        assert!(!changed);
+        let w = open_window(&shared);
+        assert_eq!(w.last_seen, t1, "a failed check must not extend the window");
+        assert_eq!(w.end, None);
+
+        // 2) Spawned, never seen running, last display answer "closed": once the 60 s grace is
+        //    over, a failed check must not close the window as if Obsidian were gone.
+        let dir = tempfile::tempdir().unwrap();
+        let shared = fresh_shared(dir.path(), t0);
+        crate::freellm_windows::lock(&shared).tracker.on_spawn(Mode::FreeLlm, t0).unwrap();
+        let late = t0 + chrono::Duration::seconds(90);
+        let (shown, changed) = poll_tick(&shared, failed(), Some(false), late, None, None);
+        assert_eq!(shown, Some(false));
+        assert!(!changed);
+        assert!(crate::freellm_windows::lock(&shared).tracker.free_running(), "unknown never closes");
+
+        // A real "not running" answer after the grace still closes it.
+        let (_, changed) = poll_tick(&shared, Ok(false), Some(false), late, None, None);
+        assert!(changed);
+        assert!(!crate::freellm_windows::lock(&shared).tracker.free_running());
+    }
+
+    #[test]
+    fn concurrent_persists_leave_the_file_equal_to_memory() {
+        // The launch thread (`on_spawn_and_persist`) and the poller (`observe_and_persist`) may
+        // write `freellm-windows.json` at the same time. The last write on disk must always be the
+        // newest in-memory state, never an older snapshot, and never a broken file.
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = chrono::Utc::now();
+        let shared = fresh_shared(dir.path(), t0);
+        let path = dir.path().join("freellm-windows.json");
+        // `on_spawn_and_persist` always saves (no throttle), so after the last one returns the file
+        // must match memory exactly.
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        let now = t0 + chrono::Duration::milliseconds((n * 1000 + i) as i64);
+                        on_spawn_and_persist(&shared, Mode::FreeLlm, now);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let in_memory = crate::freellm_windows::lock(&shared).tracker.windows().to_vec();
+        let on_disk = crate::freellm_windows::Tracker::load(&path, t0 + chrono::Duration::seconds(10), None);
+        assert!(!dir.path().join("freellm-windows.json.bad").exists(), "the file was never corrupted");
+        assert_eq!(on_disk.windows(), in_memory.as_slice());
+    }
+
+    #[test]
+    fn poll_step_banner_follows_the_allow_customer_vaults_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_file = dir.path().join("obsidian.json");
+        write_vault_json(&vault_file, true); // an open customer vault
+        let settings_path = dir.path().join("settings.json");
+        crate::settings::save(&settings_path, &Settings { freellm_allow_customer_vaults: true, ..Settings::default() })
+            .unwrap();
+        let now = chrono::Utc::now();
+        let shared = fresh_shared(dir.path(), now);
+        crate::freellm_windows::lock(&shared).tracker.on_spawn(Mode::FreeLlm, now).unwrap();
+
+        // Switch on: the open customer vault is not locked for FreeLLM, so no banner.
+        poll_step(&shared, Some(true), now + chrono::Duration::seconds(5), &vault_file, &settings_path);
+        assert!(!crate::freellm_windows::lock(&shared).locked_vault_open, "switch on -> no banner");
+
+        // Switch off again: the banner comes back on the next tick.
+        crate::settings::save(&settings_path, &Settings::default()).unwrap();
+        poll_step(&shared, Some(true), now + chrono::Duration::seconds(10), &vault_file, &settings_path);
+        assert!(crate::freellm_windows::lock(&shared).locked_vault_open, "switch off -> banner");
+    }
+
+    /// Records the `LaunchSpec.vault` handed to `spawn`; everything else succeeds.
+    struct RecordingSystem {
+        spawned_vault: std::cell::RefCell<Option<Option<String>>>,
+    }
+    impl System for RecordingSystem {
+        fn obsidian_running(&self, _image: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn request_close(&self, _image: &str) {}
+        fn spawn(&self, _exe: &Path, spec: &crate::launcher::LaunchSpec) -> std::io::Result<()> {
+            *self.spawned_vault.borrow_mut() = Some(spec.vault.map(str::to_string));
+            Ok(())
+        }
+        fn resolve_obsidian(&self) -> Result<PathBuf, crate::paths::PathError> {
+            Ok(PathBuf::from(r"C:\Obsidian\Obsidian.exe"))
+        }
+        fn sleep(&self, _d: Duration) {}
+        fn tcp_reachable(&self, _url: &crate::freellm::LocalUrl) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn picked_vault_reaches_spawn_as_its_real_path_not_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_file = dir.path().join("obsidian.json");
+        let id = "a1b2c3d4e5f6a7b8";
+        let vault_path = r"C:\Vaults\Mine";
+        std::fs::write(&vault_file, format!(r#"{{"vaults": {{"{id}": {{"path": "C:\\Vaults\\Mine", "ts": 1}}}}}}"#))
+            .unwrap();
+        let mut settings = Settings::default();
+        settings.set_vault_customer(vault_path, false); // the drawer's checkbox, keyed by path
+        let vault_settings = VaultSettings {
+            freellm_allow_customer_vaults: settings.freellm_allow_customer_vaults,
+            vaults_without_customer_data: settings.vaults_without_customer_data.clone(),
+            last_started_vault: None,
+        };
+        let vaults = read_vaults(&vault_file, &vault_settings);
+        assert_eq!(vaults.len(), 1);
+        assert!(!vaults[0].is_customer);
+
+        // Startup default (`CerberusApp::new`) and the picker (single-vault label branch) both
+        // produce the path.
+        assert_eq!(initial_selected_vault(&vaults, None).as_deref(), Some(vault_path));
+        let mut selected = None;
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let card = crate::view::mode_card(crate::view::ModeDisplay::Closed);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cockpit::mode_card_ui(ui, card.clone(), None, None, Some(cockpit::VaultPick { list: &vaults, selected: &mut selected }));
+        });
+        out.textures_delta.clear();
+        assert_eq!(selected.as_deref(), Some(vault_path));
+
+        // Picker -> LaunchInputs -> LaunchRequest -> launch -> spawn.
+        let inputs = LaunchInputs { mode: Mode::FreeLlm, confirmed_close: false, confirmed_customer_data: false, vault: selected };
+        let req = launch_request(&inputs, Some("freellm-key-test-NICHTECHT"), &settings);
+        assert!(!req.vault_is_customer, "the gate sees the same (path) key the drawer wrote");
+        let sys = RecordingSystem { spawned_vault: std::cell::RefCell::new(None) };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::Started);
+        let spawned = sys.spawned_vault.borrow().clone().expect("spawn was called");
+        assert_eq!(spawned.as_deref(), Some(vault_path));
+        assert_ne!(spawned.as_deref(), Some(id));
+    }
+
+    #[test]
+    fn initial_selection_prefers_the_last_started_path() {
+        let v = |id: &str, p: &str| Vault { id: id.into(), path: p.into(), last_opened: None, is_customer: true, open: false };
+        let list = vec![v("id-a", r"C:\A"), v("id-b", r"C:\B")];
+        assert_eq!(initial_selected_vault(&list, Some(r"C:\B")).as_deref(), Some(r"C:\B"));
+        assert_eq!(initial_selected_vault(&list, None).as_deref(), Some(r"C:\A"));
+        assert_eq!(initial_selected_vault(&[], None), None);
     }
 
     #[test]
