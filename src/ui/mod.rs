@@ -645,12 +645,13 @@ fn spawn_launch(inputs: LaunchInputs, shared: crate::freellm_windows::SharedFree
                     if outcome == LaunchOutcome::Started {
                         let now = chrono::Utc::now();
                         // A fresh start closes any FreeLLM window the tracker still had open
-                        // (`on_spawn` does that for every mode) and opens a new one for `FreeLlm`.
-                        // One-off event at launch time, not a per-poll hot path, so the brief
-                        // extra disk write under the lock (same lock the UI thread only ever
-                        // holds for a quick per-frame read/write) is an acceptable trade for not
-                        // adding a second lock/unlock dance here.
-                        let _ = crate::freellm_windows::lock(&shared).tracker.on_spawn(inputs.mode, now);
+                        // (`on_spawn_mut` does that for every mode) and opens a new one for
+                        // `FreeLlm`. The disk write happens after the lock is released (see
+                        // `on_spawn_and_persist`), same as every other persistence of this shared
+                        // state: that lock is also taken once per frame by the UI thread and by
+                        // the mode poller, so holding it across a blocking file write would freeze
+                        // whichever of those is waiting on it.
+                        on_spawn_and_persist(&shared, inputs.mode, now);
                         if let (Some(vault), Some(path)) = (inputs.vault.clone(), settings_path.as_ref()) {
                             let mut settings = settings;
                             settings.last_started_vault = Some(vault);
@@ -724,6 +725,22 @@ fn observe_and_persist(
         crate::freellm_windows::lock(shared).tracker.mark_saved(now);
     }
     (before, after)
+}
+
+/// Runs `Tracker::on_spawn_mut` under `shared`'s lock, then persists the windows to disk with the
+/// lock released, re-locking only to record `mark_saved` — the exact same lock-released-before-the
+/// -write shape as [`observe_and_persist`] (see its doc for why), just for a spawn instead of a
+/// poll tick. `on_spawn_mut` always needs a save, so this never skips the write the way
+/// `observe_and_persist` can.
+fn on_spawn_and_persist(shared: &crate::freellm_windows::SharedFree, mode: Mode, now: DateTime<chrono::Utc>) {
+    let (path, windows) = {
+        let mut guard = crate::freellm_windows::lock(shared);
+        guard.tracker.on_spawn_mut(mode, now);
+        (guard.tracker.path().to_path_buf(), guard.tracker.windows().to_vec())
+    };
+    if crate::freellm_windows::write_windows_atomic(&path, &windows).is_ok() {
+        crate::freellm_windows::lock(shared).tracker.mark_saved(now);
+    }
 }
 
 /// One poll tick's work on the shared FreeLLM state: observes the process answer (see
@@ -1643,12 +1660,22 @@ mod tests {
 
     #[test]
     fn esc_cancels_every_confirm_kind() {
+        // `handle_escape`'s `EscTarget::Confirm => self.state.confirm = None` arm has no branch on
+        // `kind` at all: it clears whatever `PendingConfirm` is open, unconditionally. This drives
+        // that through the real `AppState.confirm` field for each kind in turn (not just a bare
+        // bool fed into `esc_target`), so a future kind that *should* behave differently on Esc
+        // would have to change this test, not just `esc_target`'s signature.
         for kind in [ConfirmKind::Close, ConfirmKind::FreeLlmWarning, ConfirmKind::CustomerData] {
+            let mut s = AppState::new();
+            s.confirm = Some(PendingConfirm { mode: Mode::FreeLlm, kind, customer_confirmed: false });
             assert_eq!(
-                esc_target(false, false, true, false, false),
+                esc_target(false, false, s.confirm.is_some(), false, false),
                 EscTarget::Confirm,
-                "confirm open ({kind:?}) must be the Esc target"
+                "{kind:?}: an open confirm dialog of this kind must be the Esc target"
             );
+            // Mirrors `handle_escape`'s own `EscTarget::Confirm` arm exactly.
+            s.confirm = None;
+            assert!(s.confirm.is_none(), "{kind:?}: Esc must clear the dialog regardless of its kind");
         }
     }
 

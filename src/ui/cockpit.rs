@@ -94,20 +94,30 @@ pub fn mode_card_ui(
             if let Some(pick) = vaults
                 && !pick.list.is_empty()
             {
-                let shown = pick
-                    .selected
-                    .as_deref()
-                    .and_then(|id| pick.list.iter().find(|v| v.id == id))
-                    .map(vault_label)
-                    .unwrap_or_else(|| tr("vault.picker.label"));
-                egui::ComboBox::from_id_salt("freellm-vault-picker").selected_text(shown).show_ui(ui, |ui| {
-                    for v in pick.list {
-                        let is_sel = pick.selected.as_deref() == Some(v.id.as_str());
-                        if ui.selectable_label(is_sel, vault_label(v)).clicked() {
-                            *pick.selected = Some(v.id.clone());
-                        }
+                if let [only] = pick.list {
+                    // A single vault: nothing to pick, so no combo — a plain label, per the brief
+                    // ("label only for one vault"). Still seeds `selected` so the launch request
+                    // carries a vault even if nothing was ever clicked.
+                    if pick.selected.as_deref() != Some(only.id.as_str()) {
+                        *pick.selected = Some(only.id.clone());
                     }
-                });
+                    ui.label(RichText::new(vault_label(only)).color(MUTED));
+                } else {
+                    let shown = pick
+                        .selected
+                        .as_deref()
+                        .and_then(|id| pick.list.iter().find(|v| v.id == id))
+                        .map(vault_label)
+                        .unwrap_or_else(|| tr("vault.picker.label"));
+                    egui::ComboBox::from_id_salt("freellm-vault-picker").selected_text(shown).show_ui(ui, |ui| {
+                        for v in pick.list {
+                            let is_sel = pick.selected.as_deref() == Some(v.id.as_str());
+                            if ui.selectable_label(is_sel, vault_label(v)).clicked() {
+                                *pick.selected = Some(v.id.clone());
+                            }
+                        }
+                    });
+                }
                 ui.add_space(4.0);
             }
             let idle = launching.is_none() && blocked.is_none();

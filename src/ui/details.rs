@@ -461,7 +461,9 @@ mod tests {
     }
 
     /// The vault picker row (one vault, then three) draws without panicking at a narrow and a wide
-    /// window width.
+    /// window width. Also pins the "label only for one vault" behaviour: a single vault seeds
+    /// `selected` on its own (nothing to click), while three vaults leave an unset `selected` alone
+    /// (the combo never forces a pick).
     #[test]
     fn mode_card_renders_vault_pickers_without_panicking() {
         use crate::vaults::Vault;
@@ -484,7 +486,7 @@ mod tests {
         for width in [360.0, 520.0] {
             for count in [1, 3] {
                 let vaults = make_vaults(count);
-                let mut selected = vaults.first().map(|v| v.id.clone());
+                let mut selected = None;
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 600.0))),
                     ..Default::default()
@@ -499,6 +501,11 @@ mod tests {
                     );
                 });
                 output.textures_delta.clear();
+                if count == 1 {
+                    assert_eq!(selected, Some(vaults[0].id.clone()), "width {width}: single vault must self-select");
+                } else {
+                    assert_eq!(selected, None, "width {width}: the combo must never force a pick on its own");
+                }
             }
         }
     }

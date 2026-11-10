@@ -120,17 +120,16 @@ impl Tracker {
         });
     }
 
-    /// Called when Obsidian is spawned with a mode.
-    /// Closes any open window at its last_seen, then opens a new one
-    /// only for FreeLlm. Saves immediately.
-    ///
-    /// Not yet called from behind a `SharedFree` lock anywhere in production (as of Task 10, the
-    /// launch path still hard-codes `vault: None` and does not touch the tracker at all — see the
-    /// TODO in `ui::spawn_launch`). If a future task wires this in while a `SharedFree` is locked,
-    /// it needs the same lock-released-before-the-write treatment `observe`/`observe_mut` got here:
-    /// this method still saves synchronously under `&mut self` and must not be called while a
-    /// shared lock protecting that `&mut self` is held.
-    pub fn on_spawn(&mut self, mode: Mode, now: DateTime<Utc>) -> io::Result<()> {
+    /// The in-memory half of [`Self::on_spawn`]: closes any open window at its `last_seen`, then
+    /// opens a new one only for `FreeLlm`, but never touches disk. Always returns `true` (a spawn
+    /// always needs a save, unlike `observe_mut`'s throttled saves) so a caller holding this
+    /// `Tracker` behind a shared lock (a `SharedFree`, e.g. the UI's per-frame read or the launch
+    /// thread) can mutate it and learn a save is due without the disk write itself happening while
+    /// that lock is held — see `observe_mut`'s own doc for why, and `write_windows_atomic`,
+    /// `Self::path`, `Self::windows`, `Self::mark_saved`, which together let the caller do that
+    /// write after unlocking and then record it (mirrors `ui::observe_and_persist`'s exact pattern
+    /// for `observe_mut`; `ui::spawn_launch` uses the same pattern for this method).
+    pub fn on_spawn_mut(&mut self, mode: Mode, now: DateTime<Utc>) -> bool {
         // Close any open window
         if let Some(idx) = self.windows.iter().rposition(|w| w.end.is_none()) {
             self.windows[idx].end = Some(self.windows[idx].last_seen);
@@ -146,6 +145,21 @@ impl Tracker {
             self.seen_running_in_current = false;
         }
 
+        true
+    }
+
+    /// Called when Obsidian is spawned with a mode. Closes any open window at its `last_seen`,
+    /// then opens a new one only for FreeLlm. Saves immediately.
+    ///
+    /// Convenience wrapper around [`Self::on_spawn_mut`] for a caller with exclusive (non-shared)
+    /// access to this `Tracker` — this module's own single-threaded tests construct a bare
+    /// `Tracker` or lock a `SharedFree` just to set up state before/without any other thread
+    /// touching it, so calling this directly there is fine. A caller holding this `Tracker` behind
+    /// a `SharedFree` lock shared with another thread (the UI's per-frame read, the mode poller)
+    /// must use `on_spawn_mut` directly instead and do the disk write after releasing the lock —
+    /// same reasoning as [`Self::observe`] vs. [`Self::observe_mut`].
+    pub fn on_spawn(&mut self, mode: Mode, now: DateTime<Utc>) -> io::Result<()> {
+        self.on_spawn_mut(mode, now);
         self.save(now)
     }
 
