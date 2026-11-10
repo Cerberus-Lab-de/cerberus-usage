@@ -30,6 +30,8 @@ pub struct Vault {
     pub path: PathBuf,
     pub last_opened: Option<DateTime<Utc>>,
     pub is_customer: bool,
+    /// Whether Obsidian currently has this vault open (from `obsidian.json`'s own `open` flag).
+    pub open: bool,
 }
 
 /// Settings additions for 1.2.
@@ -87,11 +89,13 @@ pub fn read_vaults(
                 DateTime::from_timestamp_millis(ms as i64)
             });
             let is_customer = !settings.vaults_without_customer_data.contains(&id);
+            let open = v.open.unwrap_or(false);
             Some(Vault {
                 id,
                 path,
                 last_opened,
                 is_customer,
+                open,
             })
         })
         .collect();
@@ -125,6 +129,33 @@ pub fn check_launch_gate(vault: &Vault, settings: &VaultSettings) -> LaunchGate 
     } else {
         LaunchGate::Allow
     }
+}
+
+/// Whether a customer vault is currently open in Obsidian. An always-on safety reminder for the
+/// locked-vault banner while a FreeLLM session is active: deliberately simple, and deliberately NOT
+/// gated by `freellm_allow_customer_vaults` — that switch only affects whether FreeLLM may launch a
+/// customer vault in the first place (`check_launch_gate`), not whether the user is reminded that one
+/// is open right now.
+pub fn locked_vault_open(vaults: &[Vault]) -> bool {
+    vaults.iter().any(|v| v.open && v.is_customer)
+}
+
+/// Path to Obsidian's own vault list (`obsidian.json`). In a debug build, `CERBERUS_USAGE_OBSIDIAN_JSON`
+/// overrides it (so controller checks on a temp copy never read the real vault list); release builds
+/// always use the real `%APPDATA%\obsidian\obsidian.json` (roaming `APPDATA`, not this app's own
+/// `LOCALAPPDATA`-based settings folder). `None` when `APPDATA` is not set.
+pub fn obsidian_json_path() -> Option<PathBuf> {
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("CERBERUS_USAGE_OBSIDIAN_JSON")
+        && !path.is_empty()
+    {
+        return Some(PathBuf::from(path));
+    }
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|base| base.join("obsidian").join("obsidian.json"))
 }
 
 /// Builds the `obsidian://open?path=…` URI.
@@ -218,6 +249,19 @@ mod tests {
         assert_eq!(v[0].id, "id2"); // ts=2000
         assert_eq!(v[1].id, "id3"); // ts=1500
         assert_eq!(v[2].id, "id1"); // ts=1000
+        assert!(v[0].open); // id2: "open": true
+        assert!(!v[1].open); // id3: "open": false
+        assert!(!v[2].open); // id1: "open": false
+    }
+
+    #[test]
+    fn missing_open_flag_defaults_to_false() {
+        let dir = tempdir().unwrap();
+        let json = r#"{"vaults": {"id1": {"path": "C:\\A", "ts": 1000}}}"#;
+        let path = write_json(dir.path(), json);
+        let settings = VaultSettings::default();
+        let v = read_vaults(&path, &settings);
+        assert!(!v[0].open);
     }
 
     #[test]
@@ -250,8 +294,8 @@ mod tests {
     #[test]
     fn default_vault_prefers_last_started() {
         let v = vec![
-            Vault { id: "a".into(), path: "C:\\A".into(), last_opened: None, is_customer: false },
-            Vault { id: "b".into(), path: "C:\\B".into(), last_opened: None, is_customer: false },
+            Vault { id: "a".into(), path: "C:\\A".into(), last_opened: None, is_customer: false, open: false },
+            Vault { id: "b".into(), path: "C:\\B".into(), last_opened: None, is_customer: false, open: false },
         ];
         assert_eq!(default_vault(&v, Some("b")), Some(&v[1]));
         assert_eq!(default_vault(&v, Some("c")), Some(&v[0])); // unknown -> first
@@ -260,23 +304,45 @@ mod tests {
 
     #[test]
     fn launch_gate_allows_non_customer() {
-        let v = Vault { id: "x".into(), path: "C:\\X".into(), last_opened: None, is_customer: false };
+        let v = Vault { id: "x".into(), path: "C:\\X".into(), last_opened: None, is_customer: false, open: false };
         let s = VaultSettings::default();
         assert_eq!(check_launch_gate(&v, &s), LaunchGate::Allow);
     }
 
     #[test]
     fn launch_gate_blocks_customer_when_off() {
-        let v = Vault { id: "x".into(), path: "C:\\X".into(), last_opened: None, is_customer: true };
+        let v = Vault { id: "x".into(), path: "C:\\X".into(), last_opened: None, is_customer: true, open: false };
         let s = VaultSettings { freellm_allow_customer_vaults: false, ..Default::default() };
         assert_eq!(check_launch_gate(&v, &s), LaunchGate::BlockCustomer);
     }
 
     #[test]
     fn launch_gate_allows_customer_when_on() {
-        let v = Vault { id: "x".into(), path: "C:\\X".into(), last_opened: None, is_customer: true };
+        let v = Vault { id: "x".into(), path: "C:\\X".into(), last_opened: None, is_customer: true, open: false };
         let s = VaultSettings { freellm_allow_customer_vaults: true, ..Default::default() };
         assert_eq!(check_launch_gate(&v, &s), LaunchGate::Allow);
+    }
+
+    #[test]
+    fn locked_vault_open_true_only_for_an_open_customer_vault() {
+        let open_customer = Vault { id: "a".into(), path: "C:\\A".into(), last_opened: None, is_customer: true, open: true };
+        let open_non_customer = Vault { id: "b".into(), path: "C:\\B".into(), last_opened: None, is_customer: false, open: true };
+        let closed_customer = Vault { id: "c".into(), path: "C:\\C".into(), last_opened: None, is_customer: true, open: false };
+
+        assert!(locked_vault_open(&[open_customer.clone()]));
+        assert!(!locked_vault_open(&[open_non_customer]));
+        assert!(!locked_vault_open(&[closed_customer]));
+        assert!(!locked_vault_open(&[]));
+    }
+
+    #[test]
+    fn locked_vault_open_ignores_the_allow_customer_vaults_switch() {
+        // Deliberate: this is a safety reminder banner, not the launch gate. It fires regardless
+        // of whether the user already flipped `freellm_allow_customer_vaults` on. The function
+        // itself takes no settings at all, so there is nothing to flip here -- this test documents
+        // that fact against the brief's explicit requirement.
+        let open_customer = Vault { id: "a".into(), path: "C:\\A".into(), last_opened: None, is_customer: true, open: true };
+        assert!(locked_vault_open(&[open_customer]));
     }
 
     #[test]
