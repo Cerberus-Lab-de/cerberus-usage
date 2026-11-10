@@ -17,6 +17,7 @@ use eframe::egui::{
 use super::theme::palette::{AMBER, BG, CYAN, MUTED, TEXT};
 use super::{CerberusApp, Notice, NoticeKind, amount_input, key_field_id, key_status_line, wipe_key_field};
 use crate::format::format_time_by;
+use crate::freellm;
 use crate::i18n::{tr, tr_args};
 use crate::cards::{
     inert_limits_hint, should_commit, update_settings, with_baseline, with_chosen_language, with_limits, with_topup,
@@ -26,6 +27,7 @@ use crate::paths_ui::{PathsAction, RowNote};
 use crate::pricing::format_usd;
 use crate::secrets::Slot;
 use crate::settings::{Settings, TopUp};
+use crate::vaults::{self, Vault};
 use crate::view::drawer_width;
 
 /// Fill of the drawer panel (a shade lighter than the cockpit behind the backdrop).
@@ -47,6 +49,9 @@ pub enum NoteKey {
     ApiKey,
     AdminKey,
     FreeLlmKey,
+    FreeLlmUrl,
+    FreeLlmAllow,
+    Vaults,
     Baseline,
     TopUp,
     TopUps,
@@ -165,6 +170,51 @@ fn open_lang_folder() -> Result<(), String> {
 /// Cubic ease-out of the slide.
 fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Validates the FreeLLM address field. Empty input clears the stored address (`Ok(None)`, so the
+/// default `freellm::DEFAULT_URL` is used); valid input comes back canonicalised (`Ok(Some(..))`);
+/// anything else is the reason the field was not saved.
+pub fn validate_freellm_input(s: &str) -> Result<Option<String>, freellm::UrlError> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    freellm::parse_local_url(trimmed).map(|u| Some(u.to_base_url()))
+}
+
+/// Text for a `validate_freellm_input` error.
+fn freellm_url_error_text(e: freellm::UrlError) -> String {
+    tr(match e {
+        freellm::UrlError::Empty => "drawer.freellm_url.err.empty",
+        freellm::UrlError::Scheme => "drawer.freellm_url.err.scheme",
+        freellm::UrlError::Host => "drawer.freellm_url.err.host",
+        freellm::UrlError::Port => "drawer.freellm_url.err.port",
+        freellm::UrlError::Userinfo => "drawer.freellm_url.err.userinfo",
+        freellm::UrlError::Path => "drawer.freellm_url.err.path",
+    })
+}
+
+/// A vault checkbox toggle, applied through `Settings::set_vault_customer` (never reimplementing
+/// its inverted-list logic here).
+pub fn toggle_vault_customer(settings: &Settings, path: &str, customer: bool) -> Settings {
+    let mut out = settings.clone();
+    out.set_vault_customer(path, customer);
+    out
+}
+
+/// Short label for a vault row: its folder name, or the vault id when the path has none.
+/// Equivalent to `cockpit::vault_label` (private there; duplicated here rather than sharing a
+/// module for one small function).
+fn vault_label(v: &Vault) -> String {
+    v.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| v.id.clone())
+}
+
+/// Egui memory id of the FreeLLM address field's in-progress text. There is no settings-backed
+/// buffer for this field (unlike the amount fields in `AppState`); it survives frames the same way
+/// `details::animated_area`'s measured height does, through egui's own per-id temp storage.
+fn freellm_url_field_id() -> egui::Id {
+    egui::Id::unique("drawer-freellm-url")
 }
 
 fn section_title(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -359,6 +409,52 @@ impl CerberusApp {
         }
     }
 
+    /// Applies a validated FreeLLM address (`None` clears it, falling back to `freellm::DEFAULT_URL`).
+    fn apply_freellm_url(&mut self, value: Option<String>) {
+        let Some(path) = self.state.settings_path.clone() else {
+            self.set_note(NoteKey::FreeLlmUrl, NoticeKind::Error, tr("drawer.settings_unavailable"));
+            return;
+        };
+        match update_settings(&path, |s| Ok(Settings { freellm_url: value.clone(), ..s.clone() })) {
+            Ok(settings) => {
+                self.state.settings = settings;
+                self.notes.remove(&NoteKey::FreeLlmUrl);
+            }
+            Err(text) => self.set_note(NoteKey::FreeLlmUrl, NoticeKind::Error, text),
+        }
+    }
+
+    /// The "FreeLLM darf Vaults mit Kundendaten öffnen" switch, applies at once.
+    fn apply_freellm_allow_customer_vaults(&mut self, on: bool) {
+        let Some(path) = self.state.settings_path.clone() else {
+            self.set_note(NoteKey::FreeLlmAllow, NoticeKind::Error, tr("drawer.settings_unavailable"));
+            return;
+        };
+        match update_settings(&path, |s| Ok(Settings { freellm_allow_customer_vaults: on, ..s.clone() })) {
+            Ok(settings) => {
+                self.state.settings = settings;
+                self.notes.remove(&NoteKey::FreeLlmAllow);
+            }
+            Err(text) => self.set_note(NoteKey::FreeLlmAllow, NoticeKind::Error, text),
+        }
+    }
+
+    /// A vault's "enthält Kundendaten" checkbox, through `toggle_vault_customer` (which itself only
+    /// calls `Settings::set_vault_customer`, never reimplementing the inverted-list logic).
+    fn apply_vault_customer_toggle(&mut self, path: String, customer: bool) {
+        let Some(settings_path) = self.state.settings_path.clone() else {
+            self.set_note(NoteKey::Vaults, NoticeKind::Error, tr("drawer.settings_unavailable"));
+            return;
+        };
+        match update_settings(&settings_path, |s| Ok(toggle_vault_customer(s, &path, customer))) {
+            Ok(settings) => {
+                self.state.settings = settings;
+                self.notes.remove(&NoteKey::Vaults);
+            }
+            Err(text) => self.set_note(NoteKey::Vaults, NoticeKind::Error, text),
+        }
+    }
+
     /// "Check for updates" applies at once, through the same safe save as every other setting.
     fn apply_check_updates(&mut self, on: bool) {
         let Some(path) = self.state.settings_path.clone() else {
@@ -517,10 +613,6 @@ impl CerberusApp {
         self.draw_key_row(ui, Slot::AdminKey, "sk-ant-admin01-…");
         hint(ui, &tr("drawer.admin_key.hint"));
         ui.add_space(6.0);
-        ui.label(tr("drawer.freellm_key"));
-        self.draw_key_row(ui, Slot::FreeLlmKey, "freellm-…");
-        hint(ui, &tr("drawer.freellm_key.hint"));
-        ui.add_space(6.0);
         ui.add_enabled_ui(can_save, |ui| {
             let mut on = self.state.settings.keys_plaintext;
             if ui.checkbox(&mut on, tr("drawer.plaintext.checkbox")).changed() {
@@ -533,6 +625,14 @@ impl CerberusApp {
         });
         hint(ui, &plaintext_hint());
         field_note(ui, self.note(NoteKey::Plaintext));
+
+        // -- FreeLLM
+        section_title(ui, &tr("drawer.section.freellm"));
+        self.draw_freellm_section(ui, can_save);
+
+        // -- Vaults
+        section_title(ui, &tr("drawer.section.vaults"));
+        self.draw_vaults_section(ui, can_save);
 
         // -- Balance
         let title = section_title(ui, &tr("drawer.section.balance"));
@@ -653,6 +753,91 @@ impl CerberusApp {
         if delete {
             self.delete_key(ui.ctx(), slot);
         }
+    }
+
+    /// Address field (validated, invalid values are shown but never stored), key row and the
+    /// "allow customer vaults" switch.
+    fn draw_freellm_section(&mut self, ui: &mut egui::Ui, can_save: bool) {
+        ui.label(tr("drawer.freellm_url.label"));
+        let id = freellm_url_field_id();
+        let current = self.state.settings.freellm_url.clone();
+        let mut input: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| current.clone().unwrap_or_default());
+        let r = ui.add_enabled(
+            can_save,
+            egui::TextEdit::singleline(&mut input).hint_text(freellm::DEFAULT_URL).desired_width(ui.available_width()),
+        );
+        if r.changed() {
+            ui.data_mut(|d| d.insert_temp(id, input.clone()));
+        }
+        let edited = ui.data(|d| d.get_temp::<String>(id)).is_some();
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.data_mut(|d| d.remove::<String>(id));
+        } else {
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if edited && (r.lost_focus() || enter) {
+                match validate_freellm_input(&input) {
+                    Ok(value) => {
+                        ui.data_mut(|d| d.remove::<String>(id));
+                        if value != current {
+                            self.apply_freellm_url(value);
+                        } else {
+                            self.notes.remove(&NoteKey::FreeLlmUrl);
+                        }
+                    }
+                    Err(e) => self.set_note(NoteKey::FreeLlmUrl, NoticeKind::Error, freellm_url_error_text(e)),
+                }
+            }
+        }
+        hint(ui, &tr_args("drawer.freellm_url.hint", &[("default", freellm::DEFAULT_URL)]));
+        field_note(ui, self.note(NoteKey::FreeLlmUrl));
+
+        ui.add_space(6.0);
+        ui.label(tr("drawer.freellm_key"));
+        self.draw_key_row(ui, Slot::FreeLlmKey, "freellm-…");
+        hint(ui, &tr("drawer.freellm_key.hint"));
+
+        ui.add_space(6.0);
+        let mut allow = self.state.settings.freellm_allow_customer_vaults;
+        if ui.add_enabled(can_save, egui::Checkbox::new(&mut allow, tr("drawer.freellm.allow_customer_vaults"))).changed()
+        {
+            self.apply_freellm_allow_customer_vaults(allow);
+        }
+        hint(ui, &tr("drawer.freellm.allow_customer_vaults.hint"));
+        field_note(ui, self.note(NoteKey::FreeLlmAllow));
+    }
+
+    /// One checkbox per vault from `obsidian.json`, "enthält Kundendaten", checked unless the
+    /// vault's path is in `vaults_without_customer_data` (`Settings::vault_is_customer`). An empty
+    /// list shows a hint instead of an empty section.
+    fn draw_vaults_section(&mut self, ui: &mut egui::Ui, can_save: bool) {
+        let vault_settings = vaults::VaultSettings {
+            freellm_allow_customer_vaults: self.state.settings.freellm_allow_customer_vaults,
+            vaults_without_customer_data: self.state.settings.vaults_without_customer_data.clone(),
+            last_started_vault: self.state.settings.last_started_vault.clone(),
+        };
+        let list = vaults::obsidian_json_path().map(|p| vaults::read_vaults(&p, &vault_settings)).unwrap_or_default();
+        if list.is_empty() {
+            hint(ui, &tr("vault.drawer.empty"));
+            return;
+        }
+        let mut toggled: Option<(String, bool)> = None;
+        for v in &list {
+            let path = v.path.to_string_lossy().into_owned();
+            let mut customer = self.state.settings.vault_is_customer(&path);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(vault_label(v));
+                let changed = ui
+                    .add_enabled(can_save, egui::Checkbox::new(&mut customer, tr("vault.drawer.customer_checkbox")))
+                    .changed();
+                if changed {
+                    toggled = Some((path.clone(), customer));
+                }
+            });
+        }
+        if let Some((path, customer)) = toggled {
+            self.apply_vault_customer_toggle(path, customer);
+        }
+        field_note(ui, self.note(NoteKey::Vaults));
     }
 
     fn draw_balance_section(&mut self, ui: &mut egui::Ui) {
@@ -874,5 +1059,45 @@ mod tests {
         assert_eq!(ease(1.0), 1.0);
         assert!(ease(0.5) > 0.5);
         assert_eq!(ease(2.0), 1.0);
+    }
+
+    #[test]
+    fn validate_freellm_input_cases() {
+        assert_eq!(validate_freellm_input(""), Ok(None));
+        assert_eq!(validate_freellm_input("   "), Ok(None));
+        assert_eq!(validate_freellm_input(crate::freellm::DEFAULT_URL), Ok(Some(crate::freellm::DEFAULT_URL.to_string())));
+        assert_eq!(validate_freellm_input("http://evil.test"), Err(crate::freellm::UrlError::Host));
+        // Canonicalised: a non-default port on localhost still parses, scheme lowercase, no trailing slash.
+        assert_eq!(validate_freellm_input(" http://localhost:9999/ "), Ok(Some("http://localhost:9999".to_string())));
+    }
+
+    #[test]
+    fn freellm_url_error_texts_are_worded_per_reason() {
+        use crate::freellm::UrlError;
+        let scheme = freellm_url_error_text(UrlError::Scheme);
+        let host = freellm_url_error_text(UrlError::Host);
+        assert_ne!(scheme, host);
+        assert!(!scheme.is_empty() && !host.is_empty());
+    }
+
+    /// Toggling off (not customer data) adds the path; toggling on (customer data) removes it;
+    /// toggling off twice never duplicates the entry. Exercised entirely through
+    /// `Settings::vault_is_customer`/`set_vault_customer` via `toggle_vault_customer`.
+    #[test]
+    fn vault_checkbox_toggle_updates_settings_list() {
+        let path = r"C:\Vaults\Alpha";
+        let s = Settings::default();
+        assert!(s.vault_is_customer(path), "unknown path counts as customer by default");
+
+        let off = toggle_vault_customer(&s, path, false);
+        assert_eq!(off.vaults_without_customer_data, vec![path.to_string()]);
+        assert!(!off.vault_is_customer(path));
+
+        let off_again = toggle_vault_customer(&off, path, false);
+        assert_eq!(off_again.vaults_without_customer_data.len(), 1, "no duplicates");
+
+        let on = toggle_vault_customer(&off, path, true);
+        assert!(on.vaults_without_customer_data.is_empty());
+        assert!(on.vault_is_customer(path));
     }
 }

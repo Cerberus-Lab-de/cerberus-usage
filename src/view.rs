@@ -99,19 +99,29 @@ pub struct DayBar {
     /// Requests happened, but none could be priced.
     pub unpriced_only: bool,
     pub is_today: bool,
+    /// FreeLLM requests on this day (always zero-cost; see `Report::free_by_day`).
+    pub free_requests: u64,
 }
 
-/// Exactly `days` bars, oldest first, ending with `today`. Missing days are zero.
-pub fn day_bars(by_day: &[(NaiveDate, Bucket)], today: NaiveDate, days: usize) -> Vec<DayBar> {
+/// Exactly `days` bars, oldest first, ending with `today`. Missing days are zero. `free_by_day` is
+/// looked up the same way as `by_day`, filling `free_requests` from that day's bucket (0 if absent).
+pub fn day_bars(
+    by_day: &[(NaiveDate, Bucket)],
+    free_by_day: &[(NaiveDate, Bucket)],
+    today: NaiveDate,
+    days: usize,
+) -> Vec<DayBar> {
     (0..days)
         .map(|i| {
             let date = today - Duration::days((days - 1 - i) as i64);
             let b = by_day.iter().find(|(d, _)| *d == date).map(|(_, b)| *b).unwrap_or_default();
+            let free = free_by_day.iter().find(|(d, _)| *d == date).map(|(_, b)| *b).unwrap_or_default();
             DayBar {
                 date,
                 cost_nano: b.cost_nano,
                 unpriced_only: b.requests > 0 && b.unpriced_requests == b.requests,
                 is_today: date == today,
+                free_requests: free.requests,
             }
         })
         .collect()
@@ -371,7 +381,7 @@ mod tests {
         let today = d(2026, 11, 5);
         let b = Bucket { requests: 2, cost_nano: 5, ..Default::default() };
         let by_day = vec![(today, b), (d(2026, 11, 1), b)];
-        let bars = day_bars(&by_day, today, 30);
+        let bars = day_bars(&by_day, &[], today, 30);
         assert_eq!(bars.len(), 30);
         assert_eq!(bars[0].date, d(2026, 10, 7));
         assert_eq!(bars[29].date, today);
@@ -390,11 +400,40 @@ mod tests {
         let only = Bucket { requests: 3, unpriced_requests: 3, ..Default::default() };
         let mixed = Bucket { requests: 3, unpriced_requests: 1, cost_nano: 9, ..Default::default() };
         let by_day = vec![(today, only), (d(2026, 11, 4), mixed)];
-        let bars = day_bars(&by_day, today, 3);
+        let bars = day_bars(&by_day, &[], today, 3);
         assert!(bars[2].unpriced_only);
         assert_eq!(bars[2].cost_nano, 0);
         assert!(!bars[1].unpriced_only);
         assert!(!bars[0].unpriced_only);
+    }
+
+    #[test]
+    fn day_bars_carry_free_requests() {
+        let today = d(2026, 11, 5);
+        let by_day: Vec<(NaiveDate, Bucket)> = Vec::new();
+        let free_today = Bucket { requests: 7, ..Default::default() };
+        let free_other = Bucket { requests: 2, ..Default::default() };
+        let free_by_day = vec![(today, free_today), (d(2026, 11, 3), free_other)];
+        let bars = day_bars(&by_day, &free_by_day, today, 5);
+        assert_eq!(bars.len(), 5);
+        assert_eq!(bars[4].date, today);
+        assert_eq!(bars[4].free_requests, 7);
+        assert_eq!(bars[2].date, d(2026, 11, 3));
+        assert_eq!(bars[2].free_requests, 2);
+        // A day with no entry in `free_by_day` is zero, not an error.
+        assert_eq!(bars[0].free_requests, 0);
+        assert_eq!(bars[3].free_requests, 0);
+    }
+
+    #[test]
+    fn day_bars_without_free_data_are_unchanged() {
+        let today = d(2026, 11, 5);
+        let b = Bucket { requests: 2, cost_nano: 5, ..Default::default() };
+        let by_day = vec![(today, b)];
+        let bars = day_bars(&by_day, &[], today, 3);
+        assert!(bars.iter().all(|x| x.free_requests == 0));
+        assert_eq!(bars[2].cost_nano, 5);
+        assert!(bars[2].is_today);
     }
 
     #[test]
@@ -609,5 +648,17 @@ mod tests {
         assert_ne!(routed.tone, Tone::Green);
         assert!(routed.hint.contains("costs possible"), "{}", routed.hint);
         assert_eq!(with_language("en", || mode_card(ModeDisplay::ApiKey).title), "API key");
+    }
+
+    /// The public README's privacy section must name the three concrete FreeLLM facts users most
+    /// need: what the key becomes for Obsidian, which file is read-only, and which file holds only
+    /// timestamps. Kept as a crate-level text check rather than a doc test, following the same
+    /// `include_str!` pattern `i18n.rs` already uses for the language files.
+    #[test]
+    fn readme_mentions_freellm_privacy_lines() {
+        const README: &str = include_str!("../README.md");
+        for marker in ["ANTHROPIC_AUTH_TOKEN", "obsidian.json", "freellm-windows.json"] {
+            assert!(README.contains(marker), "README.md should mention {marker}");
+        }
     }
 }

@@ -44,6 +44,17 @@ The "Check for updates" switch in the settings drawer turns off automatic checks
 - **Keys** are stored in `settings.json` (see below), by default **encrypted with Windows DPAPI**. Never in logs or the interface; the input fields are masked.
   - **API key** (`sk-ant-…`): only for "Start with API key". It must be assigned to a workspace (scope Default), otherwise the API rejects requests.
   - **Admin key** (`sk-ant-admin01-…`): only for the cost API.
+  - **FreeLLM key**: reaches only the Obsidian process you start, as `ANTHROPIC_AUTH_TOKEN`. The app's own requests never carry it.
+- **FreeLLM mode** sends your prompts to a local address instead of Anthropic, so it has its own privacy notes:
+  - Only local addresses are accepted (`127.0.0.1`, `localhost`, `[::1]`); anything else is rejected before the app connects to it.
+  - Before starting, the app checks the address with a bare TCP connect that writes no data. A successful check only proves something is listening on that port; it does not prove that FreeLLMAPI specifically is answering, or that it will answer correctly once Obsidian starts.
+  - Obsidian's own vault list, `obsidian.json` under `%APPDATA%\obsidian\`, is read to show the vault picker and to warn about customer-data vaults. This app never writes to that file.
+  - `freellm-windows.json` in the data folder holds only the time windows FreeLLM mode ran in: no vault paths, no keys.
+  - Requests are attributed to the free bucket (shown separately in the window, never added to Claude's cost) by matching the log's `entrypoint` field against those time windows.
+  - Free or third-party LLM providers reached through FreeLLM mode may store whatever is sent to them; this app has no control over that once a request leaves the local address.
+  - This adds one new network destination beyond Anthropic's API and GitHub: the local FreeLLM address, reached only for the TCP check described above.
+
+  A later addition covers two more data sources this app can read.
 
 ### Keys: encrypted or plain text
 
