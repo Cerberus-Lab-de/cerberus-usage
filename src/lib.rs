@@ -31,3 +31,4 @@ pub mod data_dir;
 pub mod freellm;
 pub mod freellm_windows;
 pub mod vaults;
+pub mod limits;

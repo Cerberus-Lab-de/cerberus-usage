@@ -1,0 +1,23 @@
+{
+  "limits": [
+    {
+      "type": "session",
+      "utilization": 23,
+      "resets_at": "2026-11-08T11:09:59.824558+00:00",
+      "severity": "normal"
+    },
+    {
+      "type": "weekly_all",
+      "utilization": 80,
+      "resets_at": "2026-11-09T15:59:59.824581+00:00",
+      "severity": "warning"
+    },
+    {
+      "type": "weekly_scoped",
+      "utilization": 0,
+      "resets_at": "2026-11-09T16:00:00+00:00",
+      "severity": "normal",
+      "scope": { "model": { "display_name": "Fable" } }
+    }
+  ]
+}
