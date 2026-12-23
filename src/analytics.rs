@@ -13,6 +13,7 @@
 //! a live counter.
 
 use std::fmt;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
@@ -140,11 +141,15 @@ pub(crate) fn net_error(e: ureq::Error) -> NetError {
     )
 }
 
-/// The body, or `None` when it is longer than `max_bytes`.
+/// The body, or `None` when it is longer than `max_bytes`, on the wire or unpacked.
 fn read_capped(body: &mut ureq::Body, max_bytes: usize) -> Result<Option<Vec<u8>>, NetError> {
     // One byte more than allowed: the reader refuses a body that ends exactly at its limit.
-    match body.with_config().limit(max_bytes as u64 + 1).read_to_vec() {
-        Ok(bytes) => Ok((bytes.len() <= max_bytes).then_some(bytes)),
+    let cap = (max_bytes as u64).saturating_add(1);
+    // `limit` counts the bytes as received, `take` what they unpack to.
+    let mut reader = body.with_config().limit(cap).reader().take(cap);
+    let mut bytes = Vec::new();
+    match reader.read_to_end(&mut bytes).map_err(ureq::Error::from) {
+        Ok(_) => Ok((bytes.len() <= max_bytes).then_some(bytes)),
         Err(ureq::Error::BodyExceedsLimit(_)) => Ok(None),
         Err(e) => Err(net_error(e)),
     }
@@ -163,7 +168,11 @@ impl Http for UreqHttp {
         }
         let mut response = request.call().map_err(net_error)?;
         let status = response.status().as_u16();
-        let body = read_capped(response.body_mut(), max_bytes)?;
+        // Only a 200 needs its body: otherwise the status says what happened (429 must slow us down).
+        let body = match read_capped(response.body_mut(), max_bytes) {
+            Err(_) if status != 200 => Some(Vec::new()),
+            read => read?,
+        };
         Ok((status, body))
     }
 
@@ -174,7 +183,10 @@ impl Http for UreqHttp {
         }
         let mut response = request.call().map_err(net_error)?;
         let status = response.status().as_u16();
-        let body = response.body_mut().read_to_string().map_err(net_error)?;
+        let body = match response.body_mut().read_to_string() {
+            Err(_) if status != 200 => String::new(),
+            read => read.map_err(net_error)?,
+        };
         Ok((status, body))
     }
 }
@@ -713,6 +725,105 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport};
+
+    /// A transport that answers every request with fixed bytes: the real client, no socket.
+    #[derive(Debug)]
+    struct Canned(Vec<u8>);
+
+    #[derive(Debug)]
+    struct CannedStream {
+        rest: Vec<u8>,
+        buffers: LazyBuffers,
+    }
+
+    impl Connector for Canned {
+        type Out = CannedStream;
+
+        fn connect(&self, _: &ConnectionDetails, _: Option<()>) -> Result<Option<CannedStream>, ureq::Error> {
+            Ok(Some(CannedStream { rest: self.0.clone(), buffers: LazyBuffers::new(8192, 8192) }))
+        }
+    }
+
+    impl Transport for CannedStream {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            let free = self.buffers.input_append_buf();
+            let n = free.len().min(self.rest.len());
+            free[..n].copy_from_slice(&self.rest[..n]);
+            self.buffers.input_appended(n);
+            self.rest.drain(..n);
+            Ok(n > 0)
+        }
+
+        fn is_open(&mut self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoDns;
+
+    impl Resolver for NoDns {
+        fn resolve(&self, _: &ureq::http::Uri, _: &ureq::config::Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut addrs = self.empty();
+            addrs.push(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+            Ok(addrs)
+        }
+    }
+
+    fn canned(status: &str, headers: &str, length: usize, body: &[u8]) -> super::UreqHttp {
+        let mut bytes = format!("HTTP/1.1 {status}\r\n{headers}content-length: {length}\r\n\r\n").into_bytes();
+        bytes.extend_from_slice(body);
+        let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build();
+        super::UreqHttp { agent: ureq::Agent::with_parts(config, Canned(bytes), NoDns) }
+    }
+
+    /// 4000 times `x`, gzip compressed.
+    const GZIPPED: &[u8] = &[31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 218, 139, 111, 12, 31, 160, 0, 0, 0, 128, 183, 1, 72, 159, 186, 236, 160, 15, 0, 0];
+
+    #[test]
+    fn the_cap_counts_the_decoded_size() {
+        let http = canned("200 OK", "content-encoding: gzip\r\n", GZIPPED.len(), GZIPPED);
+        assert!(GZIPPED.len() < 100);
+        let get = |max| http.get_capped("http://canned.invalid/", &[], max).unwrap();
+        assert_eq!(get(100), (200, None));
+        assert_eq!(get(3999), (200, None));
+        assert_eq!(get(4000), (200, Some(vec![b'x'; 4000])));
+    }
+
+    /// Inflating must stop at the cap: the wrong checksum at the end is only seen by a reader that
+    /// unpacks everything first, however large that is.
+    #[test]
+    fn nothing_past_the_cap_is_unpacked() {
+        let mut broken = GZIPPED.to_vec();
+        let checksum = broken.len() - 8;
+        broken[checksum] ^= 0xff;
+        let http = canned("200 OK", "content-encoding: gzip\r\n", broken.len(), &broken);
+        assert!(http.get_capped("http://canned.invalid/", &[], 5000).is_err(), "the checksum is wrong");
+        assert_eq!(http.get_capped("http://canned.invalid/", &[], 100).unwrap(), (200, None));
+    }
+
+    #[test]
+    fn a_status_survives_a_body_that_cannot_be_read() {
+        // The connection ends before the announced length.
+        let limited = canned("429 Too Many Requests", "", 100, b"ab");
+        assert_eq!(limited.get_capped("http://canned.invalid/", &[], 1000).unwrap(), (429, Some(Vec::new())));
+        assert_eq!(limited.get("http://canned.invalid/", &[]).unwrap(), (429, String::new()));
+        // A successful answer that is cut short is still a failed request.
+        let cut = canned("200 OK", "", 100, b"ab");
+        assert!(cut.get_capped("http://canned.invalid/", &[], 1000).is_err());
+        assert!(cut.get("http://canned.invalid/", &[]).is_err());
+    }
+
     #[test]
     fn a_body_over_the_cap_is_told_apart_from_a_failed_read() {
         for (length, fits) in [(0, true), (7, true), (8, true), (9, false), (100, false)] {

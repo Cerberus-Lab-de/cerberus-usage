@@ -85,12 +85,27 @@ pub(crate) fn create_unique_tmp(path: &Path) -> io::Result<(PathBuf, fs::File)> 
     }
 }
 
+/// `path` as NUL-terminated UTF-16 in the `\\?\` form, which a raw Windows call needs beyond 260
+/// characters (std converts on its own).
+fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    // Makes it absolute with backslashes only; a verbatim path stays as it is.
+    let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+    let starts = |prefix: &str| full.iter().copied().take(prefix.len()).eq(prefix.encode_utf16());
+    let (prefix, skip) = if starts(r"\\?\") || starts(r"\\.\") {
+        ("", 0)
+    } else if starts(r"\\") {
+        (r"\\?\UNC\", 2)
+    } else {
+        (r"\\?\", 0)
+    };
+    Ok(prefix.encode_utf16().chain(full.into_iter().skip(skip)).chain(Some(0)).collect())
+}
+
 /// Renames `from` to `to` in one step, but only if there is nothing at `to`: a file that is there
 /// is never replaced, the error is then `AlreadyExists`.
 pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
-    let (from, to) = (wide(from), wide(to));
+    let (from, to) = (verbatim(from)?, verbatim(to)?);
     // SAFETY: both strings are valid NUL-terminated UTF-16 and live across the call.
     let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
     if moved == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -209,6 +224,36 @@ mod tests {
         rename_new(&from, &to).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
+    }
+
+    #[test]
+    fn rename_new_works_beyond_max_path() {
+        let dir = tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for _ in 0..6 {
+            deep.push("d".repeat(50));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let (from, to) = (deep.join("a"), deep.join("b"));
+        assert!(to.as_os_str().len() > 260);
+        fs::write(&from, b"new").unwrap();
+        rename_new(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+    }
+
+    #[test]
+    fn verbatim_prefixes_drive_and_share_paths_once() {
+        let got = |p: &str| String::from_utf16(&verbatim(Path::new(p)).unwrap()).unwrap();
+        for (path, want) in [
+            (r"C:\a\b", r"\\?\C:\a\b"),
+            ("C:/a/b", r"\\?\C:\a\b"),
+            (r"\\server\share\f", r"\\?\UNC\server\share\f"),
+            (r"\\?\C:\a", r"\\?\C:\a"),
+            (r"\\?\UNC\server\share\f", r"\\?\UNC\server\share\f"),
+        ] {
+            assert_eq!(got(path), format!("{want}\0"), "{path}");
+        }
+        assert!(got("relative").starts_with(r"\\?\"));
     }
 
     fn err(code: i32) -> io::Error {

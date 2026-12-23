@@ -100,11 +100,13 @@ struct OauthEntry {
 
 /// Reads the login token from Claude's `.credentials.json`. Never writes the file.
 pub fn read_credentials(path: &Path) -> Result<Credentials, CredError> {
-    let text = retry_transient(|| std::fs::read_to_string(path).map(Zeroizing::new)).map_err(|e| {
+    // Bytes, not a String: a reader of text drops its unzeroed buffer when the file is not UTF-8.
+    let bytes = retry_transient(|| std::fs::read(path).map(Zeroizing::new)).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound { CredError::Missing } else { CredError::Unreadable }
     })?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| CredError::Unreadable)?;
     // The parser's message can quote the file, so it is dropped.
-    let file: CredentialsFile = serde_json::from_str(&text).map_err(|_| CredError::Unreadable)?;
+    let file: CredentialsFile = serde_json::from_str(text).map_err(|_| CredError::Unreadable)?;
     let entry = file.oauth.ok_or(CredError::NoToken)?;
     let Secret(token) = entry.access_token.ok_or(CredError::NoToken)?;
     if token.is_empty() {
@@ -545,6 +547,15 @@ mod tests {
             assert_eq!(fetch_once(&path, &*http, NOW_S, NOW_MS), (ApiState::NoCredentials, None));
             assert!(http.calls().is_empty(), "{content}");
         }
+    }
+
+    /// Also where the parser would skip the bytes without looking at them.
+    #[test]
+    fn a_credentials_file_that_is_not_utf8_is_unreadable() {
+        let (_dir, path) = creds_file("");
+        let content = b"{\"claudeAiOauth\":{\"accessToken\":\"abc\",\"refreshToken\":\"\xff\"}}";
+        std::fs::write(&path, content).unwrap();
+        assert_eq!(read_credentials(&path).unwrap_err(), CredError::Unreadable);
     }
 
     #[test]

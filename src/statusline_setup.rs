@@ -351,9 +351,11 @@ fn replace(path: &Path, expected: Option<&[u8]>, new: &[u8], now: i64) -> Result
 
 /// [`replace`] with a hook in front of every rename attempt, so a test can act as a second writer.
 ///
-/// The file is compared again right before each attempt. What can still be lost is a save that
-/// lands between that read and the rename system call; Windows offers no compare-and-rename.
-/// Without an existing file there is no such window: the rename never replaces.
+/// The file is compared again right before each attempt. Windows offers no compare-and-rename, so
+/// two saves can still be lost: one that replaces the file between that read and the rename, and
+/// one by a writer that already holds `settings.json` open before the read and writes after the
+/// rename, since it then writes into the replaced file. Without an existing file neither applies:
+/// the rename never replaces.
 fn replace_hooked(
     path: &Path,
     expected: Option<&[u8]>,
