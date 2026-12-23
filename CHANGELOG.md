@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.0] - unreleased
+
+- Tidied cockpit: three start tiles (Max, API key, FreeLLM), a card for the Max limits, and three cost tiles with a small daily history and a balance bar. "Last 5 hours" moved into the Max details.
+- The footer says once that costs are estimates. The notice about a missing admin key or an unavailable Cost API now sits in the balance details.
+
 ## [1.1.1] - 2026-11-06
 
 - The data now lives in a `config` folder next to the app (by default `%LOCALAPPDATA%\Programs\CerberusUsage\config\`) instead of `%LOCALAPPDATA%\CerberusUsage\`: `settings.json` with your keys, the scan state, `prices.json`, `crash.log` and the installer log. If the app folder cannot be written to, the app keeps using `%LOCALAPPDATA%\CerberusUsage`.

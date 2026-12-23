@@ -23,7 +23,7 @@ use crate::analytics::{DEFAULT_API_INTERVAL, UreqHttp};
 use crate::update::UpdateHttp;
 use crate::update_worker::spawn_update_checker;
 use crate::cards::{BalanceCard, api_card, balance_card};
-use crate::format::{cost_note, format_time_by, outcome_message, pause_text, unpriced_text};
+use crate::format::{outcome_message, pause_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
 use crate::launcher::{
     LaunchOutcome, LaunchRequest, Mode, System, WindowsSystem, close_obsidian, is_customer_for_launch, launch,
@@ -1457,6 +1457,9 @@ impl CerberusApp {
             self.detail_shown = None;
         }
 
+        let api = self.state.snapshot.as_ref().and_then(|s| s.api.as_ref());
+        let api = api_card(self.state.admin_key_stored, self.state.admin_key_undecryptable, api);
+        let api_note = cockpit::api_note(&api);
         let mut clicked = None;
         let mut area_out = None;
         match self.state.snapshot.as_ref() {
@@ -1483,7 +1486,7 @@ impl CerberusApp {
                     let figures = cockpit::figures(report, &balance_view, issue, Local::now().date_naive());
                     clicked = cockpit::figure_cards(ui, &figures, self.detail).or(clicked);
                     if let Some(kind) = self.detail_shown {
-                        let data = DetailData { report, balance: &balance_view, balance_error };
+                        let data = DetailData { report, balance: &balance_view, balance_error, api_note: api_note.as_deref() };
                         let view = &mut self.detail_view;
                         area_out = animated_area(ui, egui::Id::unique("detail-area"), t, |ui| {
                             details::show(ui, kind, &data, view)
@@ -1504,24 +1507,13 @@ impl CerberusApp {
             }
         }
 
-        let api = self.state.snapshot.as_ref().and_then(|s| s.api.as_ref());
-        cockpit::api_line(ui, &api_card(self.state.admin_key_stored, self.state.admin_key_undecryptable, api));
+        cockpit::api_line(ui, &api);
         if let Some(snapshot) = self.state.snapshot.as_ref().filter(|s| s.report.is_some()) {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(tr_args(
-                        "ui.status_line",
-                        &[
-                            ("time", &format_time(snapshot.updated)),
-                            ("prices", &self.prices_as_of),
-                            ("note", &cost_note()),
-                        ],
-                    ))
-                    .small()
-                    .color(MUTED),
-                )
-                .wrap(),
-            );
+            let text = cockpit::footer_text(snapshot.updated, Local::now());
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Label::new(RichText::new(text).small().color(MUTED)).wrap())
+                    .on_hover_text(tr_args("ui.status_line_tip", &[("prices", &self.prices_as_of)]));
+            });
         }
         let launch_running = self.launch_running();
         self.update.draw_hint(ui, launch_running);
@@ -1566,10 +1558,6 @@ impl CerberusApp {
             None => {}
         }
     }
-}
-
-fn format_time(t: DateTime<Local>) -> String {
-    format_time_by(&t, "format.datetime", "%Y-%m-%d %H:%M:%S")
 }
 
 // ---- startup -------------------------------------------------------------------------------------

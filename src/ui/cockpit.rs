@@ -10,13 +10,13 @@ use super::limit_bars::{CardBar, limit_bar};
 use super::theme::palette::*;
 use crate::analytics::ApiError;
 use crate::cards::{ApiCard, BalanceCard};
-use crate::format::{progress_text, requests_text, unpriced_text};
+use crate::format::{format_time_by, progress_text, requests_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
 use crate::launcher::Mode;
 use crate::report::{Bucket, Report};
 use crate::vaults::{Vault, same_path, vault_key};
 use crate::view::{DayBar, DetailKind, ModeCard, ModeDisplay, Tone, day_bars};
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate};
 
 const CARD_RADIUS: u8 = 10;
 const TILE_MARGIN: i8 = 10;
@@ -439,8 +439,34 @@ fn wrapped(ui: &mut egui::Ui, text: RichText) {
     ui.add(egui::Label::new(text).wrap());
 }
 
+/// The API states that are expected on a personal account: not a cockpit line, only a note in the
+/// balance details.
+pub fn api_note(view: &ApiCard) -> Option<String> {
+    match view {
+        ApiCard::NoKey => Some(tr("api.no_key")),
+        ApiCard::Error(text) if api_error_is_dim(text) => Some(tr_args("api.error", &[("error", text.as_str())])),
+        _ => None,
+    }
+}
+
+/// `Kosten geschätzt nach Listenpreis · Stand 19:45`; with the date when not from today.
+pub fn footer_text<Tz: chrono::TimeZone>(updated: DateTime<Tz>, now: DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let (key, fallback) = if updated.date_naive() == now.date_naive() {
+        ("format.time_short", "%H:%M")
+    } else {
+        ("format.datetime", "%Y-%m-%d %H:%M:%S")
+    };
+    tr_args("ui.status_line", &[("time", &format_time_by(&updated, key, fallback))])
+}
+
 /// The API cost line or card under the figures. No key, nothing yet and errors are one dim line.
 pub fn api_line(ui: &mut egui::Ui, view: &ApiCard) {
+    if api_note(view).is_some() {
+        return;
+    }
     match view {
         ApiCard::NoKey => wrapped(ui, RichText::new(tr("api.no_key")).color(MUTED)),
         ApiCard::Pending => wrapped(ui, RichText::new(tr("api.pending")).color(MUTED)),
@@ -634,6 +660,25 @@ mod tests {
             ApiCard::Error(text) => assert!(api_error_is_dim(&text)),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn no_key_and_not_available_are_notes_not_cockpit_lines() {
+        assert!(api_note(&ApiCard::NoKey).is_some_and(|t| t.contains("Admin-Key")));
+        assert!(api_note(&ApiCard::Error(ApiError::NotAvailable.to_string())).is_some());
+        assert_eq!(api_note(&ApiCard::Pending), None);
+        assert_eq!(api_note(&ApiCard::Error(ApiError::Unauthorized.to_string())), None);
+        let data = ApiCard::Data { today: "$1".into(), month: "$2".into(), updated: "u".into(), error: None };
+        assert_eq!(api_note(&data), None);
+    }
+
+    #[test]
+    fn footer_names_estimate_and_time_only() {
+        use chrono::{FixedOffset, TimeZone as _};
+        let zone = FixedOffset::east_opt(3600).unwrap();
+        let at = |d, h, m| zone.with_ymd_and_hms(2026, 11, d, h, m, 0).unwrap();
+        assert_eq!(footer_text(at(9, 19, 45), at(9, 20, 0)), "Kosten geschätzt nach Listenpreis · Stand 19:45");
+        assert!(footer_text(at(8, 19, 45), at(9, 8, 0)).contains("08.11.2026"));
     }
 
     #[test]

@@ -117,6 +117,8 @@ pub struct DetailData<'a> {
     pub report: &'a Report,
     pub balance: &'a BalanceCard,
     pub balance_error: Option<&'a ApiError>,
+    /// Why there are no API costs (no admin key, not available); see `cockpit::api_note`.
+    pub api_note: Option<&'a str>,
 }
 
 /// What the user did inside a detail area this frame.
@@ -316,6 +318,9 @@ fn balance(ui: &mut egui::Ui, data: &DetailData, out: &mut DetailOutput) {
             }
         }
     }
+    if let Some(note) = data.api_note {
+        ui.label(RichText::new(note).color(MUTED));
+    }
     if ui.link(tr("details.balance.change")).clicked() {
         out.open_drawer = true;
     }
@@ -454,7 +459,7 @@ mod tests {
             free_by_day: Vec::new(),
         };
         let balance = BalanceCard::Estimate { value: "$1.00".into(), deducted: false, details: vec!["Startwert".into()], note: Some("n".into()), share: None };
-        let data = DetailData { report: &report, balance: &balance, balance_error: Some(&ApiError::NotAvailable) };
+        let data = DetailData { report: &report, balance: &balance, balance_error: Some(&ApiError::NotAvailable), api_note: Some("x") };
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
         let logo = ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), Default::default());
@@ -575,7 +580,7 @@ mod tests {
             free_by_day: vec![(today, free(4)), (today - chrono::Duration::days(1), free(1))],
         };
         let balance = BalanceCard::NoBaseline;
-        let data = DetailData { report: &report, balance: &balance, balance_error: None };
+        let data = DetailData { report: &report, balance: &balance, balance_error: None, api_note: None };
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
         let logo = ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), Default::default());
