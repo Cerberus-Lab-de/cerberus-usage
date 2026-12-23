@@ -190,8 +190,8 @@ pub fn icon_with_badge(rgba: &[u8], width: u32, height: u32, state: IconState) -
     out
 }
 
-/// Everything the tray tooltip is built from. `snapshot` never holds a key. `limits` is Plan B's
-/// Max-limit hint and is always `None` in Plan A.
+/// Everything the tray tooltip is built from. `snapshot` never holds a key. `limits` is the Max
+/// limit part (`format::limits_tooltip`).
 pub struct TooltipInput<'a> {
     pub snapshot: &'a Snapshot,
     pub mode: ModeDisplay,

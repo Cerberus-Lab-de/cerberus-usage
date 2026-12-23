@@ -3,16 +3,19 @@
 //!
 //! This module uses no `egui`, no `tr()` and no network. It is used by the tiny
 //! statusline bridge binary (a separate, small console exe) as well as by the full
-//! tray app, so it must stay a plain data layer; the only file it touches is the
-//! bridge's [`STATUSLINE_FILE`]. Source A (the statusline bridge) and source B (the `/usage` endpoint
+//! tray app, so it must stay a plain data layer; the only file it writes is the
+//! bridge's [`STATUSLINE_FILE`]. [`LimitsState`], used by the app only, reads both
+//! sources' files. Source A (the statusline bridge) and source B (the `/usage` endpoint
 //! client) each build a [`LimitSnapshot`]; [`merge`] combines up to one snapshot
 //! from each into the [`LimitsView`] the UI renders.
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
 use crate::io_retry::{retry_transient, write_atomic};
+use crate::limits_api::{API_FILE, ApiState, LimitsEvent, load_snapshot};
 
 /// How urgently a window should be shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +335,116 @@ pub fn bar_tone(percent: f32, sev: LimitSeverity) -> BarTone {
 /// once. That edge case is accepted, not fixed, and is covered by a test.
 pub fn window_key(resets_at: i64) -> i64 {
     resets_at.saturating_add(1800) / 3600
+}
+
+// --- what the app holds --------------------------------------------------------
+
+/// How often the app looks at the two files while there is something to watch.
+const FILE_CHECK_S: i64 = 15;
+
+/// One source as the app holds it. `mtime` is that of the file the snapshot was read from.
+#[derive(Debug, Default)]
+struct SourceState {
+    snapshot: Option<LimitSnapshot>,
+    mtime: Option<SystemTime>,
+}
+
+impl SourceState {
+    /// Reads the file again when it changed. A file that cannot be read keeps the snapshot; a
+    /// removed one takes it along (a snapshot that never came from a file stays).
+    fn reload(&mut self, path: &Path, read: impl FnOnce() -> Option<LimitSnapshot>) -> bool {
+        match std::fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(mtime) if self.mtime != Some(mtime) => {
+                let Some(snapshot) = read() else { return false };
+                self.snapshot = Some(snapshot);
+                self.mtime = Some(mtime);
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.mtime.is_some() => {
+                *self = Self::default();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The limit data of both sources and the view merged from them.
+#[derive(Debug, Default)]
+pub struct LimitsState {
+    a: SourceState,
+    b: SourceState,
+    /// Source B is switched on. While it is off, nothing of it is read or shown.
+    api_on: bool,
+    api_state: Option<ApiState>,
+    view: Option<LimitsView>,
+    /// `window_key` of the week window whose banner was closed.
+    pub dismissed: Option<i64>,
+}
+
+impl LimitsState {
+    pub fn set_api_on(&mut self, on: bool) {
+        if !on {
+            self.b = SourceState::default();
+            self.api_state = None;
+        }
+        self.api_on = on;
+    }
+
+    /// Reads the files in `dir` again where their modification time changed.
+    pub fn reload_if_changed(&mut self, dir: &Path) -> bool {
+        let a = self.a.reload(&dir.join(STATUSLINE_FILE), || read_statusline_file(dir));
+        let b = self.api_on && self.b.reload(&dir.join(API_FILE), || load_snapshot(dir));
+        a || b
+    }
+
+    /// Takes over what the poller sent; dropped when source B was switched off meanwhile.
+    pub fn apply(&mut self, event: LimitsEvent) {
+        let LimitsEvent::Api(state, snapshot) = event;
+        if !self.api_on {
+            return;
+        }
+        self.api_state = Some(state);
+        if snapshot.is_some() {
+            self.b.snapshot = snapshot;
+        }
+    }
+
+    /// Merges again for `now`. `paused` is the window the log reports as used up.
+    pub fn update(&mut self, now: i64, paused: Option<BarKind>) {
+        self.view = Some(merge(self.a.snapshot.as_ref(), self.b.snapshot.as_ref(), now, paused));
+    }
+
+    /// The view of the last [`Self::update`].
+    pub fn view(&self) -> Option<&LimitsView> {
+        self.view.as_ref()
+    }
+
+    /// The last attempt of source B; `None` while it is off or has not tried yet.
+    pub fn api_state(&self) -> Option<ApiState> {
+        self.api_state
+    }
+
+    /// When the view or the files need the next look: the next reset or stale threshold, at the
+    /// latest the next file check. `None` without data while source B is off.
+    pub fn next_wakeup(&self, now: i64) -> Option<Duration> {
+        let snapshots = [&self.a.snapshot, &self.b.snapshot];
+        if !self.api_on && snapshots.iter().all(|s| s.is_none()) {
+            return None;
+        }
+        let windows = snapshots.into_iter().flatten().flat_map(|s| {
+            s.session.iter().chain(s.week.iter()).chain(s.scoped.iter().map(|s| &s.window))
+        });
+        let next = windows
+            .flat_map(|w| {
+                // Stale is "older than", so it starts one second after the threshold.
+                [w.resets_at, w.updated_at.min(now).saturating_add(STALE_AFTER_S + 1)]
+            })
+            .map(|at| at.saturating_sub(now))
+            .filter(|wait| *wait > 0)
+            .fold(FILE_CHECK_S, i64::min);
+        Some(Duration::from_secs(next.unsigned_abs()))
+    }
 }
 
 // --- source A: the status line bridge ------------------------------------------
@@ -1147,5 +1260,151 @@ mod tests {
         assert_eq!(snap.session.unwrap().percent, 23.0);
         assert_eq!(snap.week, None);
         assert!(!tmp.exists());
+    }
+
+    // --- LimitsState -------------------------------------------------------------
+
+    fn write_statusline(dir: &std::path::Path, percent: u8, resets_at: i64, updated_at: i64) {
+        let text = format!(
+            r#"{{"five_hour":{{"percent":{percent},"resets_at":{resets_at},"updated_at":{updated_at}}},"seven_day":null}}"#
+        );
+        std::fs::write(dir.join(STATUSLINE_FILE), text).unwrap();
+    }
+
+    fn set_mtime(path: &std::path::Path, secs: u64) {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    fn api_snapshot(percent: f32, updated_at: i64) -> LimitSnapshot {
+        let week = window(percent, updated_at + 86_400, LimitSeverity::Normal, updated_at);
+        snapshot(LimitSource::Api, None, Some(week))
+    }
+
+    fn session_percent(state: &LimitsState) -> Option<f32> {
+        state.view().and_then(|v| v.session).map(|b| b.percent)
+    }
+
+    fn week_percent(state: &LimitsState) -> Option<f32> {
+        state.view().and_then(|v| v.week).map(|b| b.percent)
+    }
+
+    const T: i64 = 1_800_000_000;
+
+    #[test]
+    fn reload_only_when_mtime_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(STATUSLINE_FILE);
+        let mut state = LimitsState::default();
+        assert!(!state.reload_if_changed(dir.path()), "no file yet");
+
+        write_statusline(dir.path(), 10, T + 3600, T);
+        set_mtime(&file, 1000);
+        assert!(state.reload_if_changed(dir.path()));
+        assert!(!state.reload_if_changed(dir.path()));
+
+        write_statusline(dir.path(), 20, T + 3600, T);
+        set_mtime(&file, 1000);
+        assert!(!state.reload_if_changed(dir.path()), "same mtime: not read again");
+        state.update(T, None);
+        assert_eq!(session_percent(&state), Some(10.0));
+
+        set_mtime(&file, 2000);
+        assert!(state.reload_if_changed(dir.path()));
+        state.update(T, None);
+        assert_eq!(session_percent(&state), Some(20.0));
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(state.reload_if_changed(dir.path()), "a removed file takes its values with it");
+        state.update(T, None);
+        assert_eq!(session_percent(&state), None);
+    }
+
+    #[test]
+    fn garbage_file_keeps_previous_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(STATUSLINE_FILE);
+        let mut state = LimitsState::default();
+        write_statusline(dir.path(), 10, T + 3600, T);
+        set_mtime(&file, 1000);
+        state.reload_if_changed(dir.path());
+
+        std::fs::write(&file, "{ cut off").unwrap();
+        set_mtime(&file, 2000);
+        assert!(!state.reload_if_changed(dir.path()));
+        state.update(T, None);
+        assert_eq!(session_percent(&state), Some(10.0));
+    }
+
+    #[test]
+    fn a_leftover_api_file_is_not_shown_while_source_b_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::limits_api::save_snapshot(dir.path(), &api_snapshot(55.0, T)).unwrap();
+        let mut state = LimitsState::default();
+        state.reload_if_changed(dir.path());
+        state.update(T, None);
+        assert_eq!(week_percent(&state), None);
+
+        state.set_api_on(true);
+        assert!(state.reload_if_changed(dir.path()));
+        state.update(T, None);
+        assert_eq!(week_percent(&state), Some(55.0));
+
+        state.set_api_on(false);
+        state.update(T, None);
+        assert_eq!(week_percent(&state), None);
+    }
+
+    #[test]
+    fn events_update_view() {
+        use crate::limits_api::{ApiState, LimitsEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = LimitsState::default();
+        state.apply(LimitsEvent::Api(ApiState::Ok, Some(api_snapshot(30.0, T))));
+        state.update(T, None);
+        assert_eq!(week_percent(&state), None, "a late answer after switching off is dropped");
+
+        state.set_api_on(true);
+        state.apply(LimitsEvent::Api(ApiState::Ok, Some(api_snapshot(30.0, T))));
+        state.reload_if_changed(dir.path());
+        state.update(T, None);
+        assert_eq!(week_percent(&state), Some(30.0), "kept although it could not be written");
+        assert_eq!(state.api_state(), Some(ApiState::Ok));
+
+        state.apply(LimitsEvent::Api(ApiState::Offline, None));
+        state.update(T, None);
+        assert_eq!(week_percent(&state), Some(30.0));
+        assert_eq!(state.api_state(), Some(ApiState::Offline));
+
+        state.set_api_on(false);
+        assert_eq!(state.api_state(), None);
+    }
+
+    #[test]
+    fn next_wakeup_is_the_earliest_transition() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let next = |resets_at: i64, updated_at: i64| {
+            write_statusline(dir.path(), 10, resets_at, updated_at);
+            let mut state = LimitsState::default();
+            state.reload_if_changed(dir.path());
+            state.next_wakeup(T)
+        };
+        assert_eq!(next(T + 3600, T), Some(Duration::from_secs(15)), "the file check");
+        assert_eq!(next(T + 5, T), Some(Duration::from_secs(5)), "the reset");
+        // Stale one second after the threshold.
+        assert_eq!(next(T + 3600, T - STALE_AFTER_S + 2), Some(Duration::from_secs(3)));
+        assert_eq!(next(T + 3600, T - STALE_AFTER_S), Some(Duration::from_secs(1)));
+        assert_eq!(next(T - 5, T - 2 * STALE_AFTER_S), Some(Duration::from_secs(15)), "nothing ahead");
+    }
+
+    #[test]
+    fn next_wakeup_none_without_data_or_source_b() {
+        let mut state = LimitsState::default();
+        assert_eq!(state.next_wakeup(T), None);
+        state.update(T, Some(BarKind::Week));
+        assert_eq!(state.next_wakeup(T), None, "a pause from the log is no limit data");
+        state.set_api_on(true);
+        assert_eq!(state.next_wakeup(T), Some(std::time::Duration::from_secs(15)));
     }
 }

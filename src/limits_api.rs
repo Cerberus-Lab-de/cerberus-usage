@@ -304,6 +304,10 @@ pub fn spawn_poller(
             let (state, snapshot) =
                 fetch_once(&creds, &*http, now.timestamp(), now.timestamp_millis());
             backoff.on_result(&state);
+            // Switched off while the request was under way: its answer is neither kept nor shown.
+            if !enabled.load(Ordering::SeqCst) {
+                continue;
+            }
             if let Some(snapshot) = &snapshot {
                 // The interface gets the values even when the file cannot be written.
                 let _ = save_snapshot(&dir, snapshot);
@@ -733,6 +737,63 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(http.calls().len(), count);
         p.stop();
+    }
+
+    /// Clears the switch while the first request is under way, as a user would.
+    struct SwitchOffInFlight {
+        enabled: Arc<AtomicBool>,
+        status: u16,
+        calls: Mutex<Vec<Instant>>,
+    }
+
+    impl Http for SwitchOffInFlight {
+        fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<(u16, String), NetError> {
+            unreachable!("only get_bytes is used")
+        }
+
+        fn get_bytes(&self, _url: &str, _headers: &[(&str, &str)], _max: usize) -> Result<(u16, Vec<u8>), NetError> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Instant::now());
+            if calls.len() == 1 {
+                self.enabled.store(false, Ordering::SeqCst);
+            }
+            Ok((self.status, fixture("usage-both.json").into_bytes()))
+        }
+    }
+
+    #[test]
+    fn switched_off_in_flight_saves_and_sends_nothing_but_backs_off() {
+        for status in [200, 429] {
+            let (_c, path) = valid_creds();
+            let dir = tempfile::tempdir().unwrap();
+            let enabled = Arc::new(AtomicBool::new(true));
+            let http = Arc::new(SwitchOffInFlight { enabled: enabled.clone(), status, calls: Mutex::new(Vec::new()) });
+            let (tx, rx) = channel();
+            let timing = PollTiming {
+                base: Duration::from_millis(100),
+                min: Duration::from_millis(1),
+                tick: Duration::from_millis(2),
+            };
+            let handle = spawn_poller(
+                enabled.clone(),
+                path,
+                dir.path().to_path_buf(),
+                http.clone(),
+                timing,
+                tx,
+                egui::Context::default(),
+            );
+            assert!(rx.recv_timeout(Duration::from_millis(60)).is_err(), "{status}: no event");
+            assert!(!dir.path().join(API_FILE).exists(), "{status}: nothing saved");
+            assert_eq!(http.calls.lock().unwrap().len(), 1);
+            enabled.store(true, Ordering::SeqCst);
+            rx.recv_timeout(Duration::from_secs(5)).expect("an event once switched on again");
+            let calls = http.calls.lock().unwrap().clone();
+            let wait = if status == 429 { 200 } else { 100 };
+            assert!(calls[1] - calls[0] >= Duration::from_millis(wait), "{status}: the wait is kept");
+            drop(rx);
+            handle.join().unwrap();
+        }
     }
 
     #[test]

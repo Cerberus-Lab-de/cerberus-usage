@@ -1,10 +1,9 @@
 //! The Max limit bars: what each bar says (`card_bars`) and how it is painted (`limit_bar`).
 
-use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, CornerRadius, FontFamily, FontId, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 
 use super::theme::{BOLD, palette::{AMBER, CYAN, LINE, MUTED, PANEL2, TEXT}};
-use crate::format::{format_time_by, reset_text};
+use crate::format::{format_time_by, limit_percent, local_time as local, reset_text};
 use crate::i18n::{tr, tr_args};
 use crate::limits::{BarKind, BarTone, LimitsView};
 use crate::report::Pause;
@@ -21,16 +20,12 @@ pub struct CardBar {
 }
 
 /// The bar a pause belongs to, from the log's limit type.
-fn pause_bar(limit_type: &str) -> Option<BarKind> {
+pub(super) fn pause_bar(limit_type: &str) -> Option<BarKind> {
     match limit_type {
         "five_hour" => Some(BarKind::Session),
         "seven_day" => Some(BarKind::Week),
         _ => None,
     }
-}
-
-fn local(secs: i64) -> Option<DateTime<Local>> {
-    DateTime::<Utc>::from_timestamp(secs, 0).map(|t| t.with_timezone(&Local))
 }
 
 fn until_text(resets_at: Option<i64>, now: i64) -> String {
@@ -49,9 +44,10 @@ fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now
         BarKind::Session => v.session,
         BarKind::Week => v.week,
     });
+    let pause = pause.filter(|p| pause_bar(&p.limit_type) == Some(kind));
     let Some(data) = data else {
         // Without limit data a pause from the log is still worth a full bar.
-        return match pause.filter(|p| pause_bar(&p.limit_type) == Some(kind)) {
+        return match pause {
             Some(p) => CardBar {
                 label,
                 percent: Some(100),
@@ -64,14 +60,16 @@ fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now
     };
     // A pause wins over a passed reset: the merge keeps both flags on an old snapshot.
     let new_window = data.reset_passed && !data.paused;
-    let percent = (!new_window && data.percent.is_finite()).then(|| data.percent.clamp(0.0, 100.0).round() as u8);
+    let percent = limit_percent(&data);
     let text = if new_window {
         tr("limits.new_window")
     } else if data.stale && !data.paused {
         let time = local(data.updated_at).map(|t| format_time_by(&t, "format.time_short", "%H:%M")).unwrap_or_default();
         tr_args("limits.stale_at", &[("time", &time)])
     } else {
-        until_text(data.resets_at, now)
+        // The log knows when a pause ends; the snapshot's window may be an older one.
+        let paused_until = pause.filter(|_| data.paused).map(|p| p.until.timestamp());
+        until_text(paused_until.or(data.resets_at), now)
     };
     CardBar { label, percent, text, tone: data.tone, dim: data.stale && !data.paused }
 }
@@ -108,6 +106,19 @@ fn percent_font(tone: BarTone) -> FontId {
 /// Label left, percent and text right, the bar below. Two bars without any data show no text of
 /// their own: the card says it once.
 pub fn limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
+    paint_bar(ui, bar, percent_font(bar.tone), 8.0);
+}
+
+/// [`limit_bar`] with a big figure and a thicker bar, for the details.
+pub fn big_limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
+    let mut font = egui::TextStyle::Name(super::theme::BIG.into()).resolve(ui.style());
+    if bar.tone == BarTone::AmberStrong {
+        font.family = percent_font(bar.tone).family;
+    }
+    paint_bar(ui, bar, font, 14.0);
+}
+
+fn paint_bar(ui: &mut egui::Ui, bar: &CardBar, font: FontId, height: f32) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(&bar.label).color(TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -116,11 +127,11 @@ pub fn limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
             }
             if let Some(percent) = bar.percent {
                 let color = if bar.dim { MUTED } else { fill_color(bar.tone) };
-                ui.label(RichText::new(format!("{percent} %")).font(percent_font(bar.tone)).color(color));
+                ui.label(RichText::new(format!("{percent} %")).font(font).color(color));
             }
         });
     });
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let radius = CornerRadius::same(4);
     ui.painter().rect_filled(rect, radius, PANEL2);
     ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, LINE), StrokeKind::Inside);
@@ -135,6 +146,7 @@ pub fn limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
 mod tests {
     use super::*;
     use crate::limits::{BarView, LimitSource};
+    use chrono::{DateTime, Utc};
 
     const NOW: i64 = 1_800_000_000;
 
@@ -203,6 +215,18 @@ mod tests {
         let [s, _] = card_bars(Some(&view(b)), None, NOW);
         assert_eq!(s.percent, Some(100));
         assert_ne!(s.text, tr("limits.new_window"));
+    }
+
+    #[test]
+    fn a_paused_bar_names_the_end_of_the_pause() {
+        let mut b = bar(BarKind::Session, 100.0);
+        b.paused = true;
+        // No snapshot window at all, and one that is older than the pause.
+        for resets_at in [None, Some(NOW - 3600)] {
+            b.resets_at = resets_at;
+            let [s, _] = card_bars(Some(&view(b)), Some(&pause("five_hour")), NOW);
+            assert_eq!(s.text, until_text(Some(NOW + 3600), NOW), "{resets_at:?}");
+        }
     }
 
     #[test]

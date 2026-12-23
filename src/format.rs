@@ -3,10 +3,11 @@
 
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Weekday};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc, Weekday};
 
 use crate::i18n::{thousands_separator, tr, tr_args, tr_n};
 use crate::launcher::{LaunchOutcome, Mode};
+use crate::limits::{BarView, LimitsView};
 
 /// Text shown next to every cost figure.
 pub fn cost_note() -> String {
@@ -94,16 +95,62 @@ where
     )
 }
 
+/// `12:10` on the day of `now`, `Mo 17:00` otherwise.
+pub fn when_text<Tz: TimeZone>(at: DateTime<Tz>, now: DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let time = format_time_by(&at, "format.time_short", "%H:%M");
+    if at.date_naive() == now.date_naive() {
+        return time;
+    }
+    format!("{} {time}", weekday_label(at.weekday()))
+}
+
 /// When a limit window resets: `bis 12:10` on the day of `now`, `bis Mo 17:00` otherwise.
 pub fn reset_text<Tz: TimeZone>(resets_at: DateTime<Tz>, now: DateTime<Tz>) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
-    let mut time = format_time_by(&resets_at, "format.time_short", "%H:%M");
-    if resets_at.date_naive() != now.date_naive() {
-        time = format!("{} {time}", weekday_label(resets_at.weekday()));
+    tr_args("limits.reset_until", &[("time", &when_text(resets_at, now))])
+}
+
+/// Unix seconds as local time.
+pub fn local_time(secs: i64) -> Option<DateTime<Local>> {
+    DateTime::<Utc>::from_timestamp(secs, 0).map(|t| t.with_timezone(&Local))
+}
+
+/// The number a limit bar shows. `None` after a passed reset (the new window has no data yet; a
+/// pause wins over that) and for a value that is no number.
+pub fn limit_percent(bar: &BarView) -> Option<u8> {
+    let new_window = bar.reset_passed && !bar.paused;
+    (!new_window && bar.percent.is_finite()).then(|| bar.percent.clamp(0.0, 100.0).round() as u8)
+}
+
+/// The tray tooltip's limit part: `Sitzung 23 % · Woche 80 %`, with the time of the oldest stale
+/// value. `None` without any number.
+pub fn limits_tooltip(view: &LimitsView, now: i64) -> Option<String> {
+    let session = view.session.filter(|b| limit_percent(b).is_some());
+    let week = view.week.filter(|b| limit_percent(b).is_some());
+    let number = |bar: &BarView| limit_percent(bar).unwrap_or_default().to_string();
+    let single = |key: &str, bar: &BarView| format!("{} {} %", tr(key), number(bar));
+    let mut text = match (&session, &week) {
+        (Some(s), Some(w)) => tr_args("limits.tooltip", &[("s", &number(s)), ("w", &number(w))]),
+        (Some(s), None) => single("limits.session", s),
+        (None, Some(w)) => single("limits.week", w),
+        (None, None) => return None,
+    };
+    let stale_since = [session, week]
+        .into_iter()
+        .flatten()
+        .filter(|b| b.stale && !b.paused)
+        .map(|b| b.updated_at.min(now))
+        .min();
+    if let Some(at) = stale_since.and_then(local_time) {
+        let time = format_time_by(&at, "format.time_short", "%H:%M");
+        let _ = write!(text, " · {}", tr_args("limits.stale_at", &[("time", &time)]));
     }
-    tr_args("limits.reset_until", &[("time", &time)])
+    Some(text)
 }
 
 /// Warning for routing variables that were left untouched. Takes names only, never values.
@@ -172,7 +219,61 @@ mod tests {
     }
 
     use super::*;
+    use crate::limits::{BarKind, BarTone, BarView, LimitSource, LimitsView};
     use chrono::{FixedOffset, Local, TimeZone, Utc};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn bar(kind: BarKind, percent: f32) -> BarView {
+        BarView {
+            kind,
+            percent,
+            resets_at: Some(NOW + 3600),
+            tone: BarTone::Cyan,
+            stale: false,
+            reset_passed: false,
+            updated_at: NOW,
+            source: LimitSource::Statusline,
+            paused: false,
+        }
+    }
+
+    fn view(session: Option<BarView>, week: Option<BarView>) -> LimitsView {
+        LimitsView { session, week, scoped: Vec::new(), week_banner_key: None }
+    }
+
+    #[test]
+    fn limits_tooltip_with_both_values() {
+        let v = view(Some(bar(BarKind::Session, 23.0)), Some(bar(BarKind::Week, 80.0)));
+        assert_eq!(limits_tooltip(&v, NOW).as_deref(), Some("Sitzung 23 % · Woche 80 %"));
+    }
+
+    #[test]
+    fn limits_tooltip_without_data_is_none() {
+        assert_eq!(limits_tooltip(&view(None, None), NOW), None);
+        let mut passed = bar(BarKind::Session, 0.0);
+        passed.reset_passed = true;
+        assert_eq!(limits_tooltip(&view(Some(passed), None), NOW), None, "a new window has no number yet");
+    }
+
+    #[test]
+    fn limits_tooltip_stale_adds_stand_time() {
+        let mut week = bar(BarKind::Week, 80.0);
+        week.stale = true;
+        week.updated_at = NOW - 3600;
+        let v = view(Some(bar(BarKind::Session, 23.0)), Some(week));
+        let at = chrono::DateTime::<Utc>::from_timestamp(NOW - 3600, 0).unwrap().with_timezone(&Local);
+        assert_eq!(
+            limits_tooltip(&v, NOW),
+            Some(format!("Sitzung 23 % · Woche 80 % · Stand {}", at.format("%H:%M")))
+        );
+    }
+
+    #[test]
+    fn limits_tooltip_with_one_bar_only() {
+        assert_eq!(limits_tooltip(&view(Some(bar(BarKind::Session, 23.0)), None), NOW).as_deref(), Some("Sitzung 23 %"));
+        assert_eq!(limits_tooltip(&view(None, Some(bar(BarKind::Week, 80.0))), NOW).as_deref(), Some("Woche 80 %"));
+    }
 
     #[test]
     fn counts_get_german_thousand_separators() {

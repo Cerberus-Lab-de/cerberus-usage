@@ -1108,4 +1108,33 @@ mod tests {
             .collect();
         assert!(unused.is_empty(), "keys in lang/en.json that no non-test code uses:\n{unused:#?}");
     }
+
+    const LIMITS_KEYS: [&str; 21] = [
+        "limits.heading", "limits.session", "limits.week", "limits.reset_until", "limits.new_window", "limits.stale_at",
+        "limits.no_value", "limits.no_data", "limits.scoped_week", "limits.source.statusline", "limits.source.api",
+        "limits.fetched_at", "limits.tooltip", "limits.banner.week", "limits.api.off", "limits.api.ok",
+        "limits.api.expired", "limits.api.rate_limited", "limits.api.format_unknown", "limits.api.offline",
+        "limits.api.no_credentials",
+    ];
+
+    #[test]
+    fn limits_keys_present_in_de_and_en() {
+        for (name, json) in [("de", DE_JSON), ("en", EN_JSON)] {
+            let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+            for key in LIMITS_KEYS {
+                let text = map.get(key).and_then(|v| v.as_str());
+                assert!(text.is_some_and(|t| !t.is_empty()), "{name}: {key} is missing or empty");
+            }
+        }
+    }
+
+    #[test]
+    fn no_em_dash_in_limits_texts() {
+        for (name, json) in [("de", DE_JSON), ("en", EN_JSON)] {
+            let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+            for (key, value) in map.iter().filter(|(k, _)| k.starts_with("limits.")) {
+                assert!(!value.as_str().unwrap_or_default().contains('\u{2014}'), "{name}: {key}");
+            }
+        }
+    }
 }

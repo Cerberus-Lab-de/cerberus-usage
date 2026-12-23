@@ -19,12 +19,15 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use eframe::egui::{self, RichText};
 
-use crate::analytics::{DEFAULT_API_INTERVAL, UreqHttp};
+use crate::analytics::{DEFAULT_API_INTERVAL, Http, UreqHttp};
 use crate::update::UpdateHttp;
 use crate::update_worker::spawn_update_checker;
-use crate::cards::{BalanceCard, api_card, balance_card};
-use crate::format::{outcome_message, pause_text, unpriced_text};
+use crate::cards::{BalanceCard, api_card, balance_card, update_settings};
+use crate::format::{limits_tooltip, outcome_message, pause_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
+use crate::limits::{BarKind, LimitsState};
+use crate::limits_api::{LimitsEvent, PollTiming, spawn_poller};
+use crate::statusline_setup::{ClaudePaths, claude_paths};
 use crate::launcher::{
     LaunchOutcome, LaunchRequest, Mode, System, WindowsSystem, close_obsidian, is_customer_for_launch, launch,
     routing_env_names,
@@ -42,7 +45,7 @@ use crate::view::{
     DetailKind, EscTarget, GrowAction, GrowState, differs_from_request, esc_may_close, esc_target, grow_cap, growth_for,
     mode_card_with_routing, shrink_to, toggle_detail,
 };
-use banners::{BannerAction, BannerEvent, BannerInput, BannerItem, banner_items, banner_strip};
+use banners::{BannerAction, BannerEvent, BannerInput, BannerItem, banner_items, banner_strip, week_banner};
 use details::{DetailData, DetailView, animated_area, effective_tab};
 use drawer::{Notes, Section};
 use theme::palette::{BG, MUTED, PANEL};
@@ -871,6 +874,47 @@ fn spawn_mode_poller(ctx: egui::Context, shared: crate::freellm_windows::SharedF
     running
 }
 
+/// The switch of the usage poller and its events. Without Claude's folder no thread is started;
+/// with it the thread runs and stays idle while the switch is off.
+fn start_limits_poller(
+    paths: Option<ClaudePaths>,
+    enabled: bool,
+    dir: PathBuf,
+    http: Arc<dyn Http + Send + Sync>,
+    ctx: egui::Context,
+) -> (Arc<AtomicBool>, Option<Receiver<LimitsEvent>>) {
+    let enabled = Arc::new(AtomicBool::new(enabled));
+    let events = paths.map(|paths| {
+        let (tx, rx) = mpsc::channel();
+        spawn_poller(enabled.clone(), paths.credentials, dir, http, PollTiming::default(), tx, ctx);
+        rx
+    });
+    (enabled, events)
+}
+
+/// The limit window the log reports as used up, while that lasts.
+fn paused_bar(snapshot: Option<&Snapshot>, now: DateTime<chrono::Utc>) -> Option<BarKind> {
+    let pause = snapshot?.report.as_ref()?.pause.as_ref()?;
+    limit_bars::pause_bar(&pause.limit_type).filter(|_| pause.until > now)
+}
+
+/// Hides the closed banner. A week banner also stays hidden for its window after a restart.
+fn dismiss_banner(state: &mut AppState, limits: &mut LimitsState, dismissed: &mut HashSet<String>, key: String) {
+    if key == "notice" {
+        state.dismiss_notice();
+    }
+    if let Some(window) = key.strip_prefix("limits.week:").and_then(|k| k.parse::<i64>().ok()) {
+        limits.dismissed = Some(window);
+        if let Some(path) = state.settings_path.clone() {
+            match update_settings(&path, |s| Ok(Settings { limits_banner_dismissed: Some(window), ..s.clone() })) {
+                Ok(settings) => state.settings = settings,
+                Err(text) => state.set_notice(Some(Notice { kind: NoticeKind::Error, text })),
+            }
+        }
+    }
+    dismissed.insert(key);
+}
+
 pub struct CerberusApp {
     state: AppState,
     snapshots: Receiver<Snapshot>,
@@ -929,8 +973,13 @@ pub struct CerberusApp {
     /// opens (same edge as the language scan), never on every frame.
     drawer_vaults: Vec<Vault>,
     /// Keys of banners the user closed this run; a banner with that `dismiss_key` stays hidden
-    /// until the key is cleared (currently only ever "notice", cleared once the notice is gone).
+    /// until the key is cleared (only "notice" is ever cleared, once the notice is gone).
     dismissed_banners: HashSet<String>,
+    /// The Max limits from the status line bridge and the usage endpoint.
+    limits: LimitsState,
+    /// The switch of the usage poller; `limits` follows it.
+    limits_api: Arc<AtomicBool>,
+    limits_rx: Option<Receiver<LimitsEvent>>,
 }
 
 /// A request younger than this may not have reached the window yet.
@@ -1030,7 +1079,14 @@ impl CerberusApp {
             egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
         );
 
+        let mut limits = LimitsState::default();
+        limits.dismissed = state.settings.limits_banner_dismissed;
+        let limits_api = Arc::new(AtomicBool::new(state.settings.limits_api_enabled));
+
         Self {
+            limits,
+            limits_api,
+            limits_rx: None,
             state,
             snapshots,
             obsidian_running,
@@ -1068,6 +1124,33 @@ impl CerberusApp {
         }
     }
 
+    /// Starts the usage poller. Not part of `new`: this reaches into Claude's folder.
+    fn start_limits(&mut self, ctx: egui::Context) {
+        (self.limits_api, self.limits_rx) = start_limits_poller(
+            claude_paths(&real_env),
+            self.state.settings.limits_api_enabled,
+            data_dir(),
+            Arc::new(UreqHttp::new()),
+            ctx,
+        );
+    }
+
+    /// Takes in new limit data and merges it again.
+    fn poll_limits(&mut self, ctx: &egui::Context) {
+        let now = chrono::Utc::now();
+        self.limits.set_api_on(self.limits_api.load(Ordering::SeqCst));
+        self.limits.reload_if_changed(&data_dir());
+        if let Some(rx) = &self.limits_rx {
+            while let Ok(event) = rx.try_recv() {
+                self.limits.apply(event);
+            }
+        }
+        self.limits.update(now.timestamp(), paused_bar(self.state.snapshot.as_ref(), now));
+        if let Some(wait) = self.limits.next_wakeup(now.timestamp()) {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
     /// Pulls in everything that happened off the UI thread. Called from `logic`, which eframe also runs
     /// while the window is hidden.
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1090,6 +1173,7 @@ impl CerberusApp {
             let note = self.state.snapshot.as_ref().and_then(|s| s.state_note.clone());
             self.state.show_state_note_once(note.as_deref());
             self.state.reload_settings();
+            self.limits.dismissed = self.state.settings.limits_banner_dismissed;
             self.paths.refresh(&self.state.settings);
             let error = self.state.snapshot.as_ref().and_then(|s| s.settings_error.clone());
             self.state.refresh_keys_if_settings_error_changed(error.as_deref(), &*self.store);
@@ -1109,14 +1193,14 @@ impl CerberusApp {
         };
         self.state.apply_free_state(free_window_open, locked_vault_open);
         self.state.tick_notice(now);
+        self.poll_limits(ctx);
         if let (Some(tray), Some(snapshot)) = (self.tray.as_mut(), &self.state.snapshot) {
             let tip = tooltip(&TooltipInput {
                 snapshot,
                 mode: self.state.mode,
                 routing_active: !self.routing_names.is_empty(),
                 locked_vault_open: self.state.locked_vault_open,
-                // Plan B's Max-limit hint; always absent in Plan A.
-                limits: None,
+                limits: self.limits.view().and_then(|v| limits_tooltip(v, chrono::Utc::now().timestamp())),
             });
             tray.update(tip, icon_state(&snapshot.alerts));
         }
@@ -1254,10 +1338,7 @@ impl eframe::App for CerberusApp {
                 .inner;
             match event {
                 Some(BannerEvent::Dismiss(key)) => {
-                    if key == "notice" {
-                        self.state.dismiss_notice();
-                    }
-                    self.dismissed_banners.insert(key);
+                    dismiss_banner(&mut self.state, &mut self.limits, &mut self.dismissed_banners, key);
                 }
                 Some(BannerEvent::Action(BannerAction::CloseObsidian)) => {
                     // A normal close (no forcing); the outcome lands in `poll()` as a notice.
@@ -1308,6 +1389,10 @@ impl CerberusApp {
             locked_vault_open: self.state.locked_vault_open,
             worker_gone: self.state.worker_gone,
             pause_text,
+            week_banner: self
+                .limits
+                .view()
+                .and_then(|v| week_banner(v, self.limits.dismissed, chrono::Utc::now().timestamp())),
             scan_error: snapshot.and_then(|s| s.scan_error.as_deref()),
             settings_error: snapshot.and_then(|s| s.settings_error.as_deref()),
             settings_path: self.state.settings_path.as_deref(),
@@ -1475,8 +1560,7 @@ impl CerberusApp {
                     let issue = balance_error.is_some()
                         || matches!(&balance_view, BalanceCard::Estimate { note: Some(_), .. });
                     let now = chrono::Utc::now();
-                    // No limit source is wired up yet (Plan B Task 5): the bars show the pause only.
-                    let bars = limit_bars::card_bars(None, report.pause.as_ref(), now.timestamp());
+                    let bars = limit_bars::card_bars(self.limits.view(), report.pause.as_ref(), now.timestamp());
                     let pause = report.pause.as_ref().map(|p| {
                         pause_text(p.until.with_timezone(&Local), Local::now(), &p.limit_type)
                     });
@@ -1486,7 +1570,14 @@ impl CerberusApp {
                     let figures = cockpit::figures(report, &balance_view, issue, Local::now().date_naive());
                     clicked = cockpit::figure_cards(ui, &figures, self.detail).or(clicked);
                     if let Some(kind) = self.detail_shown {
-                        let data = DetailData { report, balance: &balance_view, balance_error, api_note: api_note.as_deref() };
+                        let data = DetailData {
+                            report,
+                            balance: &balance_view,
+                            balance_error,
+                            api_note: api_note.as_deref(),
+                            limits: self.limits.view(),
+                            limits_api: self.limits.api_state(),
+                        };
                         let view = &mut self.detail_view;
                         area_out = animated_area(ui, egui::Id::unique("detail-area"), t, |ui| {
                             details::show(ui, kind, &data, view)
@@ -1581,7 +1672,11 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "Cerberus Usage",
         options,
-        Box::new(move |cc| Ok(Box::new(CerberusApp::new(cc, &icon)))),
+        Box::new(move |cc| {
+            let mut app = CerberusApp::new(cc, &icon);
+            app.start_limits(cc.egui_ctx.clone());
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -2550,5 +2645,54 @@ mod tests {
         assert_eq!(s.notice.as_ref().unwrap().kind, NoticeKind::Error);
         s.apply_close_outcome(LaunchOutcome::Closed);
         assert!(s.notice.is_none(), "a silent outcome clears any previous notice, same as apply_outcome");
+    }
+
+    #[test]
+    fn dismiss_event_persists_week_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        crate::settings::save(&path, &Settings::default()).unwrap();
+        let mut state = AppState::new();
+        state.settings_path = Some(path.clone());
+        let mut limits = LimitsState::default();
+        let mut dismissed = HashSet::new();
+
+        dismiss_banner(&mut state, &mut limits, &mut dismissed, "limits.week:500010".into());
+        assert_eq!(limits.dismissed, Some(500_010));
+        assert_eq!(crate::settings::load(&path).0.limits_banner_dismissed, Some(500_010));
+        assert_eq!(state.settings.limits_banner_dismissed, Some(500_010));
+        assert!(dismissed.contains("limits.week:500010"));
+        assert!(state.notice.is_none());
+
+        // Other banners do not touch it.
+        dismiss_banner(&mut state, &mut limits, &mut dismissed, "notice".into());
+        assert_eq!(limits.dismissed, Some(500_010));
+
+        // A broken settings file: hidden for this run, and the user is told.
+        std::fs::write(&path, "{ broken").unwrap();
+        dismiss_banner(&mut state, &mut limits, &mut dismissed, "limits.week:500200".into());
+        assert_eq!(limits.dismissed, Some(500_200));
+        assert_eq!(state.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Error));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+    }
+
+    #[test]
+    fn limits_poller_needs_claude_paths_and_starts_with_the_setting() {
+        use crate::analytics::{Http, NetError};
+        struct NoNetwork;
+        impl Http for NoNetwork {
+            fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<(u16, String), NetError> {
+                Err(NetError("no network in tests".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let start = |paths, on| start_limits_poller(paths, on, dir.path().to_path_buf(), Arc::new(NoNetwork), egui::Context::default());
+
+        let (flag, rx) = start(None, true);
+        assert!(flag.load(Ordering::SeqCst) && rx.is_none());
+
+        let paths = || Some(ClaudePaths { settings: dir.path().join("settings.json"), credentials: dir.path().join("none.json") });
+        let (flag, rx) = start(paths(), false);
+        assert!(!flag.load(Ordering::SeqCst) && rx.is_some(), "spawned, but idle while off");
     }
 }

@@ -8,8 +8,9 @@ use super::theme::palette::{AMBER, BG, CYAN, CYAN_DARK, PANEL, PANEL2, RED, TEXT
 use super::{Notice, NoticeKind};
 use crate::balance::Alert;
 use crate::cards::alert_banner_text;
-use crate::format::routing_warning;
+use crate::format::{local_time, routing_warning, when_text};
 use crate::i18n::{tr, tr_args};
+use crate::limits::LimitsView;
 use crate::view::Tone;
 
 /// What a banner's action button, if any, triggers.
@@ -44,6 +45,8 @@ pub struct BannerInput<'a> {
     pub locked_vault_open: bool,
     pub worker_gone: bool,
     pub pause_text: Option<String>,
+    /// See [`week_banner`].
+    pub week_banner: Option<BannerItem>,
     pub scan_error: Option<&'a str>,
     pub settings_error: Option<&'a str>,
     pub settings_path: Option<&'a Path>,
@@ -61,6 +64,21 @@ fn alert_id(alert: &Alert) -> &'static str {
         Alert::LowBalance => "alert_low_balance",
         Alert::MaxPaused(_) => "alert_max_paused",
     }
+}
+
+/// "Weekly limit almost reached" for the window `view` names, unless that window's banner was
+/// closed (`dismissed`, a `limits::window_key`).
+pub fn week_banner(view: &LimitsView, dismissed: Option<i64>, now: i64) -> Option<BannerItem> {
+    let key = view.week_banner_key.filter(|key| dismissed != Some(*key))?;
+    let resets_at = view.week.and_then(|w| w.resets_at).and_then(local_time)?;
+    let when = when_text(resets_at, local_time(now)?);
+    Some(BannerItem {
+        id: "limits.week",
+        tone: Tone::Amber,
+        text: tr_args("limits.banner.week", &[("when", &when)]),
+        action: None,
+        dismiss_key: Some(format!("limits.week:{key}")),
+    })
 }
 
 /// Banners in v1 order. Severity as a tone: `Neutral` is information, `AmberOutline` a warning,
@@ -100,6 +118,7 @@ pub fn banner_items(input: &BannerInput) -> Vec<BannerItem> {
     if let Some(text) = &input.pause_text {
         items.push(BannerItem { id: "pause", tone: Tone::Amber, text: text.clone(), action: None, dismiss_key: None });
     }
+    items.extend(input.week_banner.clone());
     if let Some(err) = input.scan_error {
         items.push(BannerItem {
             id: "scan_error",
@@ -246,6 +265,7 @@ mod tests {
             locked_vault_open: false,
             worker_gone: false,
             pause_text: None,
+            week_banner: None,
             scan_error: None,
             settings_error: None,
             settings_path: None,
@@ -253,6 +273,58 @@ mod tests {
             notice: None,
             notice_expires: false,
         }
+    }
+
+    const NOW: i64 = 1_800_000_000;
+    /// A full hour, as real windows reset.
+    const RESET: i64 = 500_010 * 3600;
+
+    fn week_view(percent: f32, resets_at: i64, updated_at: i64) -> LimitsView {
+        use crate::limits::{LimitSeverity, LimitSnapshot, LimitSource, LimitWindow, merge};
+        let snapshot = LimitSnapshot {
+            source: LimitSource::Statusline,
+            session: None,
+            week: Some(LimitWindow { percent, resets_at, severity: LimitSeverity::Normal, updated_at }),
+            scoped: Vec::new(),
+        };
+        merge(Some(&snapshot), None, NOW, None)
+    }
+
+    #[test]
+    fn week_banner_at_90_and_not_after_dismiss() {
+        assert_eq!(week_banner(&week_view(89.0, RESET, NOW), None, NOW), None);
+        let item = week_banner(&week_view(90.0, RESET, NOW), None, NOW).expect("a banner at 90 %");
+        assert_eq!((item.id, item.tone, item.action), ("limits.week", Tone::Amber, None));
+        assert_eq!(item.dismiss_key.as_deref(), Some("limits.week:500010"));
+        assert!(item.text.starts_with("Wochenlimit fast erreicht, Reset "), "{}", item.text);
+        assert!(!item.text.contains("bis"), "{}", item.text);
+        assert_eq!(week_banner(&week_view(95.0, RESET, NOW), Some(500_010), NOW), None);
+    }
+
+    #[test]
+    fn dismiss_survives_slightly_different_reset_time() {
+        for resets_at in [RESET - 1, RESET, RESET + 1] {
+            assert_eq!(week_banner(&week_view(92.0, resets_at, NOW), Some(500_010), NOW), None, "{resets_at}");
+        }
+    }
+
+    #[test]
+    fn new_window_shows_banner_again() {
+        let next = week_view(92.0, RESET + 7 * 24 * 3600, NOW);
+        assert!(week_banner(&next, Some(500_010), NOW).is_some());
+    }
+
+    #[test]
+    fn banner_hidden_when_stale() {
+        let stale = week_view(95.0, RESET, NOW - crate::limits::STALE_AFTER_S - 1);
+        assert_eq!(week_banner(&stale, None, NOW), None);
+    }
+
+    #[test]
+    fn the_week_banner_sits_after_the_pause() {
+        let week = week_banner(&week_view(95.0, RESET, NOW), None, NOW);
+        let items = banner_items(&BannerInput { pause_text: Some("p".into()), week_banner: week, ..empty() });
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), ["pause", "limits.week"]);
     }
 
     #[test]
@@ -375,6 +447,7 @@ mod tests {
             locked_vault_open: true,
             worker_gone: true,
             pause_text: Some("p".into()),
+            week_banner: None,
             scan_error: Some("e"),
             settings_error: Some("s"),
             settings_path: Some(path),
