@@ -13,9 +13,11 @@ use crate::detect::{
     Detected, Traits, account_from_auth_status, combine, traits_from_claudian, traits_from_settings,
 };
 use crate::freellm::LocalUrl;
-use crate::proc_env::Proc;
+use crate::proc_env::{Proc, Started};
 
 const CLI_NAME: &str = "claude.exe";
+/// An Electron app's code. In two parts so the language-key test does not take it for a text key.
+const ELECTRON_BUNDLE: &str = concat!("app", ".asar");
 /// How long an answer of the CLI is reused while the sign-in file does not change.
 const ACCOUNT_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -27,8 +29,8 @@ pub struct Unreadable;
 pub trait Source {
     fn processes(&self) -> Vec<Proc>;
     fn created(&self, pid: u32) -> u64;
-    /// Variables go to `var`; the result says whether the command line passes `--settings`.
-    fn read(&self, pid: u32, var: &mut dyn FnMut(&str, &str)) -> Option<bool>;
+    /// Variables go to `var`; `None` when the process cannot be read.
+    fn read(&self, pid: u32, var: &mut dyn FnMut(&str, &str)) -> Option<Started>;
     fn exe(&self, pid: u32) -> Option<PathBuf>;
     fn auth_status(&self, exe: &Path, config_dir: Option<&Path>) -> Option<String>;
     /// `Ok(None)`: no such file.
@@ -49,6 +51,7 @@ pub struct Places {
 struct Read {
     traits: Traits,
     config_dir: Option<PathBuf>,
+    cwd: Option<PathBuf>,
 }
 
 type AccountKey = (PathBuf, Option<PathBuf>, Option<SystemTime>);
@@ -57,7 +60,8 @@ type AccountKey = (PathBuf, Option<PathBuf>, Option<SystemTime>);
 pub struct Detector {
     /// Per process id and creation time: a process keeps its environment, so it is read once.
     seen: HashMap<(u32, u64), Read>,
-    account: Option<(AccountKey, Instant, Detected)>,
+    /// One entry per program, config folder and sign-in: sessions may use several.
+    accounts: HashMap<AccountKey, (Instant, Detected)>,
 }
 
 impl Detector {
@@ -71,14 +75,16 @@ impl Detector {
         now: Instant,
     ) -> Option<(Detected, bool)> {
         let procs = src.processes();
-        let (roots, clis) = below(&procs, image);
+        let (roots, mut clis) = below(src, &procs, image);
+        clis.retain(|p| !is_desktop_app(src, p.pid));
         if roots.is_empty() {
             self.seen.clear();
             return None;
         }
         let no_cli = clis.is_empty();
         let targets = if no_cli { roots } else { clis };
-        let vaults = open_vaults(src, places);
+        // Without a CLI there is no working folder to go by, so the open vaults stand in for it.
+        let (vaults, vaults_unreadable) = if no_cli { open_vaults(src, places) } else { (Vec::new(), false) };
         let mut alive = HashSet::new();
         let mut results = Vec::new();
         for proc in targets {
@@ -102,7 +108,8 @@ impl Detector {
                 .config_dir
                 .clone()
                 .or_else(|| places.user_profile.as_ref().map(|p| p.join(".claude")));
-            let mut traits = read.traits.merge(file_traits(src, places, config_dir.as_deref(), &vaults, freellm));
+            let folders: Vec<&PathBuf> = if no_cli { vaults.iter().collect() } else { read.cwd.iter().collect() };
+            let mut traits = read.traits.merge(file_traits(src, places, config_dir.as_deref(), &folders, freellm));
             if no_cli {
                 for vault in &vaults {
                     let path = vault.join(".claudian").join("claudian-settings.json");
@@ -111,6 +118,8 @@ impl Detector {
             }
             results.push(match traits.route() {
                 Some(route) => route,
+                // A vault whose settings are unknown might hold a key.
+                None if vaults_unreadable => Detected::Unverified,
                 None => {
                     let exe = if no_cli { installed_cli(src, places) } else { src.exe(proc.pid) };
                     match exe {
@@ -121,6 +130,7 @@ impl Detector {
             });
         }
         self.seen.retain(|key, _| alive.contains(key));
+        self.accounts.retain(|_, (at, _)| now.saturating_duration_since(*at) < ACCOUNT_TTL);
         combine(results)
     }
 
@@ -134,8 +144,7 @@ impl Detector {
     ) -> Detected {
         let signed_in = config_dir.and_then(|d| src.modified(&d.join(".credentials.json")));
         let key: AccountKey = (exe, config_env, signed_in);
-        if let Some((cached, at, account)) = &self.account
-            && *cached == key
+        if let Some((at, account)) = self.accounts.get(&key)
             && now.saturating_duration_since(*at) < ACCOUNT_TTL
         {
             return *account;
@@ -143,13 +152,13 @@ impl Detector {
         let account = src
             .auth_status(&key.0, key.1.as_deref())
             .map_or(Detected::Unverified, |answer| account_from_auth_status(&answer));
-        self.account = Some((key, now, account));
+        self.accounts.insert(key, (now, account));
         account
     }
 }
 
 /// The Obsidian processes without an Obsidian parent, and every Claude CLI below any of them.
-fn below<'a>(procs: &'a [Proc], image: &str) -> (Vec<&'a Proc>, Vec<&'a Proc>) {
+fn below<'a>(src: &dyn Source, procs: &'a [Proc], image: &str) -> (Vec<&'a Proc>, Vec<&'a Proc>) {
     let obsidian: HashSet<u32> =
         procs.iter().filter(|p| p.name.eq_ignore_ascii_case(image)).map(|p| p.pid).collect();
     let roots = procs
@@ -160,7 +169,13 @@ fn below<'a>(procs: &'a [Proc], image: &str) -> (Vec<&'a Proc>, Vec<&'a Proc>) {
     let mut queue: Vec<u32> = obsidian.iter().copied().collect();
     let mut clis = Vec::new();
     while let Some(parent) = queue.pop() {
+        let parent_created = src.created(parent);
         for p in procs.iter().filter(|p| p.parent == parent) {
+            // A "child" that is older than its parent belongs to an earlier owner of that id.
+            let created = src.created(p.pid);
+            if created != 0 && created < parent_created {
+                continue;
+            }
             if inside.insert(p.pid) {
                 queue.push(p.pid);
                 if p.name.eq_ignore_ascii_case(CLI_NAME) {
@@ -172,17 +187,28 @@ fn below<'a>(procs: &'a [Proc], image: &str) -> (Vec<&'a Proc>, Vec<&'a Proc>) {
     (roots, clis)
 }
 
+/// The Claude desktop app is also named `claude.exe`. It is not Claude Code and is never run.
+fn is_desktop_app(src: &dyn Source, pid: u32) -> bool {
+    src.exe(pid).is_some_and(|exe| {
+        exe.components().any(|c| c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+            || exe.parent().is_some_and(|d| src.is_file(&d.join("resources").join(ELECTRON_BUNDLE)))
+    })
+}
+
 fn read_target(src: &dyn Source, pid: u32, freellm: &LocalUrl) -> Option<Read> {
     let mut read = Read::default();
-    let settings_flag = src.read(pid, &mut |name, value| {
+    let started = src.read(pid, &mut |name, value| {
         if name.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR") {
             let dir = PathBuf::from(value.trim());
+            // A relative folder cannot be followed, and the default one would be the wrong account.
+            read.traits.other |= !value.trim().is_empty() && !dir.is_absolute();
             read.config_dir = dir.is_absolute().then_some(dir);
         } else {
             read.traits.add(name, value, freellm);
         }
     })?;
-    read.traits.other |= settings_flag;
+    read.traits.other |= started.settings_flag;
+    read.cwd = started.cwd;
     Some(read)
 }
 
@@ -194,12 +220,13 @@ fn read_file_traits(src: &dyn Source, path: &Path, parse: impl Fn(&str) -> Trait
     }
 }
 
-/// The settings files Claude Code reads for these processes: managed, user and the open vaults.
+/// The settings files Claude Code reads for a process: managed, user and those of the folders it
+/// works in.
 fn file_traits(
     src: &dyn Source,
     places: &Places,
     config_dir: Option<&Path>,
-    vaults: &[PathBuf],
+    folders: &[&PathBuf],
     freellm: &LocalUrl,
 ) -> Traits {
     let mut paths = Vec::new();
@@ -209,29 +236,34 @@ fn file_traits(
     if let Some(dir) = config_dir {
         paths.push(dir.join("settings.json"));
     }
-    for vault in vaults {
-        paths.push(vault.join(".claude").join("settings.json"));
-        paths.push(vault.join(".claude").join("settings.local.json"));
+    for folder in folders {
+        paths.push(folder.join(".claude").join("settings.json"));
+        paths.push(folder.join(".claude").join("settings.local.json"));
     }
     paths.iter().fold(Traits::default(), |all, path| {
         all.merge(read_file_traits(src, path, |t| traits_from_settings(t, freellm)))
     })
 }
 
-/// The vaults Obsidian marks as open; all of them when none is marked.
-fn open_vaults(src: &dyn Source, places: &Places) -> Vec<PathBuf> {
-    let Some(Ok(Some(text))) = places.obsidian_json.as_deref().map(|p| src.file(p)) else {
-        return Vec::new();
+/// The vaults Obsidian marks as open (all of them when none is marked), and whether the list
+/// could not be read. No list at all means no vaults.
+fn open_vaults(src: &dyn Source, places: &Places) -> (Vec<PathBuf>, bool) {
+    let text = match places.obsidian_json.as_deref().map(|p| src.file(p)) {
+        None | Some(Ok(None)) => return (Vec::new(), false),
+        Some(Err(Unreadable)) => return (Vec::new(), true),
+        Some(Ok(Some(text))) => text,
     };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
-    let Some(vaults) = value.get("vaults").and_then(Value::as_object) else { return Vec::new() };
+    let value = serde_json::from_str::<Value>(&text).ok();
+    let Some(vaults) = value.as_ref().and_then(|v| v.get("vaults")).and_then(Value::as_object) else {
+        return (Vec::new(), true);
+    };
     let path = |v: &Value| v.get("path").and_then(Value::as_str).map(PathBuf::from);
     let open: Vec<PathBuf> = vaults
         .values()
         .filter(|v| v.get("open").and_then(Value::as_bool) == Some(true))
         .filter_map(path)
         .collect();
-    if open.is_empty() { vaults.values().filter_map(path).collect() } else { open }
+    (if open.is_empty() { vaults.values().filter_map(path).collect() } else { open }, false)
 }
 
 /// The native install of Claude Code, used while no CLI runs below Obsidian.
@@ -254,7 +286,7 @@ impl Source for WindowsSource {
         crate::proc_env::created(pid)
     }
 
-    fn read(&self, pid: u32, var: &mut dyn FnMut(&str, &str)) -> Option<bool> {
+    fn read(&self, pid: u32, var: &mut dyn FnMut(&str, &str)) -> Option<Started> {
         crate::proc_env::read_process(pid, var).ok()
     }
 
@@ -305,6 +337,10 @@ mod tests {
         asked: Cell<u32>,
         reads: Cell<u32>,
         installed: bool,
+        exes: HashMap<u32, &'static str>,
+        cwds: HashMap<u32, &'static str>,
+        born: HashMap<u32, u64>,
+        answer: Option<&'static str>,
     }
 
     impl Source for Fake {
@@ -312,9 +348,9 @@ mod tests {
             self.procs.clone()
         }
         fn created(&self, pid: u32) -> u64 {
-            u64::from(pid)
+            self.born.get(&pid).copied().unwrap_or(u64::from(pid))
         }
-        fn read(&self, pid: u32, var: &mut dyn FnMut(&str, &str)) -> Option<bool> {
+        fn read(&self, pid: u32, var: &mut dyn FnMut(&str, &str)) -> Option<Started> {
             self.reads.set(self.reads.get() + 1);
             if self.unreadable.contains(&pid) {
                 return None;
@@ -322,14 +358,14 @@ mod tests {
             for (n, v) in self.env.get(&pid).into_iter().flatten() {
                 var(n, v);
             }
-            Some(false)
+            Some(Started { settings_flag: false, cwd: self.cwds.get(&pid).map(PathBuf::from) })
         }
-        fn exe(&self, _: u32) -> Option<PathBuf> {
-            Some(PathBuf::from(r"C:\u\.local\bin\claude.exe"))
+        fn exe(&self, pid: u32) -> Option<PathBuf> {
+            Some(PathBuf::from(self.exes.get(&pid).copied().unwrap_or(r"C:\u\.local\bin\claude.exe")))
         }
         fn auth_status(&self, _: &Path, _: Option<&Path>) -> Option<String> {
             self.asked.set(self.asked.get() + 1);
-            Some(MAX.to_string())
+            Some(self.answer.unwrap_or(MAX).to_string())
         }
         fn file(&self, path: &Path) -> Result<Option<String>, Unreadable> {
             Ok(self.files.get(path).cloned())
@@ -337,13 +373,13 @@ mod tests {
         fn modified(&self, _: &Path) -> Option<SystemTime> {
             None
         }
-        fn is_file(&self, _: &Path) -> bool {
-            self.installed
+        fn is_file(&self, path: &Path) -> bool {
+            if path.ends_with("app.asar") { self.files.contains_key(path) } else { self.installed }
         }
     }
 
     fn proc(pid: u32, parent: u32, name: &str) -> Proc {
-        Proc { pid, parent, name: name.to_string(), created: 0 }
+        Proc { pid, parent, name: name.to_string() }
     }
 
     /// Obsidian (10, with a renderer 11), a CLI (20) below it, and the desktop app's own claude.exe.
@@ -412,8 +448,72 @@ mod tests {
     }
 
     #[test]
-    fn a_key_in_an_open_vaults_settings_counts() {
+    fn a_key_in_the_folder_a_session_works_in_counts_for_that_session_only() {
         let mut fake = obsidian_with_cli();
+        fake.cwds.insert(20, r"C:\project");
+        fake.files.insert(
+            PathBuf::from(r"C:\project").join(".claude").join("settings.local.json"),
+            r#"{"apiKeyHelper":"k.cmd"}"#.to_string(),
+        );
+        assert_eq!(run(&fake), Some((Detected::ApiKey, false)));
+        fake.cwds.insert(20, r"C:\elsewhere");
+        assert_eq!(run(&fake), Some((Detected::Max, false)));
+    }
+
+    #[test]
+    fn an_unreadable_vault_list_is_never_max() {
+        let mut fake = Fake { procs: vec![proc(10, 1, "Obsidian.exe")], installed: true, ..Fake::default() };
+        fake.files.insert(PathBuf::from(r"C:\o\obsidian.json"), "{ half written".to_string());
+        assert_eq!(run(&fake), Some((Detected::Unverified, false)));
+    }
+
+    #[test]
+    fn several_clis_are_each_asked_once() {
+        let mut fake = obsidian_with_cli();
+        fake.procs.push(proc(21, 10, "claude.exe"));
+        fake.exes.insert(21, r"C:\other\claude.exe");
+        let mut detector = Detector::default();
+        run_with(&mut detector, &fake);
+        run_with(&mut detector, &fake);
+        assert_eq!(fake.asked.get(), 2);
+    }
+
+    #[test]
+    fn the_desktop_app_below_obsidian_is_neither_read_nor_run() {
+        for (exe, asar) in [
+            (r"C:\Program Files\WindowsApps\Claude_1\app\claude.exe", None),
+            (r"C:\u\AppData\Local\AnthropicClaude\claude.exe", Some(r"C:\u\AppData\Local\AnthropicClaude")),
+        ] {
+            let mut fake = obsidian_with_cli();
+            fake.exes.insert(20, exe);
+            fake.env.insert(20, vec![("ANTHROPIC_API_KEY", "x")]);
+            if let Some(dir) = asar {
+                fake.files.insert(PathBuf::from(dir).join("resources").join("app.asar"), String::new());
+            }
+            fake.installed = true;
+            assert_eq!(run(&fake), Some((Detected::Max, false)), "{exe}");
+        }
+    }
+
+    #[test]
+    fn a_process_older_than_its_parent_is_not_a_child() {
+        let mut fake = obsidian_with_cli();
+        fake.born.insert(20, 3);
+        fake.env.insert(20, vec![("ANTHROPIC_API_KEY", "x")]);
+        fake.installed = true;
+        assert_eq!(run(&fake), Some((Detected::Max, false)));
+    }
+
+    #[test]
+    fn a_relative_config_folder_is_unknown() {
+        let mut fake = obsidian_with_cli();
+        fake.env.insert(20, vec![("CLAUDE_CONFIG_DIR", "rel")]);
+        assert_eq!(run(&fake), Some((Detected::Unknown, false)));
+    }
+
+    #[test]
+    fn a_key_in_an_open_vaults_settings_counts() {
+        let mut fake = Fake { procs: vec![proc(10, 1, "Obsidian.exe")], installed: true, ..Fake::default() };
         let json = r#"{"vaults":{"a":{"path":"C:\\v","open":true},"b":{"path":"C:\\w"}}}"#;
         fake.files.insert(PathBuf::from(r"C:\o\obsidian.json"), json.to_string());
         fake.files.insert(

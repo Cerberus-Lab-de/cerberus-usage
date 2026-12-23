@@ -14,10 +14,10 @@ use crate::freellm::{LocalUrl, parse_local_url};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Detected {
     Max,
-    /// It could not be checked (no CLI, no access, unclear answer). Never shown as Max, but it does
-    /// not question a start by this app either.
-    Unverified,
     FreeLlm,
+    /// It could not be checked (no CLI, no access, unclear answer). Never shown as Max or FreeLLM,
+    /// but it does not question a start by this app either.
+    Unverified,
     /// Something shows that the requests go elsewhere (other address, token, cloud provider).
     Unknown,
     ApiKey,
@@ -32,7 +32,9 @@ pub struct Traits {
     pub oauth_token: bool,
     pub freellm_url: bool,
     pub other_url: bool,
-    /// Bedrock, Vertex, Foundry, or settings that cannot be judged.
+    /// The official address, set explicitly. It matters only next to the FreeLLM one.
+    pub anthropic_url: bool,
+    /// A cloud provider, another sign-in mechanism, or settings that cannot be judged.
     pub other: bool,
 }
 
@@ -44,6 +46,7 @@ impl Traits {
             oauth_token: self.oauth_token || b.oauth_token,
             freellm_url: self.freellm_url || b.freellm_url,
             other_url: self.other_url || b.other_url,
+            anthropic_url: self.anthropic_url || b.anthropic_url,
             other: self.other || b.other,
         }
     }
@@ -54,37 +57,50 @@ impl Traits {
         if value.is_empty() {
             return;
         }
-        match name.to_ascii_uppercase().as_str() {
+        let name = name.to_ascii_uppercase();
+        match name.as_str() {
             "ANTHROPIC_API_KEY" => self.api_key = true,
             "ANTHROPIC_AUTH_TOKEN" => self.auth_token = true,
             "CLAUDE_CODE_OAUTH_TOKEN" => self.oauth_token = true,
             "ANTHROPIC_BASE_URL" => {
                 if parse_local_url(value).is_ok_and(|u| u.to_base_url() == freellm.to_base_url()) {
                     self.freellm_url = true;
-                } else if !is_anthropic_url(value) {
+                } else if is_anthropic_url(value) {
+                    self.anthropic_url = true;
+                } else {
                     self.other_url = true;
                 }
             }
-            "CLAUDE_CODE_USE_BEDROCK" | "CLAUDE_CODE_USE_VERTEX" | "CLAUDE_CODE_USE_FOUNDRY"
-                if !matches!(value, "0" | "false") =>
+            // Other ways to sign in or to reach a model, as named in Claude Code itself.
+            "ANTHROPIC_PROFILE"
+            | "ANTHROPIC_FEDERATION_RULE_ID"
+            | "ANTHROPIC_IDENTITY_TOKEN"
+            | "ANTHROPIC_IDENTITY_TOKEN_FILE"
+            | "ANTHROPIC_UNIX_SOCKET"
+            | "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"
+            | "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
+            | "CLAUDE_CODE_HOST_CREDS_FILE" => self.other = true,
+            // Every `CLAUDE_CODE_USE_*` switches the provider, except the two that only switch a tool.
+            n if n.starts_with("CLAUDE_CODE_USE_")
+                && !matches!(n, "CLAUDE_CODE_USE_POWERSHELL_TOOL" | "CLAUDE_CODE_USE_COWORK_PLUGINS") =>
             {
-                self.other = true;
+                self.other |= !matches!(value, "0" | "false");
             }
             _ => {}
         }
     }
 
-    /// `None` when nothing points away from the signed-in account.
+    /// `None` when nothing points away from the signed-in account. FreeLLM (free of charge) is only
+    /// claimed when nothing contradicts it.
     pub fn route(self) -> Option<Detected> {
-        // The FreeLLM proxy gets its own token; a key that is also set still goes to the proxy only.
-        if self.freellm_url && !self.other {
-            return Some(Detected::FreeLlm);
-        }
-        if self.other_url || self.other {
+        if self.other_url || self.other || (self.freellm_url && self.anthropic_url) {
             return Some(Detected::Unknown);
         }
         if self.api_key {
             return Some(Detected::ApiKey);
+        }
+        if self.freellm_url {
+            return Some(Detected::FreeLlm);
         }
         (self.auth_token || self.oauth_token).then_some(Detected::Unknown)
     }
@@ -130,7 +146,10 @@ pub fn traits_from_claudian(json: &str, freellm: &LocalUrl) -> Traits {
             let line = line.trim();
             let line = line.strip_prefix("export ").unwrap_or(line);
             if let Some((name, value)) = line.split_once('=') {
-                traits.add(name.trim(), value.trim().trim_matches(['"', '\'']), freellm);
+                let (name, value) = (name.trim(), value.trim().trim_matches(['"', '\'']));
+                // Another config folder holds another sign-in, which is not the one asked about.
+                traits.other |= name.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR") && !value.is_empty();
+                traits.add(name, value, freellm);
             }
         }
     }
@@ -157,7 +176,8 @@ pub fn account_from_auth_status(json: &str) -> Detected {
     if !text("apiKeySource").is_empty() || matches!(text("authMethod"), "api_key" | "api_key_helper" | "console") {
         return Detected::ApiKey;
     }
-    if text("authMethod") == SUBSCRIPTION_SIGN_IN && !text("subscriptionType").is_empty() {
+    // Other plans (for example Enterprise) can be billed by use.
+    if text("authMethod") == SUBSCRIPTION_SIGN_IN && matches!(text("subscriptionType"), "max" | "pro" | "team") {
         return Detected::Max;
     }
     Detected::Unverified
@@ -219,6 +239,51 @@ mod tests {
     }
 
     #[test]
+    fn every_other_provider_or_sign_in_variable_is_unknown() {
+        for name in [
+            "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_USE_GATEWAY",
+            "ANTHROPIC_PROFILE",
+            "ANTHROPIC_FEDERATION_RULE_ID",
+            "ANTHROPIC_IDENTITY_TOKEN",
+            "ANTHROPIC_IDENTITY_TOKEN_FILE",
+            "ANTHROPIC_UNIX_SOCKET",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_HOST_CREDS_FILE",
+        ] {
+            assert_eq!(route(&[(name, "1")]), Some(Detected::Unknown), "{name}");
+        }
+        assert_eq!(route(&[("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1")]), None);
+        assert_eq!(route(&[("CLAUDE_CODE_USE_COWORK_PLUGINS", "1")]), None);
+    }
+
+    #[test]
+    fn freellm_is_not_claimed_when_anything_contradicts_it() {
+        let free = ("ANTHROPIC_BASE_URL", "http://127.0.0.1:31415");
+        assert_eq!(route(&[free, ("ANTHROPIC_API_KEY", KEY)]), Some(Detected::ApiKey));
+        let official = ("ANTHROPIC_BASE_URL", "https://api.anthropic.com");
+        assert_eq!(route(&[free, official]), Some(Detected::Unknown));
+        assert_eq!(route(&[free, ("ANTHROPIC_BASE_URL", "http://other:1")]), Some(Detected::Unknown));
+    }
+
+    #[test]
+    fn claudians_config_folder_cannot_be_followed() {
+        let text = r#"{"sharedEnvironmentVariables":"CLAUDE_CONFIG_DIR=D:\\other"}"#;
+        assert_eq!(traits_from_claudian(text, &freellm()).route(), Some(Detected::Unknown));
+    }
+
+    #[test]
+    fn a_plan_that_may_bill_by_use_is_not_max() {
+        for (plan, expected) in [("max", Detected::Max), ("pro", Detected::Max), ("team", Detected::Max), ("enterprise", Detected::Unverified)] {
+            let answer = format!(r#"{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"{plan}"}}"#);
+            assert_eq!(account_from_auth_status(&answer), expected, "{plan}");
+        }
+    }
+
+    #[test]
     fn settings_env_and_key_helper_count() {
         let f = freellm();
         let helper = traits_from_settings(r#"{"apiKeyHelper":"get-key.cmd"}"#, &f);
@@ -269,6 +334,6 @@ mod tests {
         assert_eq!(combine([FreeLlm, Unknown]), Some((Unknown, true)));
         assert_eq!(combine([ApiKey, Max]), Some((ApiKey, true)));
         assert_eq!(combine([Max, Unverified]), Some((Unverified, true)));
-        assert_eq!(combine([FreeLlm, Unverified]), Some((FreeLlm, true)));
+        assert_eq!(combine([FreeLlm, Unverified]), Some((Unverified, true)));
     }
 }

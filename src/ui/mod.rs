@@ -12,7 +12,7 @@ mod updates;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering, AtomicU32};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -366,7 +366,9 @@ impl AppState {
         };
         let found = self.running.and(self.detected);
         (self.mode, self.mode_detected) = with_detection(base, found.map(|(d, _)| d));
-        self.mode_mixed = self.mode != ModeDisplay::Closed && found.is_some_and(|(_, mixed)| mixed);
+        // With an unchecked session nothing can be said about which case is the most expensive.
+        self.mode_mixed = self.mode != ModeDisplay::Closed
+            && found.is_some_and(|(d, mixed)| mixed && d != Detected::Unverified);
     }
 
     /// Latest answer of the detector.
@@ -936,10 +938,38 @@ fn detected_answer(code: u8) -> Option<(Detected, bool)> {
     DETECTED.get(index).map(|&d| (d, code & MIXED != 0))
 }
 
+/// What the detector thread and the window share. `epoch` counts the starts: an answer from a
+/// search that began before the latest start describes the Obsidian that was replaced.
+#[derive(Default)]
+struct Found {
+    code: AtomicU8,
+    epoch: AtomicU32,
+}
+
+impl Found {
+    fn epoch(&self) -> u32 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn started(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.code.store(0, Ordering::SeqCst);
+    }
+
+    /// Returns whether the shown value changed.
+    fn publish(&self, epoch: u32, code: u8) -> bool {
+        self.epoch() == epoch && self.code.swap(code, Ordering::SeqCst) != code
+    }
+
+    fn answer(&self) -> Option<(Detected, bool)> {
+        detected_answer(self.code.load(Ordering::SeqCst))
+    }
+}
+
 /// Looks in the background at how the running Obsidian is billed (`detector`). A thread of its own,
 /// because asking the CLI can take seconds.
-fn spawn_detector(ctx: egui::Context) -> Arc<AtomicU8> {
-    let found = Arc::new(AtomicU8::new(0));
+fn spawn_detector(ctx: egui::Context) -> Arc<Found> {
+    let found = Arc::new(Found::default());
     let out = found.clone();
     std::thread::spawn(move || {
         let sys = WindowsSystem { settings_path: crate::settings::default_path().ok() };
@@ -957,9 +987,17 @@ fn spawn_detector(ctx: egui::Context) -> Arc<AtomicU8> {
                     .and_then(|u| crate::freellm::parse_local_url(&u).ok())
                     .or_else(|| crate::freellm::parse_local_url(crate::freellm::DEFAULT_URL).ok());
                 if let Some(url) = url {
-                    let answer = detector.detect(&crate::detector::WindowsSource, &places, &image, &url, Instant::now());
-                    let code = detected_code(answer);
-                    if out.swap(code, Ordering::Relaxed) != code {
+                    let epoch = out.epoch();
+                    // A panic message could quote what was read, and a dead thread would leave the
+                    // last answer on screen.
+                    let answer = crate::crash::catch_sensitive(|| {
+                        detector.detect(&crate::detector::WindowsSource, &places, &image, &url, Instant::now())
+                    })
+                    .unwrap_or_else(|| {
+                        detector = crate::detector::Detector::default();
+                        Some((Detected::Unverified, false))
+                    });
+                    if out.publish(epoch, detected_code(answer)) {
                         ctx.request_repaint();
                     }
                 }
@@ -1015,8 +1053,8 @@ pub struct CerberusApp {
     state: AppState,
     snapshots: Receiver<Snapshot>,
     obsidian_running: Arc<AtomicU8>,
-    /// The detector's answer, see [`detected_answer`].
-    detected: Arc<AtomicU8>,
+    /// The detector's answer.
+    detected: Arc<Found>,
     launch_rx: Option<Receiver<LaunchMsg>>,
     /// The locked-vault banner's "close Obsidian" action, running on its own thread.
     close_rx: Option<Receiver<LaunchOutcome>>,
@@ -1303,7 +1341,7 @@ impl CerberusApp {
             (guard.tracker.free_running(), guard.locked_vault_open)
         };
         self.state.apply_free_state(free_window_open, locked_vault_open);
-        self.state.apply_detected(detected_answer(self.detected.load(Ordering::Relaxed)));
+        self.state.apply_detected(self.detected.answer());
         self.state.tick_notice(now);
         self.poll_limits(ctx);
         if let (Some(tray), Some(snapshot)) = (self.tray.as_mut(), &self.state.snapshot) {
@@ -1337,6 +1375,7 @@ impl CerberusApp {
                         let started = outcome == LaunchOutcome::Started;
                         self.state.apply_outcome(mode, outcome, now);
                         if started {
+                            self.detected.started();
                             // Re-check once the grace period is over (the poller only reports changes).
                             ctx.request_repaint_after(START_GRACE + Duration::from_secs(1));
                             // And once more for the "started" notice to go away.
@@ -1857,6 +1896,18 @@ mod tests {
         assert_eq!((s.mode, s.mode_detected, s.mode_mixed), (ModeDisplay::ApiKey, true, true));
         s.apply_started(Mode::Max, now);
         assert_eq!((s.mode, s.mode_detected, s.mode_mixed), (ModeDisplay::Max, false, false));
+    }
+
+    #[test]
+    fn an_answer_from_before_a_start_is_dropped() {
+        let found = Found::default();
+        let before = found.epoch();
+        assert!(found.publish(before, detected_code(Some((Detected::ApiKey, false)))));
+        found.started();
+        assert_eq!(found.answer(), None);
+        assert!(!found.publish(before, detected_code(Some((Detected::ApiKey, false)))));
+        assert_eq!(found.answer(), None);
+        assert!(found.publish(found.epoch(), detected_code(Some((Detected::Max, false)))));
     }
 
     #[test]

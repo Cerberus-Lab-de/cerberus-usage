@@ -11,6 +11,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
@@ -36,8 +37,15 @@ pub struct Proc {
     pub pid: u32,
     pub parent: u32,
     pub name: String,
-    /// Creation time; 0 when it cannot be read. Tells a reused process id apart.
-    pub created: u64,
+}
+
+/// What a process was started with, besides its variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Started {
+    /// The command line passes `--settings`.
+    pub settings_flag: bool,
+    /// The folder it works in, whose project settings Claude Code reads.
+    pub cwd: Option<PathBuf>,
 }
 
 struct Handle(HANDLE);
@@ -74,7 +82,6 @@ pub fn list() -> io::Result<Vec<Proc>> {
                 pid: entry.th32ProcessID,
                 parent: entry.th32ParentProcessID,
                 name: String::from_utf16_lossy(&entry.szExeFile[..len]),
-                created: 0,
             });
             more = Process32NextW(snapshot.0, &mut entry);
         }
@@ -131,11 +138,17 @@ fn read_utf16(h: &Handle, address: usize, len: usize) -> io::Result<Zeroizing<Ve
     Ok(Zeroizing::new(bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()))
 }
 
-/// Calls `var` for every environment variable of the process and returns whether its command line
-/// passes `--settings` (which could change the route without any variable).
+/// An `EnvironmentSize` or pointer that cannot be right means the layout was read wrongly; taking
+/// that for "no variables" would report "Max".
+fn plausible_block(address: usize, len: usize) -> bool {
+    address != 0 && len >= 4 && len.is_multiple_of(2)
+}
+
+/// Calls `var` for every `ANTHROPIC_*` and `CLAUDE_*` variable of the process. The other variables
+/// are only looked at by name and never copied.
 ///
 /// The offsets are those of 64-bit Windows; a 32-bit process is refused.
-pub fn read_process(pid: u32, var: &mut dyn FnMut(&str, &str)) -> io::Result<bool> {
+pub fn read_process(pid: u32, var: &mut dyn FnMut(&str, &str)) -> io::Result<Started> {
     if !cfg!(target_pointer_width = "64") {
         return Err(io::Error::other("needs a 64-bit build"));
     }
@@ -160,24 +173,48 @@ pub fn read_process(pid: u32, var: &mut dyn FnMut(&str, &str)) -> io::Result<boo
         }
         info.PebBaseAddress as usize
     };
-    // PEB.ProcessParameters, then CommandLine, Environment and EnvironmentSize inside it.
+    // PEB.ProcessParameters, then CurrentDirectory, CommandLine, Environment and EnvironmentSize.
     let params = read_usize(&h, peb + 0x20)?;
     let cmd_len = read_bytes(&h, params + 0x70, 2)?;
     let cmd_len = usize::from(u16::from_le_bytes([cmd_len[0], cmd_len[1]]));
     let cmd = read_utf16(&h, read_usize(&h, params + 0x78)?, cmd_len)?;
+    let cwd_len = read_bytes(&h, params + 0x38, 2)?;
+    let cwd_len = usize::from(u16::from_le_bytes([cwd_len[0], cwd_len[1]]));
+    let cwd = String::from_utf16_lossy(&read_utf16(&h, read_usize(&h, params + 0x40)?, cwd_len)?);
+    let cwd = PathBuf::from(cwd);
+    if !cwd.is_absolute() {
+        return Err(io::Error::other("working folder cannot be read"));
+    }
     let env = read_usize(&h, params + 0x80)?;
     let env_len = read_usize(&h, params + 0x3F0)?;
+    if !plausible_block(env, env_len) {
+        return Err(io::Error::other("environment cannot be read"));
+    }
     let block = read_utf16(&h, env, env_len)?;
+    let mut looks_like_environment = false;
     for entry in block.split(|&c| c == 0).filter(|e| e.len() > 1) {
         // Names may start with `=` (drive folders), so the separator is searched from the second unit.
         let Some(eq) = entry[1..].iter().position(|&c| c == u16::from(b'=')) else { continue };
         let (name, value) = entry.split_at(eq + 1);
-        let name = String::from_utf16_lossy(name);
-        let value = Zeroizing::new(String::from_utf16_lossy(&value[1..]));
-        var(&name, &value);
+        let name = String::from_utf16_lossy(name).to_ascii_uppercase();
+        looks_like_environment |= name == "PATH" || name == "SYSTEMROOT";
+        if !(name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_")) {
+            continue;
+        }
+        // Sized up front, so that no half-built copy of a key is left behind by growing.
+        let value = &value[1..];
+        let mut text = Zeroizing::new(String::with_capacity(value.len() * 3));
+        text.extend(char::decode_utf16(value.iter().copied()).map(|c| c.unwrap_or('\u{fffd}')));
+        var(&name, &text);
+    }
+    if !looks_like_environment {
+        return Err(io::Error::other("environment cannot be read"));
     }
     let cmd = Zeroizing::new(String::from_utf16_lossy(&cmd));
-    Ok(cmd.contains(" --settings ") || cmd.contains(" --settings="))
+    Ok(Started {
+        settings_flag: cmd.contains(" --settings ") || cmd.contains(" --settings="),
+        cwd: Some(cwd),
+    })
 }
 
 /// The answer of `<exe> auth status`. The CLI sees none of this app's `ANTHROPIC_*` or
@@ -206,14 +243,11 @@ pub fn auth_status(exe: &Path, config_dir: Option<&Path>) -> Option<String> {
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut answer = String::new();
-        stdout.take(MAX_ANSWER_BYTES).read_to_string(&mut answer).ok().map(|_| answer)
-    });
+    let answer = read_in_background(stdout.take(MAX_ANSWER_BYTES));
     let deadline = Instant::now() + CLI_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return reader.join().ok().flatten(),
+            Ok(Some(_)) => break,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
@@ -222,6 +256,22 @@ pub fn auth_status(exe: &Path, config_dir: Option<&Path>) -> Option<String> {
             }
         }
     }
+    await_answer(&answer, deadline.saturating_duration_since(Instant::now()))
+}
+
+/// Reads to the end on a thread of its own. A process the CLI leaves behind can keep the pipe open
+/// for good; the thread then stays behind, but nobody waits for it.
+fn read_in_background(mut source: impl Read + Send + 'static) -> Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = tx.send(source.read_to_string(&mut text).ok().map(|_| text));
+    });
+    rx
+}
+
+fn await_answer(answer: &Receiver<Option<String>>, budget: Duration) -> Option<String> {
+    answer.recv_timeout(budget).ok().flatten()
 }
 
 #[cfg(test)]
@@ -240,7 +290,7 @@ mod tests {
             .unwrap();
         let listed = list().unwrap().into_iter().find(|p| p.pid == child.id());
         let mut seen = None;
-        let mut settings_flag = true;
+        let mut started = None;
         // A freshly created process may not have its parameters set up yet.
         for _ in 0..50 {
             match read_process(child.id(), &mut |name, value| {
@@ -248,8 +298,8 @@ mod tests {
                     seen = Some(value == "placeholder-value");
                 }
             }) {
-                Ok(flag) => {
-                    settings_flag = flag;
+                Ok(info) => {
+                    started = Some(info);
                     break;
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -264,9 +314,36 @@ mod tests {
         assert_eq!(listed.parent, std::process::id());
         assert_eq!(listed.name.to_ascii_lowercase(), "cmd.exe");
         assert_eq!(seen, Some(true));
-        assert!(!settings_flag);
+        let started = started.expect("child can be read");
+        assert!(!started.settings_flag);
+        let cwd = started.cwd.expect("working folder");
+        assert_eq!(cwd.canonicalize().unwrap(), std::env::current_dir().unwrap().canonicalize().unwrap());
         assert!(exe.unwrap().to_string_lossy().to_ascii_lowercase().ends_with("cmd.exe"));
         assert!(born >= own && own > 0);
+    }
+
+    #[test]
+    fn an_impossible_environment_block_is_refused() {
+        assert!(plausible_block(0x1000, 4));
+        for (address, len) in [(0, 100), (0x1000, 0), (0x1000, 2), (0x1000, 5)] {
+            assert!(!plausible_block(address, len), "{address} {len}");
+        }
+    }
+
+    #[test]
+    fn a_pipe_that_stays_open_does_not_block() {
+        struct Never;
+        impl Read for Never {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_secs(30));
+                Ok(0)
+            }
+        }
+        let started = Instant::now();
+        assert_eq!(await_answer(&read_in_background(Never), Duration::from_millis(50)), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let done = read_in_background(io::Cursor::new("ok"));
+        assert_eq!(await_answer(&done, Duration::from_secs(5)).as_deref(), Some("ok"));
     }
 
     #[test]
