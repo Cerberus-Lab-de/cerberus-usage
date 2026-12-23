@@ -188,9 +188,11 @@ impl Http for UreqHttp {
         let status = response.status().as_u16();
         let read = read_capped(response.body_mut(), MAX_TEXT_BODY)
             .and_then(|body| body.ok_or_else(|| NetError(tr("net.too_large"))));
-        let body = match read {
-            Err(_) if status != 200 => String::new(),
-            read => String::from_utf8_lossy(&read?).into_owned(),
+        // A 2xx has to be whole and real text; for any other status the body is only informative.
+        let body = if (200..=299).contains(&status) {
+            String::from_utf8(read?).map_err(|_| NetError(tr("net.error")))?
+        } else {
+            read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
         };
         Ok((status, body))
     }
@@ -837,6 +839,16 @@ mod tests {
         assert_eq!(get(fits).map(|(status, text)| (status, text.len())), Ok((200, fits * 4000)));
         let over = get(fits + 1).map(|(status, text)| (status, text.len()));
         assert_eq!(over, Err(super::NetError(crate::i18n::tr("net.too_large"))));
+    }
+
+    /// Any 2xx is an answer to be read: it must arrive whole and be real text.
+    #[test]
+    fn a_successful_text_answer_is_read_strictly() {
+        let get = |status, length, body: &[u8]| canned(status, "", length, body).get("http://canned.invalid/", &[]);
+        assert!(get("206 Partial Content", 100, b"ab").is_err(), "cut short");
+        assert!(get("200 OK", 3, b"a\xffb").is_err(), "not UTF-8");
+        assert_eq!(get("429 Too Many Requests", 3, b"a\xffb"), Ok((429, "a\u{fffd}b".to_string())));
+        assert_eq!(get("206 Partial Content", 2, b"ab"), Ok((206, "ab".to_string())));
     }
 
     #[test]

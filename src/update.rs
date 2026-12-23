@@ -273,8 +273,13 @@ impl Http for UpdateHttp {
         }
         let mut response = request.call().map_err(crate::analytics::net_error)?;
         let status = response.status().as_u16();
-        let bytes = crate::analytics::read_capped(response.body_mut(), max_bytes)?
-            .ok_or_else(|| NetError(tr("net.too_large")))?;
+        let read = crate::analytics::read_capped(response.body_mut(), max_bytes)
+            .and_then(|body| body.ok_or_else(|| NetError(tr("net.too_large"))));
+        // Only a 200 needs its body: otherwise the status says what happened (GitHub's limit).
+        let bytes = match read {
+            Err(_) if status != 200 => Vec::new(),
+            read => read?,
+        };
         Ok((status, bytes))
     }
 }
@@ -1074,5 +1079,19 @@ mod tests {
         broken[checksum] ^= 0xff;
         let got = canned("content-encoding: gzip\r\n", &broken).get_bytes("http://canned.invalid/", &[], 100);
         assert_eq!(got, Err(NetError(tr("net.too_large"))));
+    }
+
+    /// 403 and 429 are how GitHub says "limit reached": the status must get through to say so.
+    #[test]
+    fn an_error_status_survives_a_body_that_cannot_be_used() {
+        for (status, code) in [("403 Forbidden", 403), ("429 Too Many Requests", 429)] {
+            // Cut short, and longer than allowed.
+            for (length, max) in [(100, 1000), (2, 1)] {
+                let http = UpdateHttp { agent: crate::analytics::testing::canned_agent(status, "", length, b"ab") };
+                assert_eq!(http.get_bytes("http://canned.invalid/", &[], max), Ok((code, Vec::new())), "{status} {max}");
+            }
+        }
+        let cut = UpdateHttp { agent: crate::analytics::testing::canned_agent("200 OK", "", 100, b"ab") };
+        assert!(cut.get_bytes("http://canned.invalid/", &[], 1000).is_err());
     }
 }
