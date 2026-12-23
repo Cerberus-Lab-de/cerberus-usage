@@ -81,6 +81,10 @@ pub struct Settings {
     pub vaults_without_customer_data: Vec<String>,
     /// The vault path (`vaults::vault_key`) last started (any mode), used for the default pick.
     pub last_started_vault: Option<String>,
+    /// Ask Anthropic for the Max limits with the Claude login token (`limits_api`). Default false.
+    pub limits_api_enabled: bool,
+    /// `limits::window_key` of the week window whose 90 % banner was closed.
+    pub limits_banner_dismissed: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -106,6 +110,8 @@ impl Default for Settings {
             freellm_allow_customer_vaults: false,
             vaults_without_customer_data: Vec::new(),
             last_started_vault: None,
+            limits_api_enabled: false,
+            limits_banner_dismissed: None,
         }
     }
 }
@@ -226,6 +232,8 @@ mod tests {
             freellm_allow_customer_vaults: false,
             vaults_without_customer_data: Vec::new(),
             last_started_vault: None,
+            limits_api_enabled: true,
+            limits_banner_dismissed: Some(497_223),
         };
         save(&path, &s).unwrap();
         assert_eq!(load(&path), (s, None));
@@ -264,6 +272,14 @@ mod tests {
         assert!(!s.freellm_allow_customer_vaults);
         assert!(s.vaults_without_customer_data.is_empty());
         assert_eq!(s.last_started_vault, None);
+    }
+
+    #[test]
+    fn limits_settings_default_to_off() {
+        assert!(!Settings::default().limits_api_enabled, "the usage endpoint is opt-in");
+        let old: Settings = serde_json::from_str(r#"{"monthly_budget_nano": 5}"#).unwrap();
+        assert!(!old.limits_api_enabled);
+        assert_eq!(old.limits_banner_dismissed, None);
     }
 
     #[test]

@@ -901,10 +901,10 @@ mod tests {
     }
 
     /// Modules whose texts come from the language files, outside the window code.
-    const NON_UI_MODULES: [&str; 20] = [
+    const NON_UI_MODULES: [&str; 21] = [
         "format", "cards", "view", "report", "worker", "analytics", "update", "update_worker", "paths", "paths_ui",
         "secrets", "settings", "cleanup", "crash", "single_instance", "launcher", "balance", "log_scan",
-        "config_store", "statusline_setup",
+        "config_store", "statusline_setup", "limits_api",
     ];
 
     /// The window code and the tray: every text the user sees there comes from the language files.

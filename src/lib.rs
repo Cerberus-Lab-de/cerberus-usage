@@ -32,4 +32,5 @@ pub mod freellm;
 pub mod freellm_windows;
 pub mod vaults;
 pub mod limits;
+pub mod limits_api;
 pub mod statusline_setup;
