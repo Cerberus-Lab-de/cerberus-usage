@@ -1436,9 +1436,11 @@ impl CerberusApp {
 
     fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.spacing_mut().item_spacing.y = 10.0;
+        let paused = self.state.snapshot.as_ref().and_then(|s| s.report.as_ref()).is_some_and(|r| r.pause.is_some());
         if let Some(mode) = cockpit::mode_card_ui(
             ui,
             mode_card_with_routing(self.state.mode, !self.routing_names.is_empty()),
+            cockpit::highlighted(self.state.mode, paused),
             self.state.launching,
             self.update.start_block_reason().as_deref(),
             Some(cockpit::VaultPick { list: &self.state.vaults, selected: &mut self.state.selected_vault }),
@@ -2469,7 +2471,7 @@ mod tests {
         theme::apply(&ctx);
         let card = crate::view::mode_card(crate::view::ModeDisplay::Closed);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            cockpit::mode_card_ui(ui, card.clone(), None, None, Some(cockpit::VaultPick { list: &vaults, selected: &mut selected }));
+            cockpit::mode_card_ui(ui, card.clone(), None, None, None, Some(cockpit::VaultPick { list: &vaults, selected: &mut selected }));
         });
         out.textures_delta.clear();
         assert_eq!(selected.as_deref(), Some(vault_path));

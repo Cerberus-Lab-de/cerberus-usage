@@ -1,13 +1,13 @@
 //! The cockpit pieces: top bar, mode card with the start buttons, figure cards, API line, progress.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, Margin, RichText, Sense, Shadow, Stroke, StrokeKind, TextStyle, vec2,
+    self, Color32, CornerRadius, CursorIcon, Margin, RichText, Sense, Shadow, Stroke, StrokeKind, vec2,
 };
 
 use super::chart::sparkline;
 use super::details::figure_value;
 use super::limit_bars::{CardBar, limit_bar};
-use super::theme::{BIG, palette::*};
+use super::theme::palette::*;
 use crate::analytics::ApiError;
 use crate::cards::{ApiCard, BalanceCard};
 use crate::format::{progress_text, requests_text, unpriced_text};
@@ -15,7 +15,7 @@ use crate::i18n::{tr, tr_args};
 use crate::launcher::Mode;
 use crate::report::{Bucket, Report};
 use crate::vaults::{Vault, same_path, vault_key};
-use crate::view::{DayBar, DetailKind, ModeCard, Tone, day_bars};
+use crate::view::{DayBar, DetailKind, ModeCard, ModeDisplay, Tone, day_bars};
 use chrono::{Datelike, NaiveDate};
 
 const CARD_RADIUS: u8 = 10;
@@ -24,10 +24,6 @@ const TILE_MARGIN: i8 = 10;
 const VALUE_SIZE: f32 = 24.0;
 /// Height of the mini history and of the balance bar's row.
 const SPARK_HEIGHT: f32 = 26.0;
-
-fn big(text: impl Into<String>) -> RichText {
-    RichText::new(text).text_style(TextStyle::Name(BIG.into())).strong()
-}
 
 /// Top bar: logo and name left, gear right. The gear toggles the settings drawer flag.
 pub fn top_bar(ui: &mut egui::Ui, logo: &egui::TextureHandle, drawer_open: &mut bool) {
@@ -60,6 +56,62 @@ fn mode_colors(tone: Tone) -> (Color32, Stroke, Color32) {
     }
 }
 
+/// Which start tile is marked: the running mode, Max while nothing runs, never Max during a pause.
+pub fn highlighted(mode: ModeDisplay, paused: bool) -> Option<Mode> {
+    let mark = match mode {
+        ModeDisplay::Max | ModeDisplay::Closed => Mode::Max,
+        ModeDisplay::ApiKey => Mode::ApiKey,
+        ModeDisplay::FreeLlm => Mode::FreeLlm,
+        ModeDisplay::Unknown => return None,
+    };
+    (!(paused && mark == Mode::Max)).then_some(mark)
+}
+
+/// Screen-reader name of a start tile: the full action, not just its two short words.
+fn start_tile_name(mode: Mode) -> String {
+    tr(match mode {
+        Mode::Max => "button.start_max",
+        Mode::ApiKey => "button.start_api",
+        Mode::FreeLlm => "button.freellm",
+    })
+}
+
+/// One two-line start button. Returns true when clicked.
+fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, marked: bool, enabled: bool, blocked: Option<&str>) -> bool {
+    let (title, sub, color, edge) = match mode {
+        Mode::Max => ("tile.max.title", "tile.max.sub", TEXT, LINE),
+        Mode::ApiKey => ("tile.api.title", "tile.api.sub", AMBER, AMBER.gamma_multiply(0.5)),
+        Mode::FreeLlm => ("tile.free.title", "tile.free.sub", CYAN, LINE),
+    };
+    let (fill, stroke) = if marked {
+        (highlight_fill(), Stroke::new(1.5, CYAN))
+    } else {
+        (PANEL2, Stroke::new(1.0, edge))
+    };
+    let button = egui::Button::new("").fill(fill).stroke(stroke).min_size(vec2(width, 54.0));
+    let response = ui.add_enabled(enabled, button);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, start_tile_name(mode)));
+    // The texts are painted, so a disabled tile has to be dimmed by hand.
+    let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.5) };
+    let center = response.rect.center();
+    let font = |size: f32| egui::FontId::proportional(size);
+    ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, tr(title), font(14.0), dim(color));
+    ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, tr(sub), font(11.0), dim(MUTED));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_stroke(response.rect, CornerRadius::same(8), Stroke::new(1.5, CYAN), StrokeKind::Inside);
+    }
+    let response = match blocked {
+        Some(text) => response.on_disabled_hover_text(text),
+        None => response,
+    };
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// Fill of the marked start tile.
+fn highlight_fill() -> Color32 {
+    PANEL.lerp_to_gamma(CYAN, 0.12)
+}
+
 /// The vault list and where to write the user's choice, for the picker row of the mode card.
 /// Hidden entirely when the list is empty (see `mode_card_ui`).
 pub struct VaultPick<'a> {
@@ -81,6 +133,7 @@ fn vault_label(v: &Vault) -> String {
 pub fn mode_card_ui(
     ui: &mut egui::Ui,
     card: ModeCard,
+    highlight: Option<Mode>,
     launching: Option<(Mode, bool)>,
     blocked: Option<&str>,
     vaults: Option<VaultPick>,
@@ -94,9 +147,13 @@ pub fn mode_card_ui(
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(tr("cockpit.mode_heading")).small().color(MUTED));
-            ui.label(big(card.title).color(title_color));
-            ui.label(RichText::new(card.hint).color(MUTED));
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                let dot_color = if card.tone == Tone::Neutral { NEUTRAL } else { title_color };
+                ui.painter().circle_filled(dot.center(), 4.0, dot_color);
+                ui.label(RichText::new(card.title).size(17.0).strong().color(title_color));
+            });
+            wrapped(ui, RichText::new(card.hint).small().color(MUTED));
             ui.add_space(4.0);
             if let Some(pick) = vaults
                 && !pick.list.is_empty()
@@ -133,44 +190,14 @@ pub fn mode_card_ui(
                 }
                 ui.add_space(4.0);
             }
+            ui.label(RichText::new(tr("cockpit.start_heading")).small().color(MUTED));
             let idle = launching.is_none() && blocked.is_none();
             let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
             ui.horizontal(|ui| {
-                let max = egui::Button::new(RichText::new(tr("button.start_max")).strong().color(TEXT))
-                    .fill(PANEL2)
-                    .stroke(Stroke::new(1.0, LINE))
-                    .min_size(vec2(width, 36.0));
-                let max = ui.add_enabled(idle, max);
-                let max = match blocked {
-                    Some(text) => max.on_disabled_hover_text(text),
-                    None => max,
-                };
-                if max.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    start = Some(Mode::Max);
-                }
-                let api = egui::Button::new(RichText::new(tr("button.start_api")).strong().color(AMBER))
-                    .fill(PANEL2)
-                    .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
-                    .min_size(vec2(width, 36.0));
-                let api = ui.add_enabled(idle, api);
-                let api = match blocked {
-                    Some(text) => api.on_disabled_hover_text(text),
-                    None => api,
-                };
-                if api.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    start = Some(Mode::ApiKey);
-                }
-                let free = egui::Button::new(RichText::new(tr("button.freellm")).strong().color(CYAN))
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.5, CYAN))
-                    .min_size(vec2(width, 36.0));
-                let free = ui.add_enabled(idle, free);
-                let free = match blocked {
-                    Some(text) => free.on_disabled_hover_text(text),
-                    None => free,
-                };
-                if free.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    start = Some(Mode::FreeLlm);
+                for mode in [Mode::Max, Mode::ApiKey, Mode::FreeLlm] {
+                    if start_tile(ui, mode, width, highlight == Some(mode), idle, blocked) {
+                        start = Some(mode);
+                    }
                 }
             });
             if let Some((_, confirmed)) = launching {
@@ -534,6 +561,35 @@ mod tests {
             assert!(width(fitted_size(width(24.0), inner)) <= inner);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn highlight_follows_the_running_mode() {
+        use ModeDisplay as D;
+        assert_eq!(highlighted(D::Max, false), Some(Mode::Max));
+        assert_eq!(highlighted(D::ApiKey, false), Some(Mode::ApiKey));
+        assert_eq!(highlighted(D::FreeLlm, false), Some(Mode::FreeLlm));
+        assert_eq!(highlighted(D::Closed, false), Some(Mode::Max));
+        assert_eq!(highlighted(D::Closed, true), None);
+        assert_eq!(highlighted(D::Max, true), None);
+        assert_eq!(highlighted(D::ApiKey, true), Some(Mode::ApiKey));
+        assert_eq!(highlighted(D::Unknown, false), None);
+    }
+
+    #[test]
+    fn start_tiles_keep_their_full_accessible_names() {
+        assert_eq!(start_tile_name(Mode::Max), "Mit Max starten");
+        assert_eq!(start_tile_name(Mode::ApiKey), "Mit API-Key starten");
+        assert_eq!(start_tile_name(Mode::FreeLlm), "Mit FreeLLM starten");
+    }
+
+    #[test]
+    fn tile_texts_are_readable_on_both_fills() {
+        for fg in [TEXT, AMBER, CYAN, MUTED] {
+            for bg in [PANEL2, highlight_fill()] {
+                assert!(contrast_ratio(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
+            }
+        }
     }
 
     #[test]

@@ -482,7 +482,7 @@ mod tests {
                                 }],
                             );
                             let card = crate::view::mode_card(crate::view::ModeDisplay::Max);
-                            crate::ui::cockpit::mode_card_ui(ui, card, Some((crate::launcher::Mode::Max, false)), None, None);
+                            crate::ui::cockpit::mode_card_ui(ui, card, None, Some((crate::launcher::Mode::Max, false)), None, None);
                             let figs = crate::ui::cockpit::figures(&report, &balance, true, chrono::Local::now().date_naive());
                             crate::ui::cockpit::figure_cards(ui, &figs, Some(kind));
                             animated_area(ui, egui::Id::unique("t-area"), openness, |ui| show(ui, kind, &data, &mut view));
@@ -531,6 +531,7 @@ mod tests {
                     crate::ui::cockpit::mode_card_ui(
                         ui,
                         card.clone(),
+                        None,
                         None,
                         None,
                         Some(crate::ui::cockpit::VaultPick { list: &vaults, selected: &mut selected }),

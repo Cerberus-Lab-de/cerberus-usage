@@ -621,7 +621,7 @@ impl CerberusApp {
         section_title(ui, &tr("drawer.section.keys"));
         ui.label(tr("drawer.api_key"));
         self.draw_key_row(ui, Slot::ApiKey, "sk-ant-…");
-        hint(ui, &tr_args("drawer.api_key.hint", &[("button", &tr("button.start_api"))]));
+        hint(ui, &tr_args("drawer.api_key.hint", &[("button", &tr("tile.api.title"))]));
         ui.add_space(6.0);
         ui.label(tr("drawer.admin_key"));
         self.draw_key_row(ui, Slot::AdminKey, "sk-ant-admin01-…");
