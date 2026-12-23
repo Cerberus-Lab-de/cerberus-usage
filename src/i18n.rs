@@ -883,6 +883,28 @@ mod tests {
         set
     }
 
+    /// Keys live in settings.json. The Windows credential store is only the pre-1.1 place, so only texts
+    /// about moving from it or about the read fallback to it may name it.
+    #[test]
+    fn no_text_claims_the_credential_store_holds_a_key() {
+        const LEGACY: [&str; 4] =
+            ["secrets.error.store_unavailable", "move.not_moved", "move.old_left", "cards.api.key_unreadable"];
+        let names = ["credential manager", "credential store", "anmeldeinformation", "schlüsselspeicher"];
+        for (lang, json) in [("de", DE_JSON), ("en", EN_JSON)] {
+            let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+            let stale: Vec<&String> = map
+                .iter()
+                .filter(|(key, _)| !LEGACY.contains(&key.as_str()))
+                .filter(|(_, value)| {
+                    let text = value.as_str().unwrap_or_default().to_lowercase();
+                    names.iter().any(|name| text.contains(name))
+                })
+                .map(|(key, _)| key)
+                .collect();
+            assert!(stale.is_empty(), "{lang}: {stale:?}");
+        }
+    }
+
     #[test]
     fn builtins_have_same_keys_and_placeholders() {
         let de: serde_json::Map<String, serde_json::Value> = serde_json::from_str(DE_JSON).unwrap();
