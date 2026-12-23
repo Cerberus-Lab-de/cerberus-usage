@@ -2,6 +2,7 @@
 
 ## [1.2.0] - unreleased
 
+- Price list updated (2026-12-23): Claude Opus 5.6 and Claude Sonnet 5.6 are now priced. Before, their requests counted as "not priced".
 - Coming from 1.1.0 (1.1.1 was never published): on the first start, your data moves from `%LOCALAPPDATA%\CerberusUsage` into the `config` folder next to the app, and your keys are kept. Deleting the install folder now deletes your data too, so copy `config` first if you want to keep it. Details are under [1.1.1] in `CHANGELOG.md`.
 - Tidied cockpit: three start tiles (Max, API key, FreeLLM), a card for the Max limits, and three cost tiles with a small daily history and a balance bar. "Last 5 hours" moved into the Max details.
 - The footer says once that costs are estimates. The notice about a missing admin key or an unavailable Cost API now sits in the balance details.
