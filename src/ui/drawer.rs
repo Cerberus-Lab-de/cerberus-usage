@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Local, Utc};
 use eframe::egui::{
@@ -15,18 +16,22 @@ use eframe::egui::{
 };
 
 use super::theme::palette::{AMBER, BG, CYAN, MUTED, TEXT};
-use super::{CerberusApp, Notice, NoticeKind, amount_input, key_field_id, key_status_line, wipe_key_field};
+use super::details::api_state_text;
+use super::{CerberusApp, Notice, NoticeKind, amount_input, data_dir, key_field_id, key_status_line, wipe_key_field};
 use crate::format::format_time_by;
 use crate::freellm;
 use crate::i18n::{tr, tr_args};
+use crate::limits_api::ApiState;
 use crate::cards::{
     inert_limits_hint, should_commit, update_settings, with_baseline, with_chosen_language, with_limits, with_topup,
     without_topup,
 };
+use crate::paths::{self, real_env};
 use crate::paths_ui::{PathsAction, RowNote};
 use crate::pricing::format_usd;
 use crate::secrets::Slot;
 use crate::settings::{Settings, TopUp};
+use crate::statusline_setup::{self, BRIDGE_EXE, InstallOutcome, RemoveOutcome, SetupError, StatusLineState};
 use crate::vaults::{self, Vault};
 use crate::view::drawer_width;
 
@@ -62,6 +67,8 @@ pub enum NoteKey {
     Updates,
     Language,
     Plaintext,
+    LimitsApi,
+    StatusLine,
 }
 
 pub type Notes = HashMap<NoteKey, Notice>;
@@ -156,6 +163,118 @@ pub fn language_pick_is_noop(saved: Option<&str>, current: &str, pick: &str) -> 
 /// here, so a foreign key can be removed. An unreadable store or file keeps it disabled.
 pub fn delete_enabled(stored: Option<bool>, undecryptable: bool) -> bool {
     stored == Some(true) || undecryptable
+}
+
+/// The files behind the two status line buttons. Passed in, so tests stay in temp folders.
+#[derive(Debug, Clone)]
+pub struct StatusLinePaths {
+    settings: PathBuf,
+    bridge: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl StatusLinePaths {
+    fn inspect(&self) -> StatusLineState {
+        statusline_setup::inspect(&self.settings, &self.bridge)
+    }
+}
+
+/// Claude's `settings.json`, the bridge beside the running exe and the app's data folder. `None`
+/// when Claude's folder or the exe path is unknown.
+fn status_line_paths(env: paths::Env, exe: Option<&Path>, data_dir: PathBuf) -> Option<StatusLinePaths> {
+    let settings = statusline_setup::claude_paths(env)?.settings;
+    let bridge = exe?.parent()?.join(BRIDGE_EXE);
+    Some(StatusLinePaths { settings, bridge, data_dir })
+}
+
+fn real_status_line_paths() -> Option<StatusLinePaths> {
+    status_line_paths(&real_env, std::env::current_exe().ok().as_deref(), data_dir())
+}
+
+/// Which of the two buttons can be pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatusLineButtons {
+    setup: bool,
+    remove: bool,
+}
+
+fn status_line_buttons(state: &StatusLineState) -> StatusLineButtons {
+    let setup = matches!(state, StatusLineState::Free | StatusLineState::NoSettingsFile);
+    StatusLineButtons { setup, remove: *state == StatusLineState::Ours }
+}
+
+/// The explanation for someone else's entry. An entry that runs a bridge exe other than the one
+/// beside this app is left over from another app folder; a command that names this app's bridge
+/// (the user's own combination) is not.
+fn foreign_hint_key(command: &str, bridge: &Path) -> &'static str {
+    let command = command.replace('\\', "/").to_lowercase();
+    let current = bridge.to_string_lossy().replace('\\', "/").to_lowercase();
+    if command.contains(BRIDGE_EXE) && !command.contains(&current) {
+        "limits.drawer.sl_other_folder"
+    } else {
+        "limits.drawer.sl_foreign"
+    }
+}
+
+fn setup_error_note(error: SetupError) -> Notice {
+    let io = |key: &str, kind: std::io::ErrorKind| tr_args(key, &[("kind", &kind.to_string())]);
+    let reason = match error {
+        SetupError::Read(kind) => io("limits.drawer.sl_err.read", kind),
+        SetupError::Invalid => tr("limits.drawer.sl_err.invalid"),
+        SetupError::Duplicate => tr("limits.drawer.sl_err.duplicate"),
+        SetupError::Link => tr("limits.drawer.sl_err.link"),
+        SetupError::UnsafePath => tr("limits.drawer.sl_err.unsafe_path"),
+        SetupError::Changed => tr("limits.drawer.sl_err.changed"),
+        SetupError::Backup(kind) => io("limits.drawer.sl_err.backup", kind),
+        SetupError::Write(kind) => io("limits.drawer.sl_err.write", kind),
+    };
+    Notice { kind: NoticeKind::Error, text: tr_args("limits.drawer.sl_error", &[("reason", &reason)]) }
+}
+
+fn info(key: &str) -> Notice {
+    Notice { kind: NoticeKind::Info, text: tr(key) }
+}
+
+/// The "set up" button. Without the bridge exe nothing is written: the entry would point nowhere.
+fn setup_click(paths: &StatusLinePaths, now: i64) -> Notice {
+    if !paths.bridge.is_file() {
+        return Notice { kind: NoticeKind::Error, text: tr_args("limits.drawer.sl_no_bridge", &[("file", BRIDGE_EXE)]) };
+    }
+    match statusline_setup::install(&paths.settings, &paths.bridge, &paths.data_dir, now) {
+        Ok(InstallOutcome::Installed) => info("limits.drawer.sl_done"),
+        Ok(InstallOutcome::AlreadyOurs) => info("limits.drawer.sl_already"),
+        Ok(InstallOutcome::Foreign { .. }) => info("limits.drawer.sl_unchanged"),
+        Err(e) => setup_error_note(e),
+    }
+}
+
+/// The "remove" button.
+fn remove_click(paths: &StatusLinePaths, now: i64) -> Notice {
+    match statusline_setup::remove(&paths.settings, &paths.bridge, now) {
+        Ok(RemoveOutcome::Removed) => info("limits.drawer.sl_removed"),
+        Ok(RemoveOutcome::NothingToRemove | RemoveOutcome::NotOurs) => info("limits.drawer.sl_unchanged"),
+        Err(e) => setup_error_note(e),
+    }
+}
+
+/// The usage request switch. `flag` is what the poller reads. Off clears it first, so no token is
+/// read even when the choice cannot be saved; on sets it only after the choice is saved.
+fn apply_api_switch(settings_path: Option<&Path>, flag: &AtomicBool, on: bool) -> Result<Settings, String> {
+    if !on {
+        flag.store(false, Ordering::SeqCst);
+    }
+    let Some(path) = settings_path else {
+        return Err(tr("drawer.settings_unavailable"));
+    };
+    let saved = update_settings(path, |s| Ok(Settings { limits_api_enabled: on, ..s.clone() }))?;
+    flag.store(on, Ordering::SeqCst);
+    Ok(saved)
+}
+
+/// The line under the switch. It says what the last attempt did, never a value.
+fn api_state_line(on: bool, last: Option<ApiState>) -> String {
+    let state = if on { last.unwrap_or(ApiState::Ok) } else { ApiState::Off };
+    tr_args("limits.drawer.api_state", &[("state", &api_state_text(state))])
 }
 
 fn open_lang_folder() -> Result<(), String> {
@@ -353,6 +472,78 @@ impl CerberusApp {
             vaults::obsidian_json_path().map(|p| vaults::read_vaults(&p, &vault_settings)).unwrap_or_default();
     }
 
+    /// Reads Claude's `settings.json` again. Only when the drawer opens and after a click, never per
+    /// frame.
+    fn reload_status_line(&mut self) {
+        self.drawer_status_line = real_status_line_paths().map(|p| {
+            let state = p.inspect();
+            (p, state)
+        });
+    }
+
+    fn switch_limits_api(&mut self, ctx: &egui::Context, on: bool) {
+        match apply_api_switch(self.state.settings_path.as_deref(), &self.limits_api, on) {
+            Ok(settings) => {
+                self.state.settings = settings;
+                self.notes.remove(&NoteKey::LimitsApi);
+            }
+            Err(text) => self.set_note(NoteKey::LimitsApi, NoticeKind::Error, text),
+        }
+        self.limits.set_api_on(self.limits_api.load(Ordering::SeqCst));
+        ctx.request_repaint();
+    }
+
+    /// The two optional sources of the Max limits: the usage request and the status line.
+    fn draw_max_limits_section(&mut self, ui: &mut egui::Ui, can_save: bool) {
+        let found = self.drawer_status_line.clone();
+        if found.is_none() {
+            warn(ui, &tr("limits.drawer.no_claude"));
+        }
+
+        // The box shows what the poller does. Switching off stays possible whatever else is broken.
+        let mut on = self.limits_api.load(Ordering::SeqCst);
+        let usable = on || (can_save && found.is_some());
+        if ui.add_enabled(usable, egui::Checkbox::new(&mut on, tr("limits.drawer.api_switch"))).changed() {
+            self.switch_limits_api(ui.ctx(), on);
+        }
+        hint(ui, &tr("limits.drawer.api_explain"));
+        hint(ui, &api_state_line(self.limits_api.load(Ordering::SeqCst), self.limits.api_state()));
+        field_note(ui, self.note(NoteKey::LimitsApi));
+
+        ui.add_space(6.0);
+        hint(ui, &tr("limits.drawer.sl_explain"));
+        let Some((paths, state)) = found else { return };
+        match &state {
+            StatusLineState::Foreign { command } => {
+                let key = foreign_hint_key(command, &paths.bridge);
+                warn(ui, &tr(key));
+                if !command.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(command).monospace().size(11.0).color(MUTED)).selectable(true));
+                }
+                if key == "limits.drawer.sl_foreign" {
+                    let call = statusline_setup::command_line(&paths.bridge, &paths.data_dir);
+                    ui.add(egui::Label::new(RichText::new(call).monospace().size(11.0).color(TEXT)).selectable(true));
+                }
+            }
+            StatusLineState::Unreadable => warn(ui, &tr("limits.drawer.sl_unreadable")),
+            _ => {}
+        }
+        let buttons = status_line_buttons(&state);
+        let (mut setup, mut remove) = (false, false);
+        ui.horizontal_wrapped(|ui| {
+            setup = ui.add_enabled(buttons.setup, egui::Button::new(tr("limits.drawer.sl_setup"))).clicked();
+            remove = ui.add_enabled(buttons.remove, egui::Button::new(tr("limits.drawer.sl_remove"))).clicked();
+        });
+        if setup || remove {
+            let now = Utc::now().timestamp();
+            let note = if setup { setup_click(&paths, now) } else { remove_click(&paths, now) };
+            self.notes.insert(NoteKey::StatusLine, note);
+            self.reload_status_line();
+            ui.ctx().request_repaint();
+        }
+        field_note(ui, self.note(NoteKey::StatusLine));
+    }
+
     /// Reads the language folder again. Only when the drawer opens, never per frame.
     fn rescan_languages(&mut self) {
         self.lang_problems = crate::i18n::app_lang_dir().as_deref().map(crate::i18n::scan_folder).unwrap_or_default();
@@ -532,6 +723,7 @@ impl CerberusApp {
         if self.drawer_open && !self.drawer_was_open {
             self.rescan_languages();
             self.reload_drawer_vaults();
+            self.reload_status_line();
         }
         self.drawer_was_open = self.drawer_open;
         let t = ctx.animate_bool_with_time(egui::Id::unique("settings-drawer"), self.drawer_open, SLIDE_SECONDS);
@@ -663,6 +855,10 @@ impl CerberusApp {
         if let Some(text) = inert_limits_hint(api) {
             warn(ui, &text);
         }
+
+        // -- Max limits
+        section_title(ui, &tr("drawer.section.max_limits"));
+        self.draw_max_limits_section(ui, can_save);
 
         // -- Paths
         section_title(ui, &tr("ui.paths"));
@@ -1107,5 +1303,208 @@ mod tests {
         let on = toggle_vault_customer(&off, path, true);
         assert!(on.vaults_without_customer_data.is_empty());
         assert!(on.vault_is_customer(path));
+    }
+
+    // ---- Max limits ------------------------------------------------------------------------------
+
+    fn sl_paths(dir: &Path) -> StatusLinePaths {
+        StatusLinePaths {
+            settings: dir.join("claude").join("settings.json"),
+            bridge: dir.join(BRIDGE_EXE),
+            data_dir: dir.join("config"),
+        }
+    }
+
+    #[test]
+    fn drawer_state_buttons() {
+        let buttons = |s: StatusLineState| {
+            let b = status_line_buttons(&s);
+            (b.setup, b.remove)
+        };
+        assert_eq!(buttons(StatusLineState::Free), (true, false));
+        assert_eq!(buttons(StatusLineState::NoSettingsFile), (true, false));
+        assert_eq!(buttons(StatusLineState::Ours), (false, true));
+        assert_eq!(buttons(StatusLineState::Foreign { command: "x".into() }), (false, false));
+        assert_eq!(buttons(StatusLineState::Unreadable), (false, false));
+    }
+
+    #[test]
+    fn a_bridge_from_another_app_folder_is_named_as_such() {
+        let bridge = Path::new(r"C:\New\cerberus-usage-statusline.exe");
+        for old in [r#""C:/Old/cerberus-usage-statusline.exe" --data-dir "C:/Old/config""#, r"C:\Old\CERBERUS-Usage-Statusline.EXE"] {
+            assert_eq!(foreign_hint_key(old, bridge), "limits.drawer.sl_other_folder", "{old}");
+        }
+        // Someone else's line, and the user's own wrapper around the current bridge.
+        for other in ["~/.claude/line.sh", "", r#"wrap "C:/New/cerberus-usage-statusline.exe""#] {
+            assert_eq!(foreign_hint_key(other, bridge), "limits.drawer.sl_foreign", "{other}");
+        }
+    }
+
+    #[test]
+    fn enabling_switch_sets_flag_and_wakes_poller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let flag = AtomicBool::new(false);
+        let saved = apply_api_switch(Some(&path), &flag, true).unwrap();
+        assert!(saved.limits_api_enabled && flag.load(Ordering::SeqCst));
+        assert!(crate::settings::load(&path).0.limits_api_enabled);
+
+        // Without a saved choice the token is not read.
+        let flag = AtomicBool::new(false);
+        std::fs::write(&path, "{ broken").unwrap();
+        assert!(apply_api_switch(Some(&path), &flag, true).is_err());
+        assert!(apply_api_switch(None, &flag, true).is_err());
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn disabling_switch_clears_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let flag = AtomicBool::new(false);
+        apply_api_switch(Some(&path), &flag, true).unwrap();
+        let saved = apply_api_switch(Some(&path), &flag, false).unwrap();
+        assert!(!saved.limits_api_enabled && !flag.load(Ordering::SeqCst));
+        assert!(!crate::settings::load(&path).0.limits_api_enabled);
+
+        // Off takes effect even when it cannot be saved.
+        std::fs::write(&path, "{ broken").unwrap();
+        for target in [Some(path.as_path()), None] {
+            flag.store(true, Ordering::SeqCst);
+            assert!(apply_api_switch(target, &flag, false).is_err());
+            assert!(!flag.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn setup_click_uses_injected_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = sl_paths(dir.path());
+        std::fs::write(&paths.bridge, b"exe").unwrap();
+
+        let note = setup_click(&paths, 1_794_000_000);
+        assert_eq!((note.kind, note.text), (NoticeKind::Info, tr("limits.drawer.sl_done")));
+        let written = std::fs::read_to_string(&paths.settings).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let expected = statusline_setup::command_line(&paths.bridge, &paths.data_dir);
+        assert_eq!(json["statusLine"]["command"], expected.as_str());
+        assert_eq!(paths.inspect(), StatusLineState::Ours);
+        assert_eq!(setup_click(&paths, 1_794_000_001).text, tr("limits.drawer.sl_already"));
+
+        let note = remove_click(&paths, 1_794_000_002);
+        assert_eq!((note.kind, note.text), (NoticeKind::Info, tr("limits.drawer.sl_removed")));
+        assert_eq!(paths.inspect(), StatusLineState::Free);
+        assert_eq!(remove_click(&paths, 1_794_000_003).text, tr("limits.drawer.sl_unchanged"));
+    }
+
+    #[test]
+    fn a_foreign_or_broken_claude_file_is_left_alone_and_the_note_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = sl_paths(dir.path());
+        std::fs::write(&paths.bridge, b"exe").unwrap();
+        std::fs::create_dir_all(paths.settings.parent().unwrap()).unwrap();
+
+        let foreign = r#"{"statusLine":{"type":"command","command":"line.sh"}}"#;
+        std::fs::write(&paths.settings, foreign).unwrap();
+        assert_eq!(setup_click(&paths, 1).text, tr("limits.drawer.sl_unchanged"));
+        assert_eq!(remove_click(&paths, 2).text, tr("limits.drawer.sl_unchanged"));
+        assert_eq!(std::fs::read_to_string(&paths.settings).unwrap(), foreign);
+
+        std::fs::write(&paths.settings, "{ broken").unwrap();
+        for note in [setup_click(&paths, 3), remove_click(&paths, 4)] {
+            assert_eq!(note.kind, NoticeKind::Error);
+            assert_eq!(note.text, tr_args("limits.drawer.sl_error", &[("reason", &tr("limits.drawer.sl_err.invalid"))]));
+        }
+        assert_eq!(std::fs::read_to_string(&paths.settings).unwrap(), "{ broken");
+    }
+
+    #[test]
+    fn setup_refused_when_bridge_exe_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = sl_paths(dir.path());
+        let note = setup_click(&paths, 1);
+        assert_eq!(note.kind, NoticeKind::Error);
+        assert_eq!(note.text, tr_args("limits.drawer.sl_no_bridge", &[("file", BRIDGE_EXE)]));
+        assert!(!paths.settings.exists());
+    }
+
+    #[test]
+    fn status_line_paths_come_from_claude_folder_and_app_folder() {
+        let env = |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| std::ffi::OsString::from(r"D:\claude"));
+        let exe = Path::new(r"C:\App\cerberus-usage.exe");
+        let data = PathBuf::from(r"C:\App\config");
+        let paths = status_line_paths(&env, Some(exe), data.clone()).unwrap();
+        assert_eq!(paths.settings, PathBuf::from(r"D:\claude\settings.json"));
+        assert_eq!(paths.bridge, PathBuf::from(r"C:\App\cerberus-usage-statusline.exe"));
+        assert_eq!(paths.data_dir, data);
+        assert!(status_line_paths(&|_| None, Some(exe), data.clone()).is_none());
+        assert!(status_line_paths(&env, None, data).is_none());
+    }
+
+    #[test]
+    fn drawer_texts_exist_in_both_languages() {
+        const KEYS: [&str; 24] = [
+            "drawer.section.max_limits",
+            "limits.drawer.api_switch",
+            "limits.drawer.api_explain",
+            "limits.drawer.api_state",
+            "limits.drawer.no_claude",
+            "limits.drawer.sl_explain",
+            "limits.drawer.sl_setup",
+            "limits.drawer.sl_remove",
+            "limits.drawer.sl_foreign",
+            "limits.drawer.sl_other_folder",
+            "limits.drawer.sl_unreadable",
+            "limits.drawer.sl_done",
+            "limits.drawer.sl_already",
+            "limits.drawer.sl_removed",
+            "limits.drawer.sl_unchanged",
+            "limits.drawer.sl_no_bridge",
+            "limits.drawer.sl_error",
+            "limits.drawer.sl_err.read",
+            "limits.drawer.sl_err.invalid",
+            "limits.drawer.sl_err.duplicate",
+            "limits.drawer.sl_err.link",
+            "limits.drawer.sl_err.unsafe_path",
+            "limits.drawer.sl_err.changed",
+            "limits.drawer.sl_err.backup",
+        ];
+        for json in [include_str!("../../lang/de.json"), include_str!("../../lang/en.json")] {
+            let map: serde_json::Value = serde_json::from_str(json).unwrap();
+            for key in KEYS.into_iter().chain(["limits.drawer.sl_err.write"]) {
+                assert!(map[key].as_str().is_some_and(|t| !t.is_empty()), "{key}");
+            }
+            // The explanation names what is read, where it goes and that the interface is unofficial.
+            let explain = map["limits.drawer.api_explain"].as_str().unwrap();
+            assert!(explain.contains(".credentials.json"), "{explain}");
+            assert!(explain.contains("api.anthropic.com/api/oauth/usage"), "{explain}");
+        }
+    }
+
+    #[test]
+    fn api_state_text_never_contains_token() {
+        const TOKEN: &str = "sk-ant-oat01-SECRET-TOKEN";
+        struct Echo;
+        impl crate::analytics::Http for Echo {
+            fn get(&self, _url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), crate::analytics::NetError> {
+                Err(crate::analytics::NetError(format!("failed: {headers:?}")))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let creds = dir.path().join(".credentials.json");
+        std::fs::write(&creds, format!(r#"{{"claudeAiOauth":{{"accessToken":"{TOKEN}"}}}}"#)).unwrap();
+        let (state, _) = crate::limits_api::fetch_once(&creds, &Echo, 0, 0);
+        assert_eq!(state, ApiState::Offline);
+        let line = api_state_line(true, Some(state));
+        assert!(line.contains(&tr("limits.api.offline")) && !line.contains("SECRET"), "{line}");
+    }
+
+    #[test]
+    fn api_state_line_follows_switch_and_last_attempt() {
+        let line = |key: &str| tr_args("limits.drawer.api_state", &[("state", &tr(key))]);
+        assert_eq!(api_state_line(false, Some(ApiState::Ok)), line("limits.api.off"));
+        // Switched on, no answer yet: no value is promised, only that the request is on.
+        assert_eq!(api_state_line(true, None), line("limits.api.ok"));
+        assert_eq!(api_state_line(true, Some(ApiState::Expired)), line("limits.api.expired"));
     }
 }

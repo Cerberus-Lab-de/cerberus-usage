@@ -370,7 +370,7 @@ fn source_lines(view: &LimitsView, now: i64) -> Vec<String> {
         .collect()
 }
 
-fn api_state_text(state: ApiState) -> String {
+pub(super) fn api_state_text(state: ApiState) -> String {
     tr(match state {
         ApiState::Off => "limits.api.off",
         ApiState::Ok => "limits.api.ok",

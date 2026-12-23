@@ -27,7 +27,7 @@ use crate::format::{limits_tooltip, outcome_message, pause_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
 use crate::limits::{BarKind, LimitsState};
 use crate::limits_api::{LimitsEvent, PollTiming, spawn_poller};
-use crate::statusline_setup::{ClaudePaths, claude_paths};
+use crate::statusline_setup::{ClaudePaths, StatusLineState, claude_paths};
 use crate::launcher::{
     LaunchOutcome, LaunchRequest, Mode, System, WindowsSystem, close_obsidian, is_customer_for_launch, launch,
     routing_env_names,
@@ -972,6 +972,9 @@ pub struct CerberusApp {
     /// The vault list for the drawer's "Vaults" section, read from `obsidian.json` when the drawer
     /// opens (same edge as the language scan), never on every frame.
     drawer_vaults: Vec<Vault>,
+    /// The status line files and what Claude's settings hold, read when the drawer opens and after a
+    /// click. `None` when Claude's folder is unknown.
+    drawer_status_line: Option<(drawer::StatusLinePaths, StatusLineState)>,
     /// Keys of banners the user closed this run; a banner with that `dismiss_key` stays hidden
     /// until the key is cleared (only "notice" is ever cleared, once the notice is gone).
     dismissed_banners: HashSet<String>,
@@ -1120,6 +1123,7 @@ impl CerberusApp {
             lang_problems,
             drawer_was_open: false,
             drawer_vaults: Vec::new(),
+            drawer_status_line: None,
             dismissed_banners: HashSet::new(),
         }
     }
