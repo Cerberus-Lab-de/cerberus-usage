@@ -14,6 +14,10 @@ use crate::secrets::{SecretStore, Slot};
 /// Name of the executable that has to sit next to the `config` folder.
 const APP_EXE: &str = "cerberus-usage.exe";
 
+/// Files in `config` that are not in [`DATA_FILES`] (they are never moved from an old data folder).
+/// Each can also be left behind as `.tmp` (a cut-short save) or `.bad` (moved aside as unreadable).
+const CLEANUP_EXTRA_FILES: [&str; 3] = ["freellm-windows.json", "limits-statusline.json", "limits-api.json"];
+
 /// Deletes both legacy key slots and the data folders. Returns problem lines (they only go to
 /// `crash.log`); never panics. A folder that does not exist is not a problem.
 ///
@@ -56,6 +60,9 @@ fn remove_config_dir(dir: &Path) -> std::io::Result<()> {
     let mut own: Vec<String> = DATA_FILES.iter().map(|n| n.to_string()).collect();
     own.extend(DATA_FILES.iter().map(|n| format!("{n}.moving")));
     own.extend(["settings.json.tmp", "scan_state.json.tmp"].map(String::from));
+    for n in CLEANUP_EXTRA_FILES {
+        own.extend([n.to_string(), format!("{n}.tmp"), format!("{n}.bad")]);
+    }
     for name in own {
         match crate::io_retry::retry_transient(|| std::fs::remove_file(dir.join(&name))) {
             Ok(()) => {}
@@ -186,6 +193,45 @@ mod tests {
         assert!(sibling.exists(), "sibling directory must stay");
         assert!(tmp.path().join("app").join(APP_EXE).exists(), "only config goes, not the app folder content");
         assert_eq!(*store.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey]);
+    }
+
+    /// The files 1.2 added to the data folder, spelled out so a name lost from the list shows here.
+    const NEW_IN_1_2: [&str; 9] = [
+        "freellm-windows.json",
+        "freellm-windows.json.tmp",
+        "freellm-windows.json.bad",
+        "limits-statusline.json",
+        "limits-statusline.json.tmp",
+        "limits-statusline.json.bad",
+        "limits-api.json",
+        "limits-api.json.tmp",
+        "limits-api.json.bad",
+    ];
+
+    #[test]
+    fn config_dir_with_all_1_2_files_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = app_with_exe(tmp.path());
+        std::fs::create_dir_all(config.join("updates")).unwrap();
+        for name in DATA_FILES.iter().chain(NEW_IN_1_2.iter()) {
+            std::fs::write(config.join(name), b"x").unwrap();
+        }
+        remove_config_dir(&config).unwrap();
+        assert!(!config.exists());
+    }
+
+    #[test]
+    fn foreign_file_still_keeps_the_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = app_with_exe(tmp.path());
+        std::fs::create_dir_all(&config).unwrap();
+        for name in NEW_IN_1_2.iter().copied().chain(["limits-other.json"]) {
+            std::fs::write(config.join(name), b"x").unwrap();
+        }
+        let error = remove_config_dir(&config).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+        let left: Vec<_> = std::fs::read_dir(&config).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["limits-other.json"]);
     }
 
     #[test]

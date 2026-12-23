@@ -25,7 +25,7 @@ Windows 10/11 x86-64 only, MIT licensed, no telemetry. The interface comes in En
 
 **SmartScreen:** the installer is not signed with a Windows certificate (that costs money and is a separate decision). Windows therefore shows "Windows protected your PC" on first run. Click **More info → Run anyway**. If you want to check what you are running, build the app from source (see below).
 
-**Uninstall:** Windows → Apps → Cerberus Usage. The uninstaller asks whether the data (the `config` folder next to the app with `settings.json`, which also holds your stored keys, and the scan state) and the `lang` folder should be removed too (including language files you added yourself). If you answer "Yes", it also deletes the data folder of version 1.1.0 and older (`%LOCALAPPDATA%\CerberusUsage`) and the old Credential Manager entries `cerberus-usage` that version 1.0.x may have left. If you answer "No" (and on a silent uninstall), the `config` folder, the keys and your own language files stay; the shipped language files (`de.json`, `en.json`) go with the app. The developer's release signing key (see below) is never touched.
+**Uninstall:** Windows → Apps → Cerberus Usage. Every uninstall, also a silent one, first removes the app's status line entry from Claude's `settings.json` if there is one (see [Privacy](#privacy-what-the-app-reads-and-sends)). The uninstaller asks whether the data (the `config` folder next to the app with `settings.json`, which also holds your stored keys, and the scan state) and the `lang` folder should be removed too (including language files you added yourself). If you answer "Yes", it also deletes the data folder of version 1.1.0 and older (`%LOCALAPPDATA%\CerberusUsage`) and the old Credential Manager entries `cerberus-usage` that version 1.0.x may have left. If you answer "No" (and on a silent uninstall), the `config` folder, the keys and your own language files stay; the shipped language files (`de.json`, `en.json`) go with the app. The developer's release signing key (see below) is never touched.
 
 ## Updates and signature
 
@@ -38,9 +38,16 @@ The "Check for updates" switch in the settings drawer turns off automatic checks
 ## Privacy: what the app reads and sends
 
 - **Reads locally:** Claude's logs under `%USERPROFILE%\.claude\projects` (or `%CLAUDE_CONFIG_DIR%\projects`), and **only metadata** such as time, model and token counts, never conversation content.
-- **Sends to Anthropic** (`api.anthropic.com`) only if you have stored an **admin key**: the cost API query. Without an admin key, nothing goes to Anthropic. The normal API key goes only to the Obsidian process you start, not into the app's own requests.
+- **Sends to Anthropic** (`api.anthropic.com`) only in two cases: the cost API query, if you have stored an **admin key**, and the Max limits request, if you switched it on (next point). Without an admin key and with that switch off, nothing goes to Anthropic. The normal API key goes only to the Obsidian process you start, not into the app's own requests.
 - **GitHub** (`api.github.com`, `github.com` and the release download servers) is contacted **only for the update check** and the update download. Automatic checks run only while "Check for updates" is on. "Check now" and "Update now" also go out when the switch is off, because you trigger them yourself. Every request reveals your IP address and the app version to GitHub (in the user agent `cerberus-usage/<version>`); it contains nothing else.
-- **Max limits from Anthropic** (off by default): when switched on, the app reads the login token Claude Code stored in `.credentials.json` and sends it only to `https://api.anthropic.com/api/oauth/usage`. The token is held in memory only for the request (copies made by the JSON parser and the HTTP library are not wiped). Only percentages, times and model names are stored, in `limits-api.json`. The app never renews the token and never writes that file. The endpoint is not officially documented and may stop working.
+- **Max limits from Anthropic** (off by default, switch "Ask Anthropic for the Max limits"): when switched on, the app reads the login token Claude Code stored in `.credentials.json` and sends it only to `https://api.anthropic.com/api/oauth/usage`, a network destination used only while the switch is on. It asks about every five minutes, less often when Anthropic throttles. As with any request, Anthropic sees your IP address, and the user agent carries the app version. The token is held in memory only for the request (copies made by the JSON parser and the HTTP library are not wiped). Only percentages, times, warning levels and model names are stored, in `limits-api.json`. The app never renews the token and never writes `.credentials.json`. The endpoint is not officially documented and may stop working.
+- **Max limits from Claude Code's status line** (a second source, without token and without network):
+  - "Set up status line" adds one `statusLine` key to Claude Code's `settings.json`, only when you click it and only when there is no `statusLine` yet (the file is created if it does not exist). The rest of the file stays as it was.
+  - Before changing an existing `settings.json`, the app writes a backup `settings.json.cu-<time>.bak` beside it. These backups stay next to Claude's settings and are never deleted automatically. They are full copies and can contain secrets such as API keys, so delete the ones you no longer need.
+  - "Remove status line" and the uninstaller remove the entry again, and only the app's own entry. If `settings.json` cannot be edited safely (unreadable, not valid JSON, a symbolic link), it is left as it is.
+  - The entry runs `cerberus-usage-statusline.exe`, installed beside the app. It takes the data Claude Code passes to the status line, writes only `limits-statusline.json` in the data folder (percentages and times), prints one short line and sends nothing.
+  - It needs **Git Bash**: Claude Code runs the command through Git Bash when it is installed, otherwise through PowerShell, where the written command does not run. The request to Anthropic above works without Git Bash.
+- **Claude's folder** for `settings.json` and `.credentials.json` is `%CLAUDE_CONFIG_DIR%` if that is set to an absolute path, otherwise `%USERPROFILE%\.claude`.
 - **No telemetry.** No usage data is sent, and there are no accounts and no server of our own.
 - **Keys** are stored in `settings.json` (see below), by default **encrypted with Windows DPAPI**. Never in logs or the interface; the input fields are masked.
   - **API key** (`sk-ant-…`): only for "Start with API key". It must be assigned to a workspace (scope Default), otherwise the API rejects requests.
@@ -54,8 +61,6 @@ The "Check for updates" switch in the settings drawer turns off automatic checks
   - Requests are attributed to the free bucket (shown separately in the window, never added to Claude's cost) by matching the log's `entrypoint` field against those time windows.
   - Free or third-party LLM providers reached through FreeLLM mode may store whatever is sent to them; this app has no control over that once a request leaves the local address.
   - This adds one new network destination beyond Anthropic's API and GitHub: the local FreeLLM address, reached only for the TCP check described above.
-
-  A later addition covers two more data sources this app can read.
 
 ### Keys: encrypted or plain text
 
@@ -78,6 +83,8 @@ In the `config` folder **next to the app**, by default `%LOCALAPPDATA%\Programs\
 
 - `settings.json`: starting value, top-ups, monthly budget, alert threshold (amounts in nano-USD), update switch, the chosen language, the folder paths, and the API key and admin key (encrypted unless you turned on plain text)
 - `scan_state.json`: read position in Claude's logs and the usage data read so far. If the file cannot be read, it is moved aside as `scan_state.json.bad` and the window says so once.
+- `limits-statusline.json`: Max limits as last reported by Claude Code's status line (percentages and times)
+- `limits-api.json`: Max limits from the last successful request to Anthropic (percentages, times, warning levels, model names)
 - `crash.log`: small text file with time, location and message on crashes
 - `prices.json` (optional): your own price list, overrides the built-in one
 - `update-install.log`: the installer's log of the last update; `updates\` holds a downloaded installer until the next start
