@@ -226,6 +226,7 @@
   "cockpit.balance.no_baseline": "No starting value yet",
   "cockpit.balance.estimated_no_deduction": "estimated · without cost deduction",
   "cockpit.balance.estimated_note": "estimated · see details",
+  "cockpit.balance.of": "of {amount}",
   "cockpit.balance.estimated": "estimated",
   "api.no_key": "According to Anthropic: no admin key stored. Cost API only with an organization account.",
   "cards.api.key_unreadable": "The admin key cannot be read. Check the settings file and the credential store.",

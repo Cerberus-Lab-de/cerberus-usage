@@ -453,7 +453,7 @@ mod tests {
             free_month: Bucket::default(),
             free_by_day: Vec::new(),
         };
-        let balance = BalanceCard::Estimate { value: "$1.00".into(), deducted: false, details: vec!["Startwert".into()], note: Some("n".into()) };
+        let balance = BalanceCard::Estimate { value: "$1.00".into(), deducted: false, details: vec!["Startwert".into()], note: Some("n".into()), share: None };
         let data = DetailData { report: &report, balance: &balance, balance_error: Some(&ApiError::NotAvailable) };
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
@@ -483,7 +483,7 @@ mod tests {
                             );
                             let card = crate::view::mode_card(crate::view::ModeDisplay::Max);
                             crate::ui::cockpit::mode_card_ui(ui, card, Some((crate::launcher::Mode::Max, false)), None, None);
-                            let figs = crate::ui::cockpit::figures(&report, &balance, true);
+                            let figs = crate::ui::cockpit::figures(&report, &balance, true, chrono::Local::now().date_naive());
                             crate::ui::cockpit::figure_cards(ui, &figs, Some(kind));
                             animated_area(ui, egui::Id::unique("t-area"), openness, |ui| show(ui, kind, &data, &mut view));
                             crate::ui::cockpit::scan_progress(ui, 1, 3);
@@ -588,7 +588,7 @@ mod tests {
                 };
                 let mut output = ctx.run_ui(input, |ui| {
                     crate::ui::cockpit::top_bar(ui, &logo, &mut drawer);
-                    let figs = crate::ui::cockpit::figures(&report, &balance, true);
+                    let figs = crate::ui::cockpit::figures(&report, &balance, true, chrono::Local::now().date_naive());
                     crate::ui::cockpit::figure_cards(ui, &figs, Some(kind));
                     animated_area(ui, egui::Id::unique("free-area"), 1.0, |ui| show(ui, kind, &data, &mut view));
                 });

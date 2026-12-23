@@ -1478,7 +1478,7 @@ impl CerberusApp {
                     if cockpit::limits_card(ui, &bars, pause.as_deref(), self.detail == Some(DetailKind::Max)).clicked() {
                         clicked = Some(DetailKind::Max);
                     }
-                    let figures = cockpit::figures(report, &balance_view, issue);
+                    let figures = cockpit::figures(report, &balance_view, issue, Local::now().date_naive());
                     clicked = cockpit::figure_cards(ui, &figures, self.detail).or(clicked);
                     if let Some(kind) = self.detail_shown {
                         let data = DetailData { report, balance: &balance_view, balance_error };

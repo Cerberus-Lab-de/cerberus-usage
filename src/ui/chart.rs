@@ -98,6 +98,26 @@ pub fn day_chart(ui: &mut egui::Ui, bars: &[DayBar]) {
     });
 }
 
+/// Cost bars without axis or tooltips for a tile: today amber, a day without cost a short stub.
+pub fn sparkline(ui: &mut egui::Ui, bars: &[DayBar], height: f32) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let count = bars.len().max(1) as f32;
+    let gap = 1.0;
+    let bar_w = ((width - gap * (count - 1.0)) / count).clamp(1.0, 8.0);
+    let max = bars.iter().map(|b| b.cost_nano).max().unwrap_or(0);
+    for (i, bar) in bars.iter().enumerate() {
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let (h, color) = if bar.cost_nano == 0 {
+            (2.0, LINE)
+        } else {
+            ((height * bar_fraction(bar.cost_nano, max)).max(3.0), if bar.is_today { AMBER } else { CYAN })
+        };
+        let r = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
+        ui.painter().rect_filled(r, 1, color);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

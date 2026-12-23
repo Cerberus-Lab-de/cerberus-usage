@@ -126,6 +126,9 @@ pub enum BalanceCard {
         deducted: bool,
         details: Vec<String>,
         note: Option<String>,
+        /// Estimate as a share of baseline + top-ups (0..=100) and that total; only with the
+        /// API cost deducted.
+        share: Option<(u8, String)>,
     },
 }
 
@@ -133,6 +136,7 @@ pub fn balance_card(balance: Option<&BalanceStatus>, settings: &Settings) -> Bal
     let Some(balance) = balance else { return BalanceCard::NoBaseline };
     let base = settings.baseline.as_ref();
     let mut details = Vec::new();
+    let mut total = 0u64;
     if let Some(base) = base {
         details.push(tr_args(
             "cards.balance.baseline",
@@ -143,6 +147,7 @@ pub fn balance_card(balance: Option<&BalanceStatus>, settings: &Settings) -> Bal
             .iter()
             .filter(|t| t.at >= base.at)
             .fold(0u64, |acc, t| acc.saturating_add(t.amount_nano));
+        total = base.amount_nano.saturating_add(added);
         if added > 0 {
             details.push(tr_args("cards.balance.topups", &[("amount", &format_usd(added))]));
         }
@@ -167,6 +172,10 @@ pub fn balance_card(balance: Option<&BalanceStatus>, settings: &Settings) -> Bal
         deducted: balance.cost_deducted,
         details,
         note,
+        share: (balance.cost_deducted && total > 0).then(|| {
+            let left = balance.estimate_nano.clamp(0, i128::from(total));
+            ((left * 100 / i128::from(total)) as u8, format_usd(total))
+        }),
     }
 }
 
@@ -453,11 +462,39 @@ mod tests {
         }
     }
 
+    fn share_of(nano: i128, deducted: bool, settings: &Settings) -> Option<(u8, String)> {
+        match balance_card(Some(&bal(nano, deducted)), settings) {
+            BalanceCard::Estimate { share, .. } => share,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn balance_share_of_baseline_and_topups() {
+        assert_eq!(share_of(50_000_000_000, true, &with_base()), Some((66, "$75.00".to_string())));
+    }
+
+    #[test]
+    fn balance_share_is_clamped() {
+        assert_eq!(share_of(-3_000_000_000, true, &with_base()).map(|s| s.0), Some(0));
+        assert_eq!(share_of(80_000_000_000, true, &with_base()).map(|s| s.0), Some(100));
+    }
+
+    #[test]
+    fn balance_share_absent_without_deduction_or_total() {
+        assert_eq!(share_of(50_000_000_000, false, &with_base()), None);
+        let empty = Settings {
+            baseline: Some(Baseline { amount_nano: 0, at: utc("2026-11-01T10:00:00Z") }),
+            ..Settings::default()
+        };
+        assert_eq!(share_of(0, true, &empty), None);
+    }
+
     #[test]
     fn balance_card_states() {
         assert_eq!(balance_card(None, &Settings::default()), BalanceCard::NoBaseline);
 
-        let BalanceCard::Estimate { value, deducted, details, note } =
+        let BalanceCard::Estimate { value, deducted, details, note, .. } =
             balance_card(Some(&bal(63_000_000_000, true)), &with_base())
         else {
             panic!("estimate expected")

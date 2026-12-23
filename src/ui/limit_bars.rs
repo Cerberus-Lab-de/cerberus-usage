@@ -6,7 +6,7 @@ use eframe::egui::{self, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind
 use super::theme::palette::{AMBER, CYAN, LINE, MUTED, PANEL2, TEXT};
 use crate::format::{format_time_by, reset_text};
 use crate::i18n::{tr, tr_args};
-use crate::limits::{BarKind, BarTone, BarView, LimitsView};
+use crate::limits::{BarKind, BarTone, LimitsView};
 use crate::report::Pause;
 
 /// One bar, ready to draw. Integers only, so it can be compared in tests.
@@ -118,7 +118,7 @@ pub fn limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limits::LimitSource;
+    use crate::limits::{BarView, LimitSource};
 
     const NOW: i64 = 1_800_000_000;
 

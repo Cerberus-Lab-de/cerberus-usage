@@ -4,21 +4,26 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Margin, RichText, Sense, Shadow, Stroke, StrokeKind, TextStyle, vec2,
 };
 
+use super::chart::sparkline;
 use super::details::figure_value;
 use super::limit_bars::{CardBar, limit_bar};
 use super::theme::{BIG, palette::*};
 use crate::analytics::ApiError;
 use crate::cards::{ApiCard, BalanceCard};
-use crate::format::{cost_note, progress_text, requests_text, unpriced_text};
+use crate::format::{progress_text, requests_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
 use crate::launcher::Mode;
 use crate::report::{Bucket, Report};
 use crate::vaults::{Vault, same_path, vault_key};
-use crate::view::{DetailKind, ModeCard, Tone};
+use crate::view::{DayBar, DetailKind, ModeCard, Tone, day_bars};
+use chrono::{Datelike, NaiveDate};
 
 const CARD_RADIUS: u8 = 10;
-/// Available width from which the four figure cards fit in one row.
-const WIDE: f32 = 600.0;
+const TILE_MARGIN: i8 = 10;
+/// Amount text size in a tile.
+const VALUE_SIZE: f32 = 24.0;
+/// Height of the mini history and of the balance bar's row.
+const SPARK_HEIGHT: f32 = 26.0;
 
 fn big(text: impl Into<String>) -> RichText {
     RichText::new(text).text_style(TextStyle::Name(BIG.into())).strong()
@@ -186,10 +191,14 @@ pub struct Figure {
     pub value: String,
     /// Lines under the value: text and whether it is a warning.
     pub lines: Vec<(String, bool)>,
+    /// Daily cost for the mini history; empty on the balance tile.
+    pub spark: Vec<DayBar>,
+    /// Fill of the balance bar in percent.
+    pub share: Option<u8>,
 }
 
 fn bucket_lines(b: &Bucket) -> Vec<(String, bool)> {
-    let mut lines = vec![(requests_text(b.requests), false), (cost_note(), false)];
+    let mut lines = vec![(requests_text(b.requests), false)];
     if let Some(text) = unpriced_text(b.unpriced_requests) {
         lines.push((text, true));
     }
@@ -198,23 +207,32 @@ fn bucket_lines(b: &Bucket) -> Vec<(String, bool)> {
 
 /// The three cost cards: Heute, Monat, Guthaben. `balance_issue`: the balance has a note or an
 /// error that the opened area explains.
-pub fn figures(report: &Report, balance: &BalanceCard, balance_issue: bool) -> Vec<Figure> {
+pub fn figures(report: &Report, balance: &BalanceCard, balance_issue: bool, today: NaiveDate) -> Vec<Figure> {
     let balance_figure = match balance {
         BalanceCard::NoBaseline => Figure {
             kind: DetailKind::Balance,
             label: tr("cockpit.label.balance"),
             value: "–".to_string(),
             lines: vec![(tr("cockpit.balance.no_baseline"), false)],
+            spark: Vec::new(),
+            share: None,
         },
-        BalanceCard::Estimate { value, deducted, .. } => {
+        BalanceCard::Estimate { value, deducted, share, .. } => {
             // One short line; the opened area has the full explanation.
-            let line = match (*deducted, balance_issue) {
-                (false, _) => ("cockpit.balance.estimated_no_deduction", true),
-                (true, true) => ("cockpit.balance.estimated_note", true),
-                (true, false) => ("cockpit.balance.estimated", false),
+            let line = match (*deducted, balance_issue, share) {
+                (false, ..) => (tr("cockpit.balance.estimated_no_deduction"), true),
+                (true, true, _) => (tr("cockpit.balance.estimated_note"), true),
+                (true, false, Some((_, total))) => (tr_args("cockpit.balance.of", &[("amount", total)]), false),
+                (true, false, None) => (tr("cockpit.balance.estimated"), false),
             };
-            let lines = vec![(tr(line.0), line.1)];
-            Figure { kind: DetailKind::Balance, label: tr("cockpit.label.balance"), value: value.clone(), lines }
+            Figure {
+                kind: DetailKind::Balance,
+                label: tr("cockpit.label.balance"),
+                value: value.clone(),
+                lines: vec![line],
+                spark: Vec::new(),
+                share: share.as_ref().map(|(percent, _)| *percent),
+            }
         }
     };
     vec![
@@ -223,12 +241,16 @@ pub fn figures(report: &Report, balance: &BalanceCard, balance_issue: bool) -> V
             label: tr("cockpit.label.today"),
             value: figure_value(&report.today),
             lines: bucket_lines(&report.today),
+            spark: day_bars(&report.by_day, &report.free_by_day, today, 7),
+            share: None,
         },
         Figure {
             kind: DetailKind::Month,
             label: tr("cockpit.label.month"),
             value: figure_value(&report.month),
             lines: bucket_lines(&report.month),
+            spark: day_bars(&report.by_day, &report.free_by_day, today, today.day() as usize),
+            share: None,
         },
         balance_figure,
     ]
@@ -258,9 +280,19 @@ pub fn limits_card(ui: &mut egui::Ui, bars: &[CardBar; 2], pause_text: Option<&s
     card_click(ui, inner.response.rect, DetailKind::Max, open)
 }
 
-/// Cards per row: two in the default window and at the minimum width, four in a wide one.
-fn columns_for(width: f32) -> usize {
-    if width >= WIDE { 4 } else { 2 }
+/// Font size of a tile's amount: the big size, smaller only if it would not fit.
+pub fn fitted_size(natural_width: f32, available: f32) -> f32 {
+    if natural_width <= available { VALUE_SIZE } else { VALUE_SIZE * available / natural_width }
+}
+
+/// Width of one of three tiles in a row of `available` pixels.
+fn tile_width(available: f32, spacing: f32) -> f32 {
+    ((available - 2.0 * spacing) / 3.0).floor()
+}
+
+/// Text width inside a tile: its margin and 1 px stroke come off both sides.
+fn tile_inner_width(width: f32) -> f32 {
+    (width - 2.0 * f32::from(TILE_MARGIN) - 2.0).max(40.0)
 }
 
 fn kind_name(kind: DetailKind) -> String {
@@ -280,22 +312,28 @@ pub fn card_accessible_label(kind: DetailKind, open: bool) -> String {
 /// A rounded, clickable card of exactly `width`. Label on top, big number below, short muted lines
 /// that wrap inside the card. Hover or keyboard focus: cyan ring and pointer; open: dark cyan stroke and glow.
 fn figure_card(ui: &mut egui::Ui, width: f32, figure: &Figure, open: bool) -> egui::Response {
-    let margin = 12.0;
-    // A frame adds its margin and a 1 px stroke on every side.
-    let inner_width = (width - 2.0 * margin - 2.0).max(40.0);
-    let frame = card_frame(margin as i8, open);
+    let inner_width = tile_inner_width(width);
+    let frame = card_frame(TILE_MARGIN, open);
     let inner = ui
         .allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             frame.show(ui, |ui| {
                 ui.set_width(inner_width);
                 ui.set_max_width(inner_width);
-                ui.set_min_height(86.0);
+                ui.set_min_height(104.0);
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(egui::Label::new(
                     RichText::new(format!("{}{}", figure.label, if open { " ▴" } else { "" })).small().color(MUTED),
                 ));
-                ui.add(egui::Label::new(big(&figure.value).color(TEXT)));
+                let font = egui::FontId::proportional(VALUE_SIZE);
+                let natural = ui.painter().layout_no_wrap(figure.value.clone(), font, TEXT).size().x;
+                let size = fitted_size(natural, inner_width);
+                ui.add(egui::Label::new(RichText::new(&figure.value).size(size).strong().color(TEXT)));
+                if !figure.spark.is_empty() {
+                    sparkline(ui, &figure.spark, SPARK_HEIGHT);
+                } else if let Some(percent) = figure.share {
+                    share_bar(ui, percent);
+                }
                 for (text, warn) in &figure.lines {
                     ui.add(egui::Label::new(RichText::new(text).small().color(if *warn { AMBER } else { MUTED })).wrap());
                 }
@@ -332,21 +370,29 @@ fn card_click(ui: &mut egui::Ui, rect: egui::Rect, kind: DetailKind, open: bool)
     response
 }
 
-/// The figure cards wrapped in rows. Returns the card that was clicked.
-pub fn figure_cards(ui: &mut egui::Ui, figures: &[Figure], open: Option<DetailKind>) -> Option<DetailKind> {
-    let spacing = ui.spacing().item_spacing.x;
-    let columns = columns_for(ui.available_width());
-    let width = ((ui.available_width() - spacing * (columns as f32 - 1.0)) / columns as f32).floor();
-    let mut clicked = None;
-    for row in figures.chunks(columns) {
-        ui.horizontal_top(|ui| {
-            for figure in row {
-                if figure_card(ui, width, figure, open == Some(figure.kind)).clicked() {
-                    clicked = Some(figure.kind);
-                }
-            }
-        });
+/// How much of baseline plus top-ups is left.
+fn share_bar(ui: &mut egui::Ui, percent: u8) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SPARK_HEIGHT), Sense::hover());
+    let track = egui::Rect::from_center_size(rect.center(), vec2(rect.width(), 6.0));
+    let radius = CornerRadius::same(3);
+    ui.painter().rect_filled(track, radius, PANEL2);
+    if percent > 0 {
+        let width = (track.width() * f32::from(percent) / 100.0).max(6.0);
+        ui.painter().rect_filled(egui::Rect::from_min_size(track.min, vec2(width, track.height())), radius, CYAN);
     }
+}
+
+/// The three tiles in one row. Returns the card that was clicked.
+pub fn figure_cards(ui: &mut egui::Ui, figures: &[Figure], open: Option<DetailKind>) -> Option<DetailKind> {
+    let width = tile_width(ui.available_width(), ui.spacing().item_spacing.x);
+    let mut clicked = None;
+    ui.horizontal_top(|ui| {
+        for figure in figures {
+            if figure_card(ui, width, figure, open == Some(figure.kind)).clicked() {
+                clicked = Some(figure.kind);
+            }
+        }
+    });
     clicked
 }
 
@@ -401,6 +447,7 @@ pub fn api_line(ui: &mut egui::Ui, view: &ApiCard) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::cost_note;
     use crate::ui::theme::contrast_ratio;
 
     fn report() -> Report {
@@ -412,12 +459,21 @@ mod tests {
     }
 
     fn estimate(deducted: bool) -> BalanceCard {
-        BalanceCard::Estimate { value: "$65.03".into(), deducted, details: vec![], note: None }
+        let share = deducted.then(|| (87, "$75.00".to_string()));
+        BalanceCard::Estimate { value: "$65.03".into(), deducted, details: vec![], note: None, share }
+    }
+
+    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    fn cards(balance: &BalanceCard, issue: bool) -> Vec<Figure> {
+        figures(&report(), balance, issue, day(2026, 12, 23))
     }
 
     #[test]
     fn three_cards_in_spec_order() {
-        let f = figures(&report(), &estimate(true), false);
+        let f = cards(&estimate(true), false);
         let kinds: Vec<_> = f.iter().map(|x| x.kind).collect();
         assert_eq!(kinds, [DetailKind::Today, DetailKind::Month, DetailKind::Balance]);
         assert_eq!(f[0].value, "$25.97");
@@ -426,31 +482,58 @@ mod tests {
     }
 
     #[test]
-    fn local_figures_keep_the_estimate_note_and_unpriced_hint() {
-        let f = figures(&report(), &estimate(true), false);
-        assert!(f[0].lines.iter().any(|(t, _)| *t == cost_note()));
+    fn tiles_keep_the_unpriced_hint_and_no_longer_repeat_the_cost_note() {
+        let f = cards(&estimate(true), false);
+        assert!(f.iter().all(|x| x.lines.iter().all(|(t, _)| *t != cost_note())));
         assert!(!f[0].lines.iter().any(|(_, warn)| *warn), "today had every request priced");
         assert!(f[1].lines.iter().any(|(t, warn)| *warn && t == "2 Anfragen nicht bewertet"));
     }
 
     #[test]
-    fn balance_states_stay_visible_on_the_card() {
-        let none = figures(&report(), &BalanceCard::NoBaseline, false);
-        assert_eq!(none[2].value, "–");
-        assert!(none[2].lines[0].0.contains("Noch kein Startwert"));
-        let no_deduction = figures(&report(), &estimate(false), true);
-        assert_eq!(no_deduction[2].lines, [("geschätzt · ohne Kostenabzug".to_string(), true)]);
-        let hint = figures(&report(), &estimate(true), true);
-        assert_eq!(hint[2].lines, [("geschätzt · siehe Details".to_string(), true)]);
-        assert_eq!(figures(&report(), &estimate(true), false)[2].lines, [("geschätzt".to_string(), false)]);
+    fn today_has_seven_bars_month_has_day_of_month() {
+        let f = cards(&estimate(true), false);
+        assert_eq!((f[0].spark.len(), f[1].spark.len(), f[2].spark.len()), (7, 23, 0));
+        assert!(f[0].spark[6].is_today && f[1].spark[22].is_today);
+        let first = figures(&report(), &estimate(true), false, day(2026, 12, 1));
+        assert_eq!(first[1].spark.len(), 1);
     }
 
     #[test]
-    fn cards_wrap_to_two_per_row_unless_the_window_is_wide() {
-        assert_eq!(columns_for(396.0), 2, "420 px window");
-        assert_eq!(columns_for(456.0), 2, "480 px window");
-        assert_eq!(columns_for(599.0), 2);
-        assert_eq!(columns_for(600.0), 4);
+    fn balance_states_stay_visible_on_the_card() {
+        let none = cards(&BalanceCard::NoBaseline, false);
+        assert_eq!(none[2].value, "–");
+        assert!(none[2].lines[0].0.contains("Noch kein Startwert"));
+        let no_deduction = cards(&estimate(false), true);
+        assert_eq!(no_deduction[2].lines, [("geschätzt · ohne Kostenabzug".to_string(), true)]);
+        let hint = cards(&estimate(true), true);
+        assert_eq!(hint[2].lines, [("geschätzt · siehe Details".to_string(), true)]);
+        let plain = cards(&estimate(true), false);
+        assert_eq!(plain[2].lines, [("von $75.00".to_string(), false)]);
+        assert_eq!(plain[2].share, Some(87));
+        assert_eq!(no_deduction[2].share, None);
+    }
+
+    #[test]
+    fn value_shrinks_only_when_too_wide() {
+        assert_eq!(fitted_size(80.0, 100.0), 24.0);
+        assert_eq!(fitted_size(120.0, 100.0), 20.0);
+        assert_eq!(fitted_size(0.0, 100.0), 24.0);
+    }
+
+    #[test]
+    fn large_amount_fits_a_tile_at_420px() {
+        // 420 px window: 396 px content, three tiles with two 8 px gaps, minus margins and stroke.
+        let inner = tile_inner_width(tile_width(396.0, 8.0));
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let width = |size: f32| {
+                let font = egui::FontId::proportional(size);
+                ui.painter().layout_no_wrap("$12,345.67".to_string(), font, TEXT).size().x
+            };
+            assert!(width(fitted_size(width(24.0), inner)) <= inner);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
