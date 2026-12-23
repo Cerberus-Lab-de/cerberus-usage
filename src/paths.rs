@@ -63,7 +63,7 @@ impl fmt::Display for PathError {
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
 /// An environment value that is set, non-empty and absolute; anything else is treated as missing.
-fn abs_env(env: Env, name: &str) -> Option<PathBuf> {
+pub(crate) fn abs_env(env: Env, name: &str) -> Option<PathBuf> {
     env(name).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
