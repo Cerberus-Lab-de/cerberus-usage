@@ -59,7 +59,8 @@ Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:Add
 [Files]
 ; The app, the status line bridge and the license texts. The signing tool (sign-release.exe) is never shipped.
 Source: "{#ExeDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
-; A running Claude Code session can hold the bridge for a moment: then it is replaced after a restart.
+; A running Claude Code session can hold the bridge for a moment. CloseApplications covers that;
+; restartreplace only takes effect in an elevated setup, which this per-user install normally is not.
 Source: "{#ExeDir}\cerberus-usage-statusline.exe"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
