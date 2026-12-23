@@ -1,6 +1,6 @@
 # Cerberus Usage
 
-A small Windows tray app. It launches Obsidian with either your Claude Max subscription or an API key, and shows what Claude costs. The display makes it clear who is paying right now.
+A small Windows tray app. It launches Obsidian with your Claude Max subscription, an API key or a local FreeLLM API, and shows your Max limits and what Claude costs. The display makes it clear who is paying right now.
 
 ![Cerberus Usage](docs/screenshot.png)
 
@@ -10,12 +10,14 @@ Windows 10/11 x86-64 only, MIT licensed, no telemetry. The interface comes in En
 
 ## What it does
 
-- **Launches Obsidian** in Max mode (without `ANTHROPIC_API_KEY`) or in API key mode. The key is passed to the Obsidian process only and is never set permanently. Both modes also remove `ANTHROPIC_AUTH_TOKEN` for the Obsidian process, because it would otherwise override any other login. If `ANTHROPIC_BASE_URL` or `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY` is set, it stays unchanged, but the window warns and names the variable (never its value). The "Max" or "API key" display only holds as long as no other login is configured inside Claude itself (`apiKeyHelper`, the `env` block in Claude's settings); the app cannot see that.
+- **Launches Obsidian** in Max mode (without `ANTHROPIC_API_KEY`) or in API key mode. The key is passed to the Obsidian process only and is never set permanently. Both of these modes also remove `ANTHROPIC_AUTH_TOKEN` for the Obsidian process, because it would otherwise override any other login. In these two modes, if `ANTHROPIC_BASE_URL` or `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY` is set, it stays unchanged, but the window warns and names the variable (never its value). The "Max" or "API key" display only holds as long as no other login is configured inside Claude itself (`apiKeyHelper`, the `env` block in Claude's settings); the app cannot see that.
+- **FreeLLM mode** starts Obsidian against a FreeLLM API running on your own PC (local addresses only), with its own key; see [Privacy](#privacy-what-the-app-reads-and-sends).
+- **Max limit bars** for the 5-hour session and the week, fed by Claude Code's status line and, if you switch it on, by a request to Anthropic (which also lists weekly limits per model in the details).
 - **Checks whether Obsidian is running.** If the check fails (for example, `tasklist` is blocked), the app neither closes nor starts anything, and says so.
 - **Locally estimated costs** from Claude's logs under `%USERPROFILE%\.claude\projects` (today, this month, last 5 hours, by project and model). Only metadata is read, never content. This is a calculation at list price, not Anthropic's invoice.
 - **API costs according to Anthropic** through the cost API, if an admin key is stored.
 - **Estimated balance:** the starting value from the Console, plus top-ups, minus API costs since the starting value.
-- **Alerts** for the monthly budget, low balance and a Max pause: as a banner in the window and as a colored dot on the tray icon.
+- **Alerts** for the monthly budget, low balance and a Max pause: as a banner in the window and as a colored dot on the tray icon. A banner also appears when the weekly Max limit reaches 90 %.
 - **Updates:** see below.
 
 ## Install
@@ -25,7 +27,7 @@ Windows 10/11 x86-64 only, MIT licensed, no telemetry. The interface comes in En
 
 **SmartScreen:** the installer is not signed with a Windows certificate (that costs money and is a separate decision). Windows therefore shows "Windows protected your PC" on first run. Click **More info → Run anyway**. If you want to check what you are running, build the app from source (see below).
 
-**Uninstall:** Windows → Apps → Cerberus Usage. Every uninstall, also a silent one, first removes the app's status line entry from Claude's `settings.json` if there is one (see [Privacy](#privacy-what-the-app-reads-and-sends)). The uninstaller asks whether the data (the `config` folder next to the app with `settings.json`, which also holds your stored keys, and the scan state) and the `lang` folder should be removed too (including language files you added yourself). If you answer "Yes", it also deletes the data folder of version 1.1.0 and older (`%LOCALAPPDATA%\CerberusUsage`) and the old Credential Manager entries `cerberus-usage` that version 1.0.x may have left. If you answer "No" (and on a silent uninstall), the `config` folder, the keys and your own language files stay; the shipped language files (`de.json`, `en.json`) go with the app. The developer's release signing key (see below) is never touched.
+**Uninstall:** Windows → Apps → Cerberus Usage. Every uninstall, also a silent one, first removes the status line entry that points to this install from Claude's `settings.json`, if there is one (see [Privacy](#privacy-what-the-app-reads-and-sends)). The uninstaller asks whether the data (the `config` folder next to the app with `settings.json`, which also holds your stored keys, and the scan state) and the `lang` folder should be removed too (including language files you added yourself). If you answer "Yes", it also deletes the data folder of version 1.1.0 and older (`%LOCALAPPDATA%\CerberusUsage`) and the old Credential Manager entries `cerberus-usage` that version 1.0.x may have left. If you answer "No" (and on a silent uninstall), the `config` folder, the keys and your own language files stay; the shipped language files (`de.json`, `en.json`) go with the app. The developer's release signing key (see below) is never touched.
 
 ## Updates and signature
 
@@ -37,7 +39,7 @@ The "Check for updates" switch in the settings drawer turns off automatic checks
 
 ## Privacy: what the app reads and sends
 
-- **Reads locally:** Claude's logs under `%USERPROFILE%\.claude\projects` (or `%CLAUDE_CONFIG_DIR%\projects`), and **only metadata** such as time, model and token counts, never conversation content.
+- **Reads locally:** Claude's logs under `%USERPROFILE%\.claude\projects` (or `%CLAUDE_CONFIG_DIR%\projects`), and **only metadata** such as time, model and token counts, never conversation content. Claude's `settings.json` is read when the settings drawer opens (and when you set up or remove the status line, or uninstall), to see whether there is a status line. Someone else's status line command is shown on screen there; it is not stored or sent.
 - **Sends to Anthropic** (`api.anthropic.com`) only in two cases: the cost API query, if you have stored an **admin key**, and the Max limits request, if you switched it on (next point). Without an admin key and with that switch off, nothing goes to Anthropic. The normal API key goes only to the Obsidian process you start, not into the app's own requests.
 - **GitHub** (`api.github.com`, `github.com` and the release download servers) is contacted **only for the update check** and the update download. Automatic checks run only while "Check for updates" is on. "Check now" and "Update now" also go out when the switch is off, because you trigger them yourself. Every request reveals your IP address and the app version to GitHub (in the user agent `cerberus-usage/<version>`); it contains nothing else.
 - **Max limits from Anthropic** (off by default, switch "Ask Anthropic for the Max limits"): when switched on, the app reads the login token Claude Code stored in `.credentials.json` and sends it only to `https://api.anthropic.com/api/oauth/usage`, a network destination used only while the switch is on. It asks about every five minutes, less often when Anthropic throttles. As with any request, Anthropic sees your IP address, and the user agent carries the app version. The token is held in memory only for the request (copies made by the JSON parser and the HTTP library are not wiped). Only percentages, times, warning levels and model names are stored, in `limits-api.json`. The app never renews the token and never writes `.credentials.json`. The endpoint is not officially documented and may stop working.
@@ -81,7 +83,7 @@ A file with encrypted keys from another PC or user cannot be decrypted. The app 
 
 In the `config` folder **next to the app**, by default `%LOCALAPPDATA%\Programs\CerberusUsage\config\`:
 
-- `settings.json`: starting value, top-ups, monthly budget, alert threshold (amounts in nano-USD), update switch, the chosen language, the folder paths, and the API key and admin key (encrypted unless you turned on plain text)
+- `settings.json`: starting value, top-ups, monthly budget, alert threshold (amounts in nano-USD), update switch, the switch for the Max limits request, which weekly limit banner you closed, the chosen language, the folder paths, the FreeLLM address and vault choices, and the API, admin and FreeLLM keys (encrypted unless you turned on plain text)
 - `scan_state.json`: read position in Claude's logs and the usage data read so far. If the file cannot be read, it is moved aside as `scan_state.json.bad` and the window says so once.
 - `limits-statusline.json`: Max limits as last reported by Claude Code's status line (percentages and times)
 - `limits-api.json`: Max limits from the last successful request to Anthropic (percentages, times, warning levels, model names)

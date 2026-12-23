@@ -10,7 +10,7 @@ use eframe::egui::text::{LayoutJob, TextWrapping};
 use super::chart::day_chart;
 use super::theme::palette::{AMBER, BG, CYAN, CYAN_DARK, LINE, MUTED, PANEL, PANEL2, TEXT};
 use super::cost_cell_text;
-use super::limit_bars::{big_limit_bar, card_bars};
+use super::limit_bars::{big_limit_bar, card_bars, has_bars};
 use crate::analytics::ApiError;
 use crate::cards::{BalanceCard, api_error_text};
 use crate::format::{
@@ -387,8 +387,11 @@ fn limit_block(ui: &mut egui::Ui, data: &DetailData) {
     let now = chrono::Utc::now().timestamp();
     let has_data = |v: &&LimitsView| v.session.is_some() || v.week.is_some() || !v.scoped.is_empty();
     if let Some(view) = data.limits.filter(has_data) {
-        for bar in card_bars(Some(view), data.report.pause.as_ref(), now) {
-            big_limit_bar(ui, &bar);
+        // With only per-model windows the two bars would be empty; their lines say it all.
+        if has_bars(view) {
+            for bar in card_bars(Some(view), data.report.pause.as_ref(), now) {
+                big_limit_bar(ui, &bar);
+            }
         }
         for line in scoped_lines(view, now) {
             ui.label(line);

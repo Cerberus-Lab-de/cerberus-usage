@@ -10,7 +10,7 @@
 //! from each into the [`LimitsView`] the UI renders.
 
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -139,9 +139,9 @@ pub const STALE_AFTER_S: i64 = 15 * 60;
 /// anonymized sample this module's fixtures are built from:
 /// - a flat shape: top-level `five_hour` / `seven_day` objects, each
 ///   `{"utilization": <number>, "resets_at": <RFC3339 string>}`;
-/// - a `limits` array of `{"type": "session" | "weekly_all" | "weekly_scoped",
-///   "utilization": .., "resets_at": .., "severity": "normal" | "warning" |
-///   "critical"}`, where a `weekly_scoped` entry additionally carries
+/// - a `limits` array of `{"kind": "session" | "weekly_all" | "weekly_scoped",
+///   "percent": <0..=100>, "resets_at": .., "severity": "normal" | "warning"}`,
+///   where a `weekly_scoped` entry additionally carries
 ///   `"scope": {"model": {"display_name": ".."}}`.
 ///
 /// `limits[]` is read first; the flat shape only fills bars still missing
@@ -160,7 +160,7 @@ pub fn parse_usage_response(body: &str, now: i64) -> Result<LimitSnapshot, Forma
 
     if let Some(Value::Array(items)) = value.get("limits") {
         for item in items {
-            let Some(kind) = item.get("type").and_then(Value::as_str) else {
+            let Some(kind) = item.get("kind").and_then(Value::as_str) else {
                 continue;
             };
             match kind {
@@ -248,7 +248,11 @@ pub fn parse_iso8601(s: &str) -> Option<i64> {
 /// 1. **Newer `updated_at` wins.** Each candidate's `updated_at` is clamped to
 ///    `min(updated_at, now)` first (so a clock-skewed future timestamp never
 ///    wins just by being larger, and never produces a negative age); the
-///    window with the larger clamped value is kept. A tie keeps `a`.
+///    window with the larger clamped value is kept. A tie keeps `a`. Exception:
+///    a status line session may re-report old numbers with a new time, so when
+///    both windows have the same [`window_key`] and the older one is not stale,
+///    the higher percent is shown (with that window's source and time), and a
+///    `Warning` of either one stays.
 /// 2. **Reset-in-the-past rule.** If the winning window's `resets_at <= now`,
 ///    the shown percent becomes `0.0` and `reset_passed` is set: the old
 ///    window is gone and no fresh data for the new one has arrived yet.
@@ -347,15 +351,27 @@ const FILE_CHECK_S: i64 = 15;
 struct SourceState {
     snapshot: Option<LimitSnapshot>,
     mtime: Option<SystemTime>,
+    /// The mtime and time of the last read that gave nothing.
+    failed: Option<(SystemTime, Instant)>,
 }
 
 impl SourceState {
     /// Reads the file again when it changed. A file that cannot be read keeps the snapshot; a
-    /// removed one takes it along (a snapshot that never came from a file stays).
-    fn reload(&mut self, path: &Path, read: impl FnOnce() -> Option<LimitSnapshot>) -> bool {
+    /// removed one takes it along (a snapshot that never came from a file stays). This runs on
+    /// every frame and a read may sleep between retries, so a failed one is repeated only after
+    /// [`FILE_CHECK_S`] or once the file changed.
+    fn reload(&mut self, path: &Path, at: Instant, read: impl FnOnce() -> Option<LimitSnapshot>) -> bool {
         match std::fs::metadata(path).and_then(|m| m.modified()) {
             Ok(mtime) if self.mtime != Some(mtime) => {
-                let Some(snapshot) = read() else { return false };
+                let wait = Duration::from_secs(FILE_CHECK_S.unsigned_abs());
+                if self.failed.is_some_and(|(m, since)| m == mtime && at.saturating_duration_since(since) < wait) {
+                    return false;
+                }
+                let Some(snapshot) = read() else {
+                    self.failed = Some((mtime, at));
+                    return false;
+                };
+                self.failed = None;
                 self.snapshot = Some(snapshot);
                 self.mtime = Some(mtime);
                 true
@@ -393,8 +409,9 @@ impl LimitsState {
 
     /// Reads the files in `dir` again where their modification time changed.
     pub fn reload_if_changed(&mut self, dir: &Path) -> bool {
-        let a = self.a.reload(&dir.join(STATUSLINE_FILE), || read_statusline_file(dir));
-        let b = self.api_on && self.b.reload(&dir.join(API_FILE), || load_snapshot(dir));
+        let at = Instant::now();
+        let a = self.a.reload(&dir.join(STATUSLINE_FILE), at, || read_statusline_file(dir));
+        let b = self.api_on && self.b.reload(&dir.join(API_FILE), at, || load_snapshot(dir));
         a || b
     }
 
@@ -575,10 +592,10 @@ fn resets_at_from(v: &Value) -> Option<i64> {
     parse_iso8601(v.as_str()?)
 }
 
-/// Builds a window from a `limits[]` entry: `utilization`, `resets_at` and an
+/// Builds a window from a `limits[]` entry: `percent`, `resets_at` and an
 /// optional `severity` (`"warning"`/`"critical"` -> `Warning`, else `Normal`).
 fn window_from_entry(item: &Value, now: i64) -> Option<LimitWindow> {
-    let percent = number_as_percent(item.get("utilization")?)?;
+    let percent = number_as_percent(item.get("percent")?)?;
     let resets_at = resets_at_from(item.get("resets_at")?)?;
     let severity = match item.get("severity").and_then(Value::as_str) {
         Some("warning") | Some("critical") => LimitSeverity::Warning,
@@ -612,6 +629,28 @@ fn raw_window_from_value(v: Option<&Value>) -> Option<RawWindow> {
     Some(RawWindow { percent, resets_at })
 }
 
+/// Rule 1 of [`merge`] for one bar that both sources know.
+fn pick_window(
+    a: (LimitWindow, LimitSource),
+    b: (LimitWindow, LimitSource),
+    now: i64,
+) -> (LimitWindow, LimitSource) {
+    let seen = |w: &LimitWindow| w.updated_at.min(now);
+    let (mut newer, older) = if seen(&b.0) > seen(&a.0) { (b, a) } else { (a, b) };
+    let same_window = window_key(newer.0.resets_at) == window_key(older.0.resets_at);
+    if !same_window || now.saturating_sub(seen(&older.0)) > STALE_AFTER_S {
+        return newer;
+    }
+    let warning = [newer.0.severity, older.0.severity].contains(&LimitSeverity::Warning);
+    if older.0.percent > newer.0.percent {
+        newer = older;
+    }
+    if warning {
+        newer.0.severity = LimitSeverity::Warning;
+    }
+    newer
+}
+
 /// Resolves one bar (session or week) from up to one window per source, then
 /// applies the reset, stale and pause rules. See [`merge`] for the exact
 /// order; this is its per-bar core.
@@ -626,17 +665,9 @@ fn merge_bar(
     paused: bool,
 ) -> Option<BarView> {
     let winner = match (a, b) {
-        (Some(aw), Some(bw)) => {
-            let a_upd = aw.updated_at.min(now);
-            let b_upd = bw.updated_at.min(now);
-            if b_upd > a_upd {
-                Some((bw, b_source))
-            } else {
-                Some((aw, a_source))
-            }
-        }
-        (Some(aw), None) => Some((aw, a_source)),
-        (None, Some(bw)) => Some((bw, b_source)),
+        (Some(aw), Some(bw)) => Some(pick_window((*aw, a_source), (*bw, b_source), now)),
+        (Some(aw), None) => Some((*aw, a_source)),
+        (None, Some(bw)) => Some((*bw, b_source)),
         (None, None) => None,
     };
 
@@ -806,6 +837,23 @@ mod tests {
         assert_eq!(parse_usage_response(&body, 1_700_000_000), Err(FormatUnknown));
     }
 
+    #[test]
+    fn the_list_is_read_before_the_flat_objects() {
+        let body = serde_json::json!({
+            "five_hour": {"utilization": 1, "resets_at": "2026-11-08T11:10:00Z"},
+            "seven_day": {"utilization": 2, "resets_at": "2026-11-09T16:00:00Z"},
+            "limits": [
+                {"kind": "session", "percent": 41, "severity": "normal", "resets_at": "2026-11-08T11:10:00Z"},
+                {"kind": "weekly_all", "percent": 42, "severity": "warning", "resets_at": "2026-11-09T16:00:00Z"}
+            ]
+        })
+        .to_string();
+        let snap = parse_usage_response(&body, 1_700_000_000).unwrap();
+        assert_eq!(snap.session.unwrap().percent, 41.0);
+        assert_eq!(snap.week.unwrap().percent, 42.0);
+        assert_eq!(snap.week.unwrap().severity, LimitSeverity::Warning);
+    }
+
     // --- parse_iso8601 -------------------------------------------------------
 
     #[test]
@@ -887,6 +935,54 @@ mod tests {
         let week = view.week.unwrap();
         assert_eq!(week.percent, 95.0);
         assert_eq!(week.source, LimitSource::Api);
+    }
+
+    /// The week bar from an API window two minutes old and a status line window stamped now.
+    fn merged_week(api: LimitWindow, line: LimitWindow, now: i64) -> BarView {
+        let a = snapshot(LimitSource::Statusline, None, Some(line));
+        let b = snapshot(LimitSource::Api, None, Some(api));
+        merge(Some(&a), Some(&b), now, None).week.unwrap()
+    }
+
+    #[test]
+    fn a_re_reported_old_number_does_not_hide_a_higher_one() {
+        let (now, reset) = (1_700_010_000, 1_700_100_000);
+        let api = window(92.0, reset, LimitSeverity::Normal, now - 120);
+        let line = window(70.0, reset - 1, LimitSeverity::Normal, now);
+        let week = merged_week(api, line, now);
+        assert_eq!((week.percent, week.source, week.updated_at), (92.0, LimitSource::Api, now - 120));
+        // The other way round: the higher value is in the status line.
+        let api = window(70.0, reset, LimitSeverity::Normal, now);
+        let line = window(92.0, reset, LimitSeverity::Normal, now - 120);
+        let week = merged_week(api, line, now);
+        assert_eq!((week.percent, week.source), (92.0, LimitSource::Statusline));
+    }
+
+    #[test]
+    fn a_warning_of_either_source_survives_the_same_window() {
+        let (now, reset) = (1_700_010_000, 1_700_100_000);
+        for (api_percent, line_percent) in [(50.0, 60.0), (60.0, 50.0), (60.0, 60.0)] {
+            let api = window(api_percent, reset, LimitSeverity::Warning, now - 120);
+            let line = window(line_percent, reset, LimitSeverity::Normal, now);
+            let week = merged_week(api, line, now);
+            assert_eq!(week.tone, BarTone::Amber, "{api_percent} {line_percent}");
+            assert_eq!(week.percent, 60.0);
+        }
+    }
+
+    #[test]
+    fn newer_wins_for_another_window_or_a_stale_loser() {
+        let (now, reset) = (1_700_010_000, 1_700_100_000);
+        let line = window(10.0, reset, LimitSeverity::Normal, now);
+        for (name, api) in [
+            ("another window", window(92.0, reset - 7 * 86_400, LimitSeverity::Warning, now - 120)),
+            ("stale", window(92.0, reset, LimitSeverity::Warning, now - STALE_AFTER_S - 1)),
+        ] {
+            let week = merged_week(api, line, now);
+            assert_eq!((week.percent, week.tone), (10.0, BarTone::Cyan), "{name}");
+        }
+        let edge = window(92.0, reset, LimitSeverity::Normal, now - STALE_AFTER_S);
+        assert_eq!(merged_week(edge, line, now).percent, 92.0);
     }
 
     #[test]
@@ -1334,6 +1430,29 @@ mod tests {
         assert!(!state.reload_if_changed(dir.path()));
         state.update(T, None);
         assert_eq!(session_percent(&state), Some(10.0));
+    }
+
+    #[test]
+    fn a_failed_read_is_repeated_only_after_the_check_interval_or_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(STATUSLINE_FILE);
+        std::fs::write(&file, "{ cut off").unwrap();
+        set_mtime(&file, 1000);
+        let (mut source, mut reads, start) = (SourceState::default(), 0, Instant::now());
+        let mut look = |source: &mut SourceState, after: u64| {
+            source.reload(&file, start + Duration::from_secs(after), || {
+                reads += 1;
+                None
+            });
+            reads
+        };
+        assert_eq!(look(&mut source, 0), 1);
+        assert_eq!(look(&mut source, 1), 1, "not on the next frame");
+        assert_eq!(look(&mut source, 14), 1);
+        assert_eq!(look(&mut source, 15), 2);
+        assert_eq!(look(&mut source, 16), 2);
+        set_mtime(&file, 2000);
+        assert_eq!(look(&mut source, 17), 3, "a changed file is read at once");
     }
 
     #[test]

@@ -128,7 +128,7 @@ pub fn limit_percent(bar: &BarView) -> Option<u8> {
 }
 
 /// The tray tooltip's limit part: `Sitzung 23 % · Woche 80 %`, with the time of the oldest stale
-/// value. `None` without any number.
+/// value (and its weekday when that is not today). `None` without any number.
 pub fn limits_tooltip(view: &LimitsView, now: i64) -> Option<String> {
     let session = view.session.filter(|b| limit_percent(b).is_some());
     let week = view.week.filter(|b| limit_percent(b).is_some());
@@ -146,8 +146,8 @@ pub fn limits_tooltip(view: &LimitsView, now: i64) -> Option<String> {
         .filter(|b| b.stale && !b.paused)
         .map(|b| b.updated_at.min(now))
         .min();
-    if let Some(at) = stale_since.and_then(local_time) {
-        let time = format_time_by(&at, "format.time_short", "%H:%M");
+    if let Some((at, today)) = stale_since.and_then(local_time).zip(local_time(now)) {
+        let time = when_text(at, today);
         let _ = write!(text, " · {}", tr_args("limits.stale_at", &[("time", &time)]));
     }
     Some(text)
@@ -208,6 +208,21 @@ pub fn outcome_message(mode: Mode, outcome: LaunchOutcome) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_time_from_another_day_names_the_day() {
+        use chrono::{DateTime, Utc};
+        let local = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap().with_timezone(&chrono::Local);
+        let (now, then) = (1_800_000_000, 1_800_000_000 - 2 * 86_400);
+        let mut week = bar(BarKind::Week, 40.0);
+        week.stale = true;
+        week.updated_at = then;
+        let view = LimitsView { session: None, week: Some(week), scoped: Vec::new(), week_banner_key: None };
+        let when = when_text(local(then), local(now));
+        assert_ne!(when, format_time_by(&local(then), "format.time_short", "%H:%M"));
+        let text = limits_tooltip(&view, now).unwrap();
+        assert!(text.ends_with(&tr_args("limits.stale_at", &[("time", &when)])), "{text}");
+    }
+
     #[test]
     fn reset_text_same_day_and_other_day() {
         use chrono::{FixedOffset, TimeZone as _};

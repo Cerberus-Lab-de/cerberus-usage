@@ -6,7 +6,7 @@ use eframe::egui::{
 
 use super::chart::sparkline;
 use super::details::figure_value;
-use super::limit_bars::{CardBar, limit_bar};
+use super::limit_bars::{CardBar, is_card_note, limit_bar};
 use super::theme::palette::*;
 use crate::analytics::ApiError;
 use crate::cards::{ApiCard, BalanceCard};
@@ -293,8 +293,7 @@ pub fn figures(report: &Report, balance: &BalanceCard, balance_issue: bool, toda
 
 /// The card explains missing data once, but not above a pause: that text already says what is wrong.
 fn shows_no_data_line(bars: &[CardBar; 2], pause_text: Option<&str>) -> bool {
-    let no_data = tr("limits.no_data");
-    pause_text.is_none() && bars.iter().all(|b| b.text == no_data)
+    pause_text.is_none() && bars.iter().all(|b| b.text == bars[0].text && is_card_note(&b.text))
 }
 
 /// The Max limits as two bars across the window; a click opens the Max details.
@@ -311,7 +310,7 @@ pub fn limits_card(ui: &mut egui::Ui, bars: &[CardBar; 2], pause_text: Option<&s
             limit_bar(ui, bar);
         }
         if shows_no_data_line(bars, pause_text) {
-            wrapped(ui, RichText::new(tr("limits.no_data")).small().color(MUTED));
+            wrapped(ui, RichText::new(&bars[0].text).small().color(MUTED));
         }
         if let Some(text) = pause_text {
             wrapped(ui, RichText::new(text).small().color(AMBER));

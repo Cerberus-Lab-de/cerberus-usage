@@ -179,6 +179,27 @@ impl StatusLinePaths {
     }
 }
 
+/// What the status line part of the drawer shows, read when the drawer opens and after a click.
+#[derive(Debug, Clone)]
+pub struct StatusLineView {
+    paths: StatusLinePaths,
+    pub(super) state: StatusLineState,
+    /// Our entry with an old command.
+    outdated: bool,
+    /// The command to add by hand; `None` when it would not work.
+    call: Option<String>,
+}
+
+impl StatusLineView {
+    fn read(paths: StatusLinePaths) -> Self {
+        let state = paths.inspect();
+        let outdated = state == StatusLineState::Ours
+            && statusline_setup::is_outdated(&paths.settings, &paths.bridge, &paths.data_dir);
+        let call = statusline_setup::manual_call(&paths.bridge, &paths.data_dir);
+        Self { paths, state, outdated, call }
+    }
+}
+
 /// Claude's `settings.json`, the bridge beside the running exe and the app's data folder. `None`
 /// when Claude's folder or the exe path is unknown.
 fn status_line_paths(env: paths::Env, exe: Option<&Path>, data_dir: PathBuf) -> Option<StatusLinePaths> {
@@ -205,8 +226,11 @@ fn status_line_buttons(state: &StatusLineState) -> StatusLineButtons {
 
 /// The explanation for someone else's entry. An entry that runs a bridge exe other than the one
 /// beside this app is left over from another app folder; a command that names this app's bridge
-/// (the user's own combination) is not.
+/// (the user's own combination) is not. An entry without any command text is neither.
 fn foreign_hint_key(command: &str, bridge: &Path) -> &'static str {
+    if command.trim().is_empty() {
+        return "limits.drawer.sl_empty";
+    }
     let command = command.replace('\\', "/").to_lowercase();
     let current = bridge.to_string_lossy().replace('\\', "/").to_lowercase();
     if command.contains(BRIDGE_EXE) && !command.contains(&current) {
@@ -475,10 +499,7 @@ impl CerberusApp {
     /// Reads Claude's `settings.json` again. Only when the drawer opens and after a click, never per
     /// frame.
     fn reload_status_line(&mut self) {
-        self.drawer_status_line = real_status_line_paths().map(|p| {
-            let state = p.inspect();
-            (p, state)
-        });
+        self.drawer_status_line = real_status_line_paths().map(StatusLineView::read);
     }
 
     fn switch_limits_api(&mut self, ctx: &egui::Context, on: bool) {
@@ -512,19 +533,27 @@ impl CerberusApp {
 
         ui.add_space(6.0);
         hint(ui, &tr("limits.drawer.sl_explain"));
-        let Some((paths, state)) = found else { return };
+        let Some(StatusLineView { paths, state, outdated, call }) = found else { return };
         match &state {
             StatusLineState::Foreign { command } => {
                 let key = foreign_hint_key(command, &paths.bridge);
+                let by_hand = key == "limits.drawer.sl_foreign";
+                let mono = |text: &str, color| {
+                    egui::Label::new(RichText::new(text).monospace().size(11.0).color(color)).selectable(true)
+                };
                 warn(ui, &tr(key));
-                if !command.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(command).monospace().size(11.0).color(MUTED)).selectable(true));
+                if !command.trim().is_empty() {
+                    if by_hand {
+                        hint(ui, &tr("limits.drawer.sl_yours"));
+                    }
+                    ui.add(mono(command, MUTED));
                 }
-                if key == "limits.drawer.sl_foreign" {
-                    let call = statusline_setup::command_line(&paths.bridge, &paths.data_dir);
-                    ui.add(egui::Label::new(RichText::new(call).monospace().size(11.0).color(TEXT)).selectable(true));
+                if let Some(call) = call.filter(|_| by_hand) {
+                    hint(ui, &tr("limits.drawer.sl_call"));
+                    ui.add(mono(&call, TEXT));
                 }
             }
+            StatusLineState::Ours if outdated => warn(ui, &tr("limits.drawer.sl_outdated")),
             StatusLineState::Unreadable => warn(ui, &tr("limits.drawer.sl_unreadable")),
             _ => {}
         }
@@ -1335,9 +1364,39 @@ mod tests {
             assert_eq!(foreign_hint_key(old, bridge), "limits.drawer.sl_other_folder", "{old}");
         }
         // Someone else's line, and the user's own wrapper around the current bridge.
-        for other in ["~/.claude/line.sh", "", r#"wrap "C:/New/cerberus-usage-statusline.exe""#] {
+        for other in ["~/.claude/line.sh", r#"wrap "C:/New/cerberus-usage-statusline.exe""#] {
             assert_eq!(foreign_hint_key(other, bridge), "limits.drawer.sl_foreign", "{other}");
         }
+    }
+
+    #[test]
+    fn an_empty_entry_is_not_called_another_status_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = sl_paths(dir.path());
+        std::fs::create_dir_all(paths.settings.parent().unwrap()).unwrap();
+        for text in [r#"{"statusLine":null}"#, r#"{"statusLine":{}}"#] {
+            std::fs::write(&paths.settings, text).unwrap();
+            let view = StatusLineView::read(paths.clone());
+            let StatusLineState::Foreign { command } = &view.state else { panic!("{text}: {:?}", view.state) };
+            assert_eq!(foreign_hint_key(command, &paths.bridge), "limits.drawer.sl_empty", "{text}");
+        }
+    }
+
+    #[test]
+    fn the_view_flags_an_old_command_and_offers_the_call_only_with_a_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = sl_paths(dir.path());
+        std::fs::create_dir_all(paths.settings.parent().unwrap()).unwrap();
+        assert_eq!(StatusLineView::read(paths.clone()).call, None, "bridge exe missing");
+
+        std::fs::write(&paths.bridge, b"exe").unwrap();
+        setup_click(&paths, 1);
+        let view = StatusLineView::read(paths.clone());
+        assert!(!view.outdated && view.call.is_some());
+
+        let moved = StatusLinePaths { data_dir: dir.path().join("other"), ..paths };
+        let view = StatusLineView::read(moved);
+        assert_eq!((view.state, view.outdated), (StatusLineState::Ours, true));
     }
 
     #[test]
@@ -1443,7 +1502,7 @@ mod tests {
 
     #[test]
     fn drawer_texts_exist_in_both_languages() {
-        const KEYS: [&str; 24] = [
+        const KEYS: [&str; 28] = [
             "drawer.section.max_limits",
             "limits.drawer.api_switch",
             "limits.drawer.api_explain",
@@ -1454,6 +1513,10 @@ mod tests {
             "limits.drawer.sl_remove",
             "limits.drawer.sl_foreign",
             "limits.drawer.sl_other_folder",
+            "limits.drawer.sl_empty",
+            "limits.drawer.sl_outdated",
+            "limits.drawer.sl_yours",
+            "limits.drawer.sl_call",
             "limits.drawer.sl_unreadable",
             "limits.drawer.sl_done",
             "limits.drawer.sl_already",

@@ -3,7 +3,7 @@
 use eframe::egui::{self, CornerRadius, FontFamily, FontId, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 
 use super::theme::{BOLD, palette::{AMBER, CYAN, LINE, MUTED, PANEL2, TEXT}};
-use crate::format::{format_time_by, limit_percent, local_time as local, reset_text};
+use crate::format::{limit_percent, local_time as local, reset_text, when_text};
 use crate::i18n::{tr, tr_args};
 use crate::limits::{BarKind, BarTone, LimitsView};
 use crate::report::Pause;
@@ -35,6 +35,16 @@ fn until_text(resets_at: Option<i64>, now: i64) -> String {
     }
 }
 
+/// Whether there is a session or week window to draw a bar for.
+pub(super) fn has_bars(view: &LimitsView) -> bool {
+    view.session.is_some() || view.week.is_some()
+}
+
+/// A bar text that is about both bars: the card says it once, below them.
+pub(super) fn is_card_note(text: &str) -> bool {
+    text == tr("limits.no_data") || text == tr("limits.only_scoped")
+}
+
 fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now: i64) -> CardBar {
     let label = tr(match kind {
         BarKind::Session => "limits.session",
@@ -55,7 +65,11 @@ fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now
                 tone: BarTone::Amber,
                 dim: false,
             },
-            None => CardBar { label, percent: None, text: tr("limits.no_data"), tone: BarTone::Cyan, dim: true },
+            None => {
+                let only_scoped = view.is_some_and(|v| !has_bars(v) && !v.scoped.is_empty());
+                let key = if only_scoped { "limits.only_scoped" } else { "limits.no_data" };
+                CardBar { label, percent: None, text: tr(key), tone: BarTone::Cyan, dim: true }
+            }
         };
     };
     // A pause wins over a passed reset: the merge keeps both flags on an old snapshot.
@@ -64,7 +78,8 @@ fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now
     let text = if new_window {
         tr("limits.new_window")
     } else if data.stale && !data.paused {
-        let time = local(data.updated_at).map(|t| format_time_by(&t, "format.time_short", "%H:%M")).unwrap_or_default();
+        let seen = local(data.updated_at).zip(local(now));
+        let time = seen.map(|(at, today)| when_text(at, today)).unwrap_or_default();
         tr_args("limits.stale_at", &[("time", &time)])
     } else {
         // The log knows when a pause ends; the snapshot's window may be an older one.
@@ -122,7 +137,7 @@ fn paint_bar(ui: &mut egui::Ui, bar: &CardBar, font: FontId, height: f32) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(&bar.label).color(TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if bar.text != tr("limits.no_data") {
+            if !is_card_note(&bar.text) {
                 ui.label(RichText::new(&bar.text).small().color(MUTED));
             }
             if let Some(percent) = bar.percent {
@@ -182,6 +197,25 @@ mod tests {
     }
 
     #[test]
+    fn only_model_windows_are_not_called_no_data() {
+        let scoped = vec![crate::limits::ScopedWindow {
+            model: "Fable".into(),
+            window: crate::limits::LimitWindow {
+                percent: 5.0,
+                resets_at: NOW + 3600,
+                severity: crate::limits::LimitSeverity::Normal,
+                updated_at: NOW,
+            },
+        }];
+        let view = LimitsView { session: None, week: None, scoped, week_banner_key: None };
+        assert!(!has_bars(&view));
+        for b in card_bars(Some(&view), None, NOW) {
+            assert_eq!(b.text, tr("limits.only_scoped"));
+            assert!(is_card_note(&b.text));
+        }
+    }
+
+    #[test]
     fn percent_is_rounded_and_clamped() {
         for (input, want) in [(22.6, Some(23)), (140.0, Some(100)), (-3.0, Some(0)), (f32::NAN, None)] {
             let [s, _] = card_bars(Some(&view(bar(BarKind::Session, input))), None, NOW);
@@ -196,6 +230,16 @@ mod tests {
         let [s, _] = card_bars(Some(&view(b)), None, NOW);
         assert!(s.dim);
         assert!(s.text.starts_with("Stand "), "{}", s.text);
+    }
+
+    #[test]
+    fn stale_bar_from_another_day_names_the_day() {
+        let mut b = bar(BarKind::Session, 40.0);
+        b.stale = true;
+        b.updated_at = NOW - 2 * 86_400;
+        let [s, _] = card_bars(Some(&view(b)), None, NOW);
+        let when = crate::format::when_text(local(b.updated_at).unwrap(), local(NOW).unwrap());
+        assert_eq!(s.text, tr_args("limits.stale_at", &[("time", &when)]));
     }
 
     #[test]

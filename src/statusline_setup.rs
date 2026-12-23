@@ -91,6 +91,23 @@ pub fn inspect(settings: &Path, bridge_exe: &Path) -> StatusLineState {
     }
 }
 
+/// Our entry, but not the command [`install`] would write now (slashes and case ignored), for
+/// example with the data folder of an older install.
+pub fn is_outdated(settings: &Path, bridge_exe: &Path, data_dir: &Path) -> bool {
+    let Ok(Some(doc)) = load(settings) else { return false };
+    let normal = |c: &str| c.trim().replace('\\', "/").to_lowercase();
+    doc.command().is_some_and(|c| {
+        is_ours(&c, bridge_exe) && normal(&c) != normal(&command_line(bridge_exe, data_dir))
+    })
+}
+
+/// The command to add to one's own status line script; `None` without the bridge exe or with a
+/// path that [`install`] would refuse.
+pub fn manual_call(bridge_exe: &Path, data_dir: &Path) -> Option<String> {
+    let usable = bridge_exe.is_file() && is_quotable(bridge_exe) && is_quotable(data_dir);
+    usable.then(|| command_line(bridge_exe, data_dir))
+}
+
 /// Adds our entry, only if there is none yet. `now` (Unix seconds) names the backup.
 pub fn install(settings: &Path, bridge_exe: &Path, data_dir: &Path, now: i64) -> Result<InstallOutcome, SetupError> {
     if !is_quotable(bridge_exe) || !is_quotable(data_dir) {
@@ -664,6 +681,34 @@ mod tests {
             let (_dir, path) = setup(text.as_bytes());
             assert_eq!(state(&path), StatusLineState::Ours, "{command}");
         }
+    }
+
+    #[test]
+    fn only_our_entry_with_another_command_is_outdated() {
+        let outdated = |command: &str| {
+            let text = serde_json::json!({ "statusLine": { "type": "command", "command": command } });
+            let (_dir, path) = setup(text.to_string().as_bytes());
+            is_outdated(&path, Path::new(BRIDGE), Path::new(DATA))
+        };
+        let current = command_line(Path::new(BRIDGE), Path::new(DATA));
+        assert!(!outdated(&current));
+        assert!(!outdated(&current.to_uppercase()));
+        assert!(!outdated(&current.replace('/', "\\")));
+        assert!(outdated(&current.replace("App/config", "Old/config")), "stale data folder");
+        assert!(outdated(r#""C:/Users/A B/App/cerberus-usage-statusline.exe""#), "no data folder");
+        assert!(!outdated("~/.claude/line.sh"), "someone else's entry");
+        let (_dir, path) = setup(b"{}");
+        assert!(!is_outdated(&path, Path::new(BRIDGE), Path::new(DATA)));
+    }
+
+    #[test]
+    fn manual_call_needs_the_bridge_and_safe_paths() {
+        let dir = tempdir().unwrap();
+        let (bridge, data) = (dir.path().join(BRIDGE_EXE), dir.path().join("config"));
+        assert_eq!(manual_call(&bridge, &data), None, "no bridge exe");
+        fs::write(&bridge, b"exe").unwrap();
+        assert_eq!(manual_call(&bridge, &data), Some(command_line(&bridge, &data)));
+        assert_eq!(manual_call(&bridge, &dir.path().join("a$b")), None, "unsafe path");
     }
 
     #[test]
