@@ -774,6 +774,9 @@ mod tests {
                 min: Duration::from_millis(1),
                 tick: Duration::from_millis(2),
             };
+            // Taken before the poller can start its first wait. Measuring from the first HTTP call
+            // would be wrong: the wait starts earlier, before the credentials are read.
+            let started = Instant::now();
             let handle = spawn_poller(
                 enabled.clone(),
                 path,
@@ -783,6 +786,11 @@ mod tests {
                 tx,
                 egui::Context::default(),
             );
+            // The silence only counts once the request has been made.
+            while http.calls.lock().unwrap().is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(5), "{status}: no first request");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(rx.recv_timeout(Duration::from_millis(60)).is_err(), "{status}: no event");
             assert!(!dir.path().join(API_FILE).exists(), "{status}: nothing saved");
             assert_eq!(http.calls.lock().unwrap().len(), 1);
@@ -790,7 +798,7 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).expect("an event once switched on again");
             let calls = http.calls.lock().unwrap().clone();
             let wait = if status == 429 { 200 } else { 100 };
-            assert!(calls[1] - calls[0] >= Duration::from_millis(wait), "{status}: the wait is kept");
+            assert!(calls[1] - started >= Duration::from_millis(wait), "{status}: the wait is kept");
             drop(rx);
             handle.join().unwrap();
         }
