@@ -3,11 +3,34 @@
 //! Only `127.0.0.1`, `localhost`, `[::1]` over http/https are accepted.
 //! The preflight is a plain TCP connect with a 1 s budget, writing nothing.
 
+use std::ffi::OsString;
 use std::net::{SocketAddr, ToSocketAddrs, TcpStream};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Default FreeLLMAPI URL.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:31415";
+
+/// Where to get FreeLLMAPI. Fixed on purpose: nothing from the settings decides what the browser opens.
+pub const WEBSITE: &str = "https://freellmapi.co";
+
+/// Whether the FreeLLMAPI desktop app seems to be on this PC: its program folder or its data
+/// folder exists. Only asked after the preflight failed, so a server running elsewhere never
+/// depends on this answer.
+pub fn installed(env: &dyn Fn(&str) -> Option<OsString>, is_dir: &dyn Fn(&Path) -> bool) -> bool {
+    let places: [(&str, &[&str]); 3] = [
+        ("LOCALAPPDATA", &["Programs", "freellmapi-desktop"]),
+        ("ProgramFiles", &["freellmapi-desktop"]),
+        ("APPDATA", &["FreeLLMAPI"]),
+    ];
+    places.iter().any(|(var, parts)| {
+        env(var).filter(|base| !base.is_empty()).is_some_and(|base| {
+            let mut path = PathBuf::from(base);
+            path.extend(parts.iter());
+            is_dir(&path)
+        })
+    })
+}
 
 /// URL scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +274,27 @@ mod tests {
         }
         let v6 = LocalUrl { scheme: Scheme::Http, host: "::1".into(), port: 31413 };
         assert_eq!(v6.to_base_url(), "http://[::1]:31413", "IPv6 literals are bracketed");
+    }
+
+    #[test]
+    fn installed_is_found_by_program_or_data_folder() {
+        use std::ffi::OsString;
+        use std::path::Path;
+        let env = |name: &str| match name {
+            "LOCALAPPDATA" => Some(OsString::from("L")),
+            "APPDATA" => Some(OsString::from("R")),
+            "ProgramFiles" => Some(OsString::from("P")),
+            _ => None,
+        };
+        for present in [
+            Path::new("L").join("Programs").join("freellmapi-desktop"),
+            Path::new("P").join("freellmapi-desktop"),
+            Path::new("R").join("FreeLLMAPI"),
+        ] {
+            assert!(installed(&env, &|p| p == present), "{}", present.display());
+        }
+        assert!(!installed(&env, &|_| false));
+        assert!(!installed(&|_| None, &|_| true), "no environment, nothing to look at");
     }
 
     #[test]

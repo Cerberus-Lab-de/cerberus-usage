@@ -200,8 +200,8 @@ pub fn outcome_message(mode: Mode, outcome: LaunchOutcome) -> Option<String> {
         LaunchOutcome::FreeLlmNotRunning => Some(tr("format.outcome.freellm_not_running")),
         LaunchOutcome::FreeLlmUrlInvalid => Some(tr("format.outcome.freellm_url_invalid")),
         LaunchOutcome::VaultBlocked => Some(tr("format.outcome.vault_blocked")),
-        // Both are handled by a dialog (`draw_confirm`), never a toast.
-        LaunchOutcome::NeedsCustomerConfirmation => None,
+        // Handled by a dialog (`draw_confirm`), never a toast (as is `NeedsConfirmation` above).
+        LaunchOutcome::NeedsCustomerConfirmation | LaunchOutcome::FreeLlmNotInstalled => None,
         LaunchOutcome::Closed => None,
     }
 }

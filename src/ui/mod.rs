@@ -90,13 +90,14 @@ pub struct Notice {
 }
 
 /// Which confirm dialog is open: the existing "Obsidian is running, close it?" one, the FreeLLM
-/// data-handling warning (shown once per run), or "this vault has customer data, really start?"
-/// (shown every time).
+/// data-handling warning (shown once per run), "this vault has customer data, really start?"
+/// (shown every time), or "FreeLLMAPI is not installed, open its website?".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
     Close,
     FreeLlmWarning,
     CustomerData,
+    FreeLlmInstall,
 }
 
 /// A confirm dialog waiting for the user's answer, and what to relaunch once it is given.
@@ -400,6 +401,9 @@ impl AppState {
             // vault is a per-launch decision, not a one-off app-run notice.
             LaunchOutcome::NeedsCustomerConfirmation => {
                 self.confirm = Some(PendingConfirm { mode, kind: ConfirmKind::CustomerData, customer_confirmed: false });
+            }
+            LaunchOutcome::FreeLlmNotInstalled => {
+                self.confirm = Some(PendingConfirm { mode, kind: ConfirmKind::FreeLlmInstall, customer_confirmed: false });
             }
             LaunchOutcome::Started => {
                 self.apply_started(mode, now);
@@ -1621,6 +1625,7 @@ impl CerberusApp {
             ConfirmKind::Close => ("confirm.close.title", "confirm.close.body", "confirm.close.yes"),
             ConfirmKind::FreeLlmWarning => ("freellm.warning.title", "freellm.warning.body", "freellm.warning.yes"),
             ConfirmKind::CustomerData => ("vault.confirm.title", "vault.confirm.body", "vault.confirm.yes"),
+            ConfirmKind::FreeLlmInstall => ("freellm.install.title", "freellm.install.body", "freellm.install.yes"),
         };
         let mut answer: Option<bool> = None;
         egui::Modal::new(egui::Id::unique("confirm-dialog")).show(ctx, |ui| {
@@ -1647,6 +1652,7 @@ impl CerberusApp {
                         self.start_launch(ctx, mode, false, false);
                     }
                     ConfirmKind::CustomerData => self.start_launch(ctx, mode, false, true),
+                    ConfirmKind::FreeLlmInstall => ctx.open_url(egui::OpenUrl::new_tab(crate::freellm::WEBSITE)),
                 }
             }
             Some(false) => self.state.confirm = None,
@@ -1791,6 +1797,25 @@ mod tests {
     }
 
     #[test]
+    fn apply_outcome_freellm_not_installed_offers_the_website() {
+        let now = Instant::now();
+        let mut s = AppState::new();
+        s.apply_outcome(Mode::FreeLlm, LaunchOutcome::FreeLlmNotInstalled, now);
+        assert_eq!(
+            s.confirm,
+            Some(PendingConfirm { mode: Mode::FreeLlm, kind: ConfirmKind::FreeLlmInstall, customer_confirmed: false })
+        );
+        assert!(s.notice.is_none(), "handled by a dialog, not a toast");
+        for lang in ["de", "en"] {
+            crate::i18n::with_language(lang, || {
+                for key in ["freellm.install.title", "freellm.install.body", "freellm.install.yes"] {
+                    assert_ne!(crate::i18n::tr(key), key, "{lang}: {key}");
+                }
+            });
+        }
+    }
+
+    #[test]
     fn apply_outcome_vault_blocked_sets_error_notice() {
         let now = Instant::now();
         let mut s = AppState::new();
@@ -1808,7 +1833,12 @@ mod tests {
         // that through the real `AppState.confirm` field for each kind in turn (not just a bare
         // bool fed into `esc_target`), so a future kind that *should* behave differently on Esc
         // would have to change this test, not just `esc_target`'s signature.
-        for kind in [ConfirmKind::Close, ConfirmKind::FreeLlmWarning, ConfirmKind::CustomerData] {
+        for kind in [
+            ConfirmKind::Close,
+            ConfirmKind::FreeLlmWarning,
+            ConfirmKind::CustomerData,
+            ConfirmKind::FreeLlmInstall,
+        ] {
             let mut s = AppState::new();
             s.confirm = Some(PendingConfirm { mode: Mode::FreeLlm, kind, customer_confirmed: false });
             assert_eq!(
@@ -2529,6 +2559,9 @@ mod tests {
         fn tcp_reachable(&self, _url: &crate::freellm::LocalUrl) -> bool {
             true
         }
+        fn freellm_installed(&self) -> bool {
+            true
+        }
     }
 
     #[test]
@@ -2612,6 +2645,9 @@ mod tests {
             fn tcp_reachable(&self, _url: &LocalUrl) -> bool {
                 true
             }
+            fn freellm_installed(&self) -> bool {
+                true
+            }
         }
         let closes = FakeClose { running: Cell::new(true) };
         let outcome = close_obsidian(&closes);
@@ -2634,6 +2670,9 @@ mod tests {
             }
             fn sleep(&self, _d: Duration) {}
             fn tcp_reachable(&self, _url: &LocalUrl) -> bool {
+                true
+            }
+            fn freellm_installed(&self) -> bool {
                 true
             }
         }

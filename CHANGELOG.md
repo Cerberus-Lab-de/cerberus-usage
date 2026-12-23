@@ -1,6 +1,10 @@
 # Changelog
 
-## [1.2.0] - unreleased
+## [1.2.1] - unreleased
+
+- Starting with FreeLLM when FreeLLMAPI is not installed now says so and offers to open its website (freellmapi.co) in your browser. Before, the app only reported that FreeLLMAPI was not running, or that no key was saved. A server that answers at the configured address is used as before, wherever it is installed.
+
+## [1.2.0] - 2026-12-23
 
 - Price list updated (2026-12-23): Claude Opus 5.6 and Claude Sonnet 5.6 are now priced. Before, their requests counted as "not priced".
 - Coming from 1.1.0 (1.1.1 was never published): on the first start, your data moves from `%LOCALAPPDATA%\CerberusUsage` into the `config` folder next to the app, and your keys are kept. Deleting the install folder now deletes your data too, so copy `config` first if you want to keep it. Details are under [1.1.1] in `CHANGELOG.md`.
