@@ -15,7 +15,7 @@
   - A usage request to Anthropic, off by default. It reads the login token from Claude's `.credentials.json` and sends it only to `api.anthropic.com/api/oauth/usage`. This endpoint is not officially documented and may stop working.
 - Claude's `settings.json` and `.credentials.json` are looked for in `CLAUDE_CONFIG_DIR` if it is set to an absolute path, otherwise in `%USERPROFILE%\.claude`.
 - New files in the data folder: `limits-statusline.json`, `limits-api.json` and `freellm-windows.json`. The installer now ships two programs. The privacy section of the README covers the new behaviour.
-- Going back to 1.1.x: remove the status line in the app first, because 1.1.x cannot remove that entry. 1.1.x ignores the new files, but drops the new settings (FreeLLM key and address, vault choices, limit switch) the next time it saves `settings.json`.
+- Going back to 1.1.0: remove the status line in the app first, because 1.1.0 cannot remove that entry. 1.1.0 looks in the old folder, so it starts without your settings and keys; updating to 1.2.0 again brings them back.
 
 ## [1.1.1] - 2026-11-06
 
