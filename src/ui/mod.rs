@@ -4,6 +4,7 @@ mod banners;
 mod chart;
 mod cockpit;
 pub(crate) mod details;
+mod limit_bars;
 mod drawer;
 pub mod theme;
 mod updates;
@@ -1468,8 +1469,17 @@ impl CerberusApp {
                     let balance_error = balance.filter(|b| b.cost_deducted).and_then(|b| b.error.as_ref());
                     let issue = balance_error.is_some()
                         || matches!(&balance_view, BalanceCard::Estimate { note: Some(_), .. });
+                    let now = chrono::Utc::now();
+                    // No limit source is wired up yet (Plan B Task 5): the bars show the pause only.
+                    let bars = limit_bars::card_bars(None, report.pause.as_ref(), now.timestamp());
+                    let pause = report.pause.as_ref().map(|p| {
+                        pause_text(p.until.with_timezone(&Local), Local::now(), &p.limit_type)
+                    });
+                    if cockpit::limits_card(ui, &bars, pause.as_deref(), self.detail == Some(DetailKind::Max)).clicked() {
+                        clicked = Some(DetailKind::Max);
+                    }
                     let figures = cockpit::figures(report, &balance_view, issue);
-                    clicked = cockpit::figure_cards(ui, &figures, self.detail);
+                    clicked = cockpit::figure_cards(ui, &figures, self.detail).or(clicked);
                     if let Some(kind) = self.detail_shown {
                         let data = DetailData { report, balance: &balance_view, balance_error };
                         let view = &mut self.detail_view;

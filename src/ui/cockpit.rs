@@ -5,6 +5,7 @@ use eframe::egui::{
 };
 
 use super::details::figure_value;
+use super::limit_bars::{CardBar, limit_bar};
 use super::theme::{BIG, palette::*};
 use crate::analytics::ApiError;
 use crate::cards::{ApiCard, BalanceCard};
@@ -183,8 +184,6 @@ pub struct Figure {
     pub kind: DetailKind,
     pub label: String,
     pub value: String,
-    /// The value in amber (a pause).
-    pub value_warn: bool,
     /// Lines under the value: text and whether it is a warning.
     pub lines: Vec<(String, bool)>,
 }
@@ -197,24 +196,14 @@ fn bucket_lines(b: &Bucket) -> Vec<(String, bool)> {
     lines
 }
 
-/// Lines of the 5-hour card: its own first line, plus the unpriced hint when a number is too low.
-fn last_5h_lines(b: &Bucket, first: String) -> Vec<(String, bool)> {
-    let mut lines = vec![(first, false)];
-    if let Some(text) = unpriced_text(b.unpriced_requests) {
-        lines.push((text, true));
-    }
-    lines
-}
-
-/// The four cards: Heute, Monat, Guthaben, Max (or the pause). `balance_issue`: the balance has a
-/// note or an error that the opened area explains.
+/// The three cost cards: Heute, Monat, Guthaben. `balance_issue`: the balance has a note or an
+/// error that the opened area explains.
 pub fn figures(report: &Report, balance: &BalanceCard, balance_issue: bool) -> Vec<Figure> {
     let balance_figure = match balance {
         BalanceCard::NoBaseline => Figure {
             kind: DetailKind::Balance,
             label: tr("cockpit.label.balance"),
             value: "–".to_string(),
-            value_warn: false,
             lines: vec![(tr("cockpit.balance.no_baseline"), false)],
         },
         BalanceCard::Estimate { value, deducted, .. } => {
@@ -225,52 +214,48 @@ pub fn figures(report: &Report, balance: &BalanceCard, balance_issue: bool) -> V
                 (true, false) => ("cockpit.balance.estimated", false),
             };
             let lines = vec![(tr(line.0), line.1)];
-            Figure {
-                kind: DetailKind::Balance,
-                label: tr("cockpit.label.balance"),
-                value: value.clone(),
-                value_warn: false,
-                lines,
-            }
+            Figure { kind: DetailKind::Balance, label: tr("cockpit.label.balance"), value: value.clone(), lines }
         }
-    };
-    let max_figure = match &report.pause {
-        Some(_) => Figure {
-            kind: DetailKind::Max,
-            label: tr("cockpit.label.max"),
-            value: tr("cockpit.max.paused"),
-            value_warn: true,
-            lines: last_5h_lines(
-                &report.last_5h,
-                tr_args("cockpit.max.last5h", &[("value", &figure_value(&report.last_5h))]),
-            ),
-        },
-        None => Figure {
-            kind: DetailKind::Max,
-            label: tr("cockpit.label.last5h"),
-            value: figure_value(&report.last_5h),
-            value_warn: false,
-            lines: last_5h_lines(&report.last_5h, requests_text(report.last_5h.requests)),
-        },
     };
     vec![
         Figure {
             kind: DetailKind::Today,
             label: tr("cockpit.label.today"),
             value: figure_value(&report.today),
-            value_warn: false,
             lines: bucket_lines(&report.today),
         },
         Figure {
             kind: DetailKind::Month,
             label: tr("cockpit.label.month"),
             value: figure_value(&report.month),
-            value_warn: false,
             lines: bucket_lines(&report.month),
         },
         balance_figure,
-        max_figure,
     ]
+}
+
+/// The Max limits as two bars across the window; a click opens the Max details.
+pub fn limits_card(ui: &mut egui::Ui, bars: &[CardBar; 2], pause_text: Option<&str>, open: bool) -> egui::Response {
+    let mut frame = card_frame(12, open);
+    frame = frame.inner_margin(Margin::same(12));
+    let inner = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let title = format!("{}{}", tr("limits.heading"), if open { " ▴" } else { "" });
+        ui.label(RichText::new(title).small().color(MUTED));
+        for bar in bars {
+            limit_bar(ui, bar);
+        }
+        let no_data = tr("limits.no_data");
+        if bars.iter().all(|b| b.text == no_data) {
+            wrapped(ui, RichText::new(no_data).small().color(MUTED));
+        }
+        if let Some(text) = pause_text {
+            wrapped(ui, RichText::new(text).small().color(AMBER));
+        }
+    });
+    card_click(ui, inner.response.rect, DetailKind::Max, open)
 }
 
 /// Cards per row: two in the default window and at the minimum width, four in a wide one.
@@ -298,16 +283,7 @@ fn figure_card(ui: &mut egui::Ui, width: f32, figure: &Figure, open: bool) -> eg
     let margin = 12.0;
     // A frame adds its margin and a 1 px stroke on every side.
     let inner_width = (width - 2.0 * margin - 2.0).max(40.0);
-    let mut frame = egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(Margin::same(margin as i8));
-    if open {
-        frame = frame
-            .stroke(Stroke::new(1.0, CYAN_DARK))
-            .shadow(Shadow { offset: [0, 0], blur: 12, spread: 0, color: CYAN.gamma_multiply(0.15) });
-    }
+    let frame = card_frame(margin as i8, open);
     let inner = ui
         .allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             frame.show(ui, |ui| {
@@ -319,20 +295,37 @@ fn figure_card(ui: &mut egui::Ui, width: f32, figure: &Figure, open: bool) -> eg
                 ui.add(egui::Label::new(
                     RichText::new(format!("{}{}", figure.label, if open { " ▴" } else { "" })).small().color(MUTED),
                 ));
-                ui.add(egui::Label::new(big(&figure.value).color(if figure.value_warn { AMBER } else { TEXT })));
+                ui.add(egui::Label::new(big(&figure.value).color(TEXT)));
                 for (text, warn) in &figure.lines {
                     ui.add(egui::Label::new(RichText::new(text).small().color(if *warn { AMBER } else { MUTED })).wrap());
                 }
             })
         })
         .inner;
-    let rect = inner.response.rect;
+    card_click(ui, inner.response.rect, figure.kind, open)
+}
+
+/// Panel look of a clickable card; an open one has a dark cyan stroke and a glow.
+fn card_frame(margin: i8, open: bool) -> egui::Frame {
+    let frame = egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::same(margin));
+    if !open {
+        return frame;
+    }
+    frame
+        .stroke(Stroke::new(1.0, CYAN_DARK))
+        .shadow(Shadow { offset: [0, 0], blur: 12, spread: 0, color: CYAN.gamma_multiply(0.15) })
+}
+
+/// Makes a drawn card a button: pointer, screen-reader label, cyan ring on hover or focus.
+fn card_click(ui: &mut egui::Ui, rect: egui::Rect, kind: DetailKind, open: bool) -> egui::Response {
     // The id follows the card, not its label, so a language change keeps the widget state.
-    let id = egui::Id::unique(("figure", format!("{:?}", figure.kind)));
+    let id = egui::Id::unique(("figure", format!("{kind:?}")));
     let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, card_accessible_label(figure.kind, open))
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, card_accessible_label(kind, open)));
     if response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(rect, CornerRadius::same(CARD_RADIUS), Stroke::new(1.5, CYAN), StrokeKind::Inside);
     }
@@ -408,15 +401,12 @@ pub fn api_line(ui: &mut egui::Ui, view: &ApiCard) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::Pause;
     use crate::ui::theme::contrast_ratio;
-    use chrono::Utc;
 
     fn report() -> Report {
         Report {
             today: Bucket { requests: 352, cost_nano: 25_970_000_000, ..Bucket::default() },
             month: Bucket { requests: 4000, cost_nano: 358_390_000_000, unpriced_requests: 2, ..Bucket::default() },
-            last_5h: Bucket { requests: 10, cost_nano: 1_000_000_000, ..Bucket::default() },
             ..Report::default()
         }
     }
@@ -426,10 +416,10 @@ mod tests {
     }
 
     #[test]
-    fn four_cards_in_spec_order_open_their_details() {
+    fn three_cards_in_spec_order() {
         let f = figures(&report(), &estimate(true), false);
         let kinds: Vec<_> = f.iter().map(|x| x.kind).collect();
-        assert_eq!(kinds, [DetailKind::Today, DetailKind::Month, DetailKind::Balance, DetailKind::Max]);
+        assert_eq!(kinds, [DetailKind::Today, DetailKind::Month, DetailKind::Balance]);
         assert_eq!(f[0].value, "$25.97");
         assert_eq!(f[1].value, "$358.39");
         assert_eq!(f[2].value, "$65.03");
@@ -444,21 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn the_five_hour_card_carries_the_unpriced_hint_too() {
-        let mut r = report();
-        let clean = figures(&r, &estimate(true), false);
-        assert!(!clean[3].lines.iter().any(|(_, warn)| *warn));
-        r.last_5h.unpriced_requests = 3;
-        let f = figures(&r, &estimate(true), false);
-        assert_eq!(f[3].label, "LETZTE 5 STD.");
-        assert!(f[3].lines.iter().any(|(t, warn)| *warn && t == "3 Anfragen nicht bewertet"));
-        // The paused Max card shows the same number, so it carries the hint as well.
-        r.pause = Some(Pause { until: Utc::now(), limit_type: "five_hour".into() });
-        let paused = figures(&r, &estimate(true), false);
-        assert!(paused[3].lines.iter().any(|(t, warn)| *warn && t == "3 Anfragen nicht bewertet"));
-    }
-
-    #[test]
     fn balance_states_stay_visible_on_the_card() {
         let none = figures(&report(), &BalanceCard::NoBaseline, false);
         assert_eq!(none[2].value, "–");
@@ -468,18 +443,6 @@ mod tests {
         let hint = figures(&report(), &estimate(true), true);
         assert_eq!(hint[2].lines, [("geschätzt · siehe Details".to_string(), true)]);
         assert_eq!(figures(&report(), &estimate(true), false)[2].lines, [("geschätzt".to_string(), false)]);
-    }
-
-    #[test]
-    fn a_pause_replaces_the_max_card_without_any_green() {
-        let mut r = report();
-        r.pause = Some(Pause { until: Utc::now(), limit_type: "five_hour".into() });
-        let paused = figures(&r, &estimate(true), false);
-        assert_eq!(paused[3].value, "pausiert");
-        assert!(paused[3].value_warn);
-        let running = figures(&report(), &estimate(true), false);
-        assert_eq!(running[3].label, "LETZTE 5 STD.");
-        assert!(!running[3].value_warn);
     }
 
     #[test]

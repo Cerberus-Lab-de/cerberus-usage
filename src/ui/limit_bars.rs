@@ -1,0 +1,201 @@
+//! The Max limit bars: what each bar says (`card_bars`) and how it is painted (`limit_bar`).
+
+use chrono::{DateTime, Local, Utc};
+use eframe::egui::{self, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+
+use super::theme::palette::{AMBER, CYAN, LINE, MUTED, PANEL2, TEXT};
+use crate::format::{format_time_by, reset_text};
+use crate::i18n::{tr, tr_args};
+use crate::limits::{BarKind, BarTone, BarView, LimitsView};
+use crate::report::Pause;
+
+/// One bar, ready to draw. Integers only, so it can be compared in tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardBar {
+    pub label: String,
+    /// `None`: no usable number, the bar is greyed.
+    pub percent: Option<u8>,
+    pub text: String,
+    pub tone: BarTone,
+    pub dim: bool,
+}
+
+/// The bar a pause belongs to, from the log's limit type.
+fn pause_bar(limit_type: &str) -> Option<BarKind> {
+    match limit_type {
+        "five_hour" => Some(BarKind::Session),
+        "seven_day" => Some(BarKind::Week),
+        _ => None,
+    }
+}
+
+fn local(secs: i64) -> Option<DateTime<Local>> {
+    DateTime::<Utc>::from_timestamp(secs, 0).map(|t| t.with_timezone(&Local))
+}
+
+fn until_text(resets_at: Option<i64>, now: i64) -> String {
+    match (resets_at.and_then(local), local(now)) {
+        (Some(at), Some(now)) => reset_text(at, now),
+        _ => String::new(),
+    }
+}
+
+fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now: i64) -> CardBar {
+    let label = tr(match kind {
+        BarKind::Session => "limits.session",
+        BarKind::Week => "limits.week",
+    });
+    let data = view.and_then(|v| match kind {
+        BarKind::Session => v.session,
+        BarKind::Week => v.week,
+    });
+    let Some(data) = data else {
+        // Without limit data a pause from the log is still worth a full bar.
+        return match pause.filter(|p| pause_bar(&p.limit_type) == Some(kind)) {
+            Some(p) => CardBar {
+                label,
+                percent: Some(100),
+                text: until_text(Some(p.until.timestamp()), now),
+                tone: BarTone::Amber,
+                dim: false,
+            },
+            None => CardBar { label, percent: None, text: tr("limits.no_data"), tone: BarTone::Cyan, dim: true },
+        };
+    };
+    // A pause wins over a passed reset: the merge keeps both flags on an old snapshot.
+    let new_window = data.reset_passed && !data.paused;
+    let percent = (!new_window && data.percent.is_finite()).then(|| data.percent.clamp(0.0, 100.0).round() as u8);
+    let text = if new_window {
+        tr("limits.new_window")
+    } else if data.stale && !data.paused {
+        let time = local(data.updated_at).map(|t| format_time_by(&t, "format.time_short", "%H:%M")).unwrap_or_default();
+        tr_args("limits.stale_at", &[("time", &time)])
+    } else {
+        until_text(data.resets_at, now)
+    };
+    CardBar { label, percent, text, tone: data.tone, dim: data.stale && !data.paused }
+}
+
+/// Session and week bar, in that order.
+pub fn card_bars(view: Option<&LimitsView>, pause: Option<&Pause>, now: i64) -> [CardBar; 2] {
+    [card_bar(BarKind::Session, view, pause, now), card_bar(BarKind::Week, view, pause, now)]
+}
+
+fn fill_color(tone: BarTone) -> egui::Color32 {
+    match tone {
+        BarTone::Cyan => CYAN,
+        BarTone::Amber | BarTone::AmberStrong => AMBER,
+    }
+}
+
+/// Label left, percent and text right, the bar below. Two bars without any data show no text of
+/// their own: the card says it once.
+pub fn limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&bar.label).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if bar.text != tr("limits.no_data") {
+                ui.label(RichText::new(&bar.text).small().color(MUTED));
+            }
+            if let Some(percent) = bar.percent {
+                let color = if bar.dim { MUTED } else { fill_color(bar.tone) };
+                let text = RichText::new(format!("{percent} %")).color(color);
+                ui.label(if bar.tone == BarTone::AmberStrong { text.strong() } else { text });
+            }
+        });
+    });
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    let radius = CornerRadius::same(4);
+    ui.painter().rect_filled(rect, radius, PANEL2);
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    if let Some(percent) = bar.percent.filter(|p| *p > 0) {
+        let width = (rect.width() * f32::from(percent) / 100.0).max(8.0);
+        let color = if bar.dim { fill_color(bar.tone).gamma_multiply(0.5) } else { fill_color(bar.tone) };
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(width, rect.height())), radius, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::LimitSource;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn bar(kind: BarKind, percent: f32) -> BarView {
+        BarView {
+            kind,
+            percent,
+            resets_at: Some(NOW + 3600),
+            tone: BarTone::Cyan,
+            stale: false,
+            reset_passed: false,
+            updated_at: NOW,
+            source: LimitSource::Statusline,
+            paused: false,
+        }
+    }
+
+    fn view(session: BarView) -> LimitsView {
+        LimitsView { session: Some(session), week: None, scoped: Vec::new(), week_banner_key: None }
+    }
+
+    fn pause(limit_type: &str) -> Pause {
+        Pause { until: DateTime::<Utc>::from_timestamp(NOW + 3600, 0).unwrap(), limit_type: limit_type.into() }
+    }
+
+    #[test]
+    fn no_view_gives_two_greyed_bars() {
+        for b in card_bars(None, None, NOW) {
+            assert_eq!(b.percent, None);
+            assert!(b.dim);
+            assert_eq!(b.text, tr("limits.no_data"));
+        }
+    }
+
+    #[test]
+    fn percent_is_rounded_and_clamped() {
+        for (input, want) in [(22.6, Some(23)), (140.0, Some(100)), (-3.0, Some(0)), (f32::NAN, None)] {
+            let [s, _] = card_bars(Some(&view(bar(BarKind::Session, input))), None, NOW);
+            assert_eq!(s.percent, want, "{input}");
+        }
+    }
+
+    #[test]
+    fn stale_bar_is_dim_and_names_the_time() {
+        let mut b = bar(BarKind::Session, 40.0);
+        b.stale = true;
+        let [s, _] = card_bars(Some(&view(b)), None, NOW);
+        assert!(s.dim);
+        assert!(s.text.starts_with("Stand "), "{}", s.text);
+    }
+
+    #[test]
+    fn passed_reset_says_new_window() {
+        let mut b = bar(BarKind::Session, 40.0);
+        b.reset_passed = true;
+        let [s, _] = card_bars(Some(&view(b)), None, NOW);
+        assert_eq!((s.percent, s.text), (None, tr("limits.new_window")));
+    }
+
+    #[test]
+    fn pause_wins_over_passed_reset() {
+        let mut b = bar(BarKind::Session, 100.0);
+        b.reset_passed = true;
+        b.paused = true;
+        b.tone = BarTone::Amber;
+        let [s, _] = card_bars(Some(&view(b)), None, NOW);
+        assert_eq!(s.percent, Some(100));
+        assert_ne!(s.text, tr("limits.new_window"));
+    }
+
+    #[test]
+    fn pause_without_data_fills_the_paused_bar() {
+        let filled = |t: &str| card_bars(None, Some(&pause(t)), NOW).map(|b| (b.percent, b.tone));
+        assert_eq!(filled("seven_day")[1], (Some(100), BarTone::Amber));
+        assert_eq!(filled("seven_day")[0].0, None);
+        assert_eq!(filled("five_hour")[0], (Some(100), BarTone::Amber));
+        assert_eq!(filled("five_hour")[1].0, None);
+        assert!(filled("other").iter().all(|b| b.0.is_none()));
+    }
+}

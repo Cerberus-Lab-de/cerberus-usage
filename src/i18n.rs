@@ -908,8 +908,8 @@ mod tests {
     ];
 
     /// The window code and the tray: every text the user sees there comes from the language files.
-    const UI_MODULES: [&str; 9] = [
-        "ui/mod", "ui/cockpit", "ui/details", "ui/banners", "ui/chart", "ui/drawer", "ui/updates", "ui/theme", "tray",
+    const UI_MODULES: [&str; 10] = [
+        "ui/mod", "ui/limit_bars", "ui/cockpit", "ui/details", "ui/banners", "ui/chart", "ui/drawer", "ui/updates", "ui/theme", "tray",
     ];
 
     /// The part of a source file before its test module.

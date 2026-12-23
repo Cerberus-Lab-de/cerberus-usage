@@ -94,6 +94,18 @@ where
     )
 }
 
+/// When a limit window resets: `bis 12:10` on the day of `now`, `bis Mo 17:00` otherwise.
+pub fn reset_text<Tz: TimeZone>(resets_at: DateTime<Tz>, now: DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let mut time = format_time_by(&resets_at, "format.time_short", "%H:%M");
+    if resets_at.date_naive() != now.date_naive() {
+        time = format!("{} {time}", weekday_label(resets_at.weekday()));
+    }
+    tr_args("limits.reset_until", &[("time", &time)])
+}
+
 /// Warning for routing variables that were left untouched. Takes names only, never values.
 pub fn routing_warning(names: &[&str]) -> Option<String> {
     if names.is_empty() {
@@ -149,6 +161,16 @@ pub fn outcome_message(mode: Mode, outcome: LaunchOutcome) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_text_same_day_and_other_day() {
+        use chrono::{FixedOffset, TimeZone as _};
+        let zone = FixedOffset::east_opt(3600).unwrap();
+        let at = |d, h, m| zone.with_ymd_and_hms(2026, 11, d, h, m, 0).unwrap();
+        // 2026-11-09 is a Monday.
+        assert_eq!(reset_text(at(9, 12, 10), at(9, 8, 0)), "bis 12:10");
+        assert_eq!(reset_text(at(9, 17, 0), at(8, 8, 0)), "bis Mo 17:00");
+    }
+
     use super::*;
     use chrono::{FixedOffset, Local, TimeZone, Utc};
 
