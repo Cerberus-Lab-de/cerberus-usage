@@ -126,6 +126,8 @@ pub enum LaunchOutcome {
     ObsidianUnavailable(PathError),
     /// FreeLLM's local proxy did not answer the TCP preflight. Nothing was closed or started.
     FreeLlmNotRunning,
+    /// Nothing answered and FreeLLMAPI does not seem to be installed. Nothing was closed or started.
+    FreeLlmNotInstalled,
     /// The FreeLLM URL text does not parse as a local proxy address. Nothing was closed or started.
     FreeLlmUrlInvalid,
     /// FreeLLM would open a vault with customer data and the user has not switched that on.
@@ -153,6 +155,8 @@ pub trait System {
     fn sleep(&self, d: Duration);
     /// TCP preflight for the FreeLLM proxy at `url`. Real impl: `freellm::preflight(url, 1 s)`.
     fn tcp_reachable(&self, url: &LocalUrl) -> bool;
+    /// Whether FreeLLMAPI seems to be installed here. Real impl: `freellm::installed`.
+    fn freellm_installed(&self) -> bool;
 }
 
 const CLOSE_POLLS: u32 = 20;
@@ -173,6 +177,20 @@ fn request_close_and_wait(sys: &dyn System, image: &str) -> Result<(), LaunchOut
         }
     }
     Err(LaunchOutcome::CloseTimedOut)
+}
+
+/// The outcome for a launch without its key. Someone who never installed FreeLLMAPI has no key
+/// either, and "store a key" would not help them: say "not installed" when there is neither an
+/// installation nor a server answering.
+fn missing_key(sys: &dyn System, req: &LaunchRequest) -> LaunchOutcome {
+    if req.mode == Mode::FreeLlm
+        && !sys.freellm_installed()
+        && freellm::parse_local_url(req.freellm_url.unwrap_or(freellm::DEFAULT_URL))
+            .is_ok_and(|url| !sys.tcp_reachable(&url))
+    {
+        return LaunchOutcome::FreeLlmNotInstalled;
+    }
+    LaunchOutcome::MissingKey
 }
 
 /// Decides and runs a launch. `launch` is the only place that turns `req`'s flags into a
@@ -199,7 +217,7 @@ pub fn launch(sys: &dyn System, req: &LaunchRequest) -> LaunchOutcome {
         Mode::Max => None,
         Mode::ApiKey | Mode::FreeLlm => match req.key.filter(|k| !k.is_empty()) {
             Some(k) => Some(k),
-            None => return LaunchOutcome::MissingKey,
+            None => return missing_key(sys, req),
         },
     };
 
@@ -223,7 +241,11 @@ pub fn launch(sys: &dyn System, req: &LaunchRequest) -> LaunchOutcome {
         }
 
         if !sys.tcp_reachable(&url) {
-            return LaunchOutcome::FreeLlmNotRunning;
+            return if sys.freellm_installed() {
+                LaunchOutcome::FreeLlmNotRunning
+            } else {
+                LaunchOutcome::FreeLlmNotInstalled
+            };
         }
 
         Some(url.to_base_url())
@@ -485,6 +507,10 @@ impl System for WindowsSystem {
     fn tcp_reachable(&self, url: &LocalUrl) -> bool {
         freellm::preflight(url, Duration::from_secs(1))
     }
+
+    fn freellm_installed(&self) -> bool {
+        freellm::installed_here()
+    }
 }
 
 #[cfg(test)]
@@ -532,6 +558,8 @@ mod tests {
         /// What `tcp_reachable` answers. Defaults to `true` (FreeLLM proxy running) so tests that
         /// are not about the preflight itself do not have to set it.
         reachable: Cell<bool>,
+        /// What `freellm_installed` answers. Defaults to `true`.
+        installed: Cell<bool>,
     }
 
     impl FakeSystem {
@@ -551,6 +579,7 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 slept: Cell::new(0),
                 reachable: Cell::new(true),
+                installed: Cell::new(true),
             }
         }
         fn calls(&self) -> Vec<String> {
@@ -608,6 +637,9 @@ mod tests {
         fn tcp_reachable(&self, _url: &LocalUrl) -> bool {
             self.calls.borrow_mut().push("tcp_reachable".to_string());
             self.reachable.get()
+        }
+        fn freellm_installed(&self) -> bool {
+            self.installed.get()
         }
     }
 
@@ -720,6 +752,57 @@ mod tests {
         assert_eq!(launch(&sys, &req), LaunchOutcome::FreeLlmNotRunning);
         assert_eq!(sys.count("spawn"), 0);
         assert_eq!(sys.count("close"), 0);
+    }
+
+    #[test]
+    fn freellm_unreachable_and_not_installed_says_not_installed() {
+        let sys = FakeSystem::new(true, 1);
+        sys.reachable.set(false);
+        sys.installed.set(false);
+        assert_eq!(launch(&sys, &freellm_req(Some(FAKE_FREELLM_KEY))), LaunchOutcome::FreeLlmNotInstalled);
+        assert_eq!(sys.count("spawn"), 0);
+        assert_eq!(sys.count("close"), 0);
+    }
+
+    #[test]
+    fn freellm_missing_key_and_nothing_installed_says_not_installed() {
+        let sys = FakeSystem::new(true, 0);
+        sys.reachable.set(false);
+        sys.installed.set(false);
+        assert_eq!(launch(&sys, &freellm_req(None)), LaunchOutcome::FreeLlmNotInstalled);
+        assert!(sys.spawned.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_running_server_counts_even_without_a_local_install() {
+        // Self-hosted or installed elsewhere: whatever answers the preflight is good enough.
+        let sys = FakeSystem::new(true, 0);
+        sys.installed.set(false);
+        assert_eq!(launch(&sys, &freellm_req(None)), LaunchOutcome::MissingKey);
+        assert_eq!(launch(&sys, &freellm_req(Some(FAKE_FREELLM_KEY))), LaunchOutcome::Started);
+    }
+
+    #[test]
+    fn a_missing_api_key_is_never_reported_as_freellm_not_installed() {
+        let sys = FakeSystem::new(true, 0);
+        sys.reachable.set(false);
+        sys.installed.set(false);
+        let req = LaunchRequest { mode: Mode::ApiKey, ..freellm_req(None) };
+        assert_eq!(launch(&sys, &req), LaunchOutcome::MissingKey);
+        assert_eq!(sys.count("tcp_reachable"), 0);
+    }
+
+    fn freellm_req(key: Option<&str>) -> LaunchRequest<'_> {
+        LaunchRequest {
+            mode: Mode::FreeLlm,
+            key,
+            freellm_url: Some("http://127.0.0.1:31415"),
+            vault: None,
+            vault_is_customer: false,
+            allow_customer_vaults: true,
+            confirmed_close: true,
+            confirmed_customer_data: true,
+        }
     }
 
     #[test]

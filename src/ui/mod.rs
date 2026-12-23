@@ -6,6 +6,7 @@ mod cockpit;
 pub(crate) mod details;
 mod limit_bars;
 mod drawer;
+mod freellm_dialog;
 pub mod theme;
 mod updates;
 
@@ -90,13 +91,14 @@ pub struct Notice {
 }
 
 /// Which confirm dialog is open: the existing "Obsidian is running, close it?" one, the FreeLLM
-/// data-handling warning (shown once per run), or "this vault has customer data, really start?"
-/// (shown every time).
+/// data-handling warning (shown once per run), "this vault has customer data, really start?"
+/// (shown every time), or "FreeLLMAPI is not installed, open its website?".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
     Close,
     FreeLlmWarning,
     CustomerData,
+    FreeLlmInstall,
 }
 
 /// A confirm dialog waiting for the user's answer, and what to relaunch once it is given.
@@ -400,6 +402,9 @@ impl AppState {
             // vault is a per-launch decision, not a one-off app-run notice.
             LaunchOutcome::NeedsCustomerConfirmation => {
                 self.confirm = Some(PendingConfirm { mode, kind: ConfirmKind::CustomerData, customer_confirmed: false });
+            }
+            LaunchOutcome::FreeLlmNotInstalled => {
+                self.confirm = Some(PendingConfirm { mode, kind: ConfirmKind::FreeLlmInstall, customer_confirmed: false });
             }
             LaunchOutcome::Started => {
                 self.apply_started(mode, now);
@@ -964,6 +969,10 @@ pub struct CerberusApp {
     update: updates::UpdateUi,
     /// The warning before keys are stored as plain text is open.
     plaintext_confirm_open: bool,
+    /// The "install FreeLLMAPI" flow and its dialog.
+    installer: crate::freellm_install::Installer,
+    /// Whether FreeLLMAPI is missing, and when that was last looked up.
+    freellm_missing: (bool, Option<Instant>),
     /// Languages offered in the drawer and files that were skipped; read when the drawer opens.
     languages: Vec<crate::i18n::LangInfo>,
     lang_problems: Vec<crate::i18n::LangProblem>,
@@ -1119,6 +1128,8 @@ impl CerberusApp {
             grow: GrowState::default(),
             update: updates::UpdateUi::new(update_tx, update_rx, launch_flag),
             plaintext_confirm_open: false,
+            installer: crate::freellm_install::Installer::new(Arc::new(crate::freellm_install::RealBackend)),
+            freellm_missing: (false, None),
             languages: crate::i18n::available(),
             lang_problems,
             drawer_was_open: false,
@@ -1183,6 +1194,7 @@ impl CerberusApp {
             self.state.refresh_keys_if_settings_error_changed(error.as_deref(), &*self.store);
         }
         self.paths.poll_dialog();
+        self.installer.poll();
         if self.update.poll() {
             // The installer is running: leave through the normal quit path.
             self.control.quit(ctx);
@@ -1371,6 +1383,7 @@ impl eframe::App for CerberusApp {
         let launch_running = self.launch_running();
         self.update.draw_confirm(&ctx, launch_running);
         self.draw_plaintext_confirm(&ctx);
+        freellm_dialog::draw(&ctx, &mut self.installer);
         self.text_focused_last_frame = ctx.egui_wants_keyboard_input();
     }
 }
@@ -1424,10 +1437,30 @@ impl CerberusApp {
         }
     }
 
+    /// Whether the FreeLLM tile offers the installation: nothing found on this PC and no own
+    /// address set (an own address means an own server). Looked up every few seconds, so the tile
+    /// turns into the start button by itself once the setup is through.
+    fn freellm_is_missing(&mut self, ctx: &egui::Context) -> bool {
+        const EVERY: Duration = Duration::from_secs(3);
+        if self.freellm_missing.1.is_none_or(|at| at.elapsed() >= EVERY) {
+            self.freellm_missing = (!crate::freellm::installed_here(), Some(Instant::now()));
+        }
+        let missing = self.freellm_missing.0 && self.state.settings.freellm_url.is_none();
+        if missing {
+            ctx.request_repaint_after(EVERY);
+        }
+        missing
+    }
+
     /// Esc closes the topmost layer: confirm dialog, drawer, detail. A focused text field keeps its Esc.
     fn handle_escape(&mut self, ctx: &egui::Context) {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if !esc_may_close(esc, self.text_focused_last_frame, ctx.egui_wants_keyboard_input()) {
+            return;
+        }
+        // The installer dialog is drawn last, so it is the topmost layer.
+        if self.installer.is_open() {
+            self.installer.cancel();
             return;
         }
         match esc_target(
@@ -1526,6 +1559,7 @@ impl CerberusApp {
     fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.spacing_mut().item_spacing.y = 10.0;
         let paused = self.state.snapshot.as_ref().and_then(|s| s.report.as_ref()).is_some_and(|r| r.pause.is_some());
+        let mut missing = self.freellm_is_missing(ctx).then(cockpit::FreeLlmMissing::default);
         if let Some(mode) = cockpit::mode_card_ui(
             ui,
             mode_card_with_routing(self.state.mode, !self.routing_names.is_empty()),
@@ -1533,8 +1567,12 @@ impl CerberusApp {
             self.state.launching,
             self.update.start_block_reason().as_deref(),
             Some(cockpit::VaultPick { list: &self.state.vaults, selected: &mut self.state.selected_vault }),
+            missing.as_mut(),
         ) {
             self.handle_mode_click(ctx, mode);
+        }
+        if missing.is_some_and(|m| m.install) {
+            self.installer.ask(freellm_dialog::repaint(ctx));
         }
 
         let open = self.detail.is_some();
@@ -1621,6 +1659,7 @@ impl CerberusApp {
             ConfirmKind::Close => ("confirm.close.title", "confirm.close.body", "confirm.close.yes"),
             ConfirmKind::FreeLlmWarning => ("freellm.warning.title", "freellm.warning.body", "freellm.warning.yes"),
             ConfirmKind::CustomerData => ("vault.confirm.title", "vault.confirm.body", "vault.confirm.yes"),
+            ConfirmKind::FreeLlmInstall => ("freellm.install.title", "freellm.install.body", "freellm.install.yes"),
         };
         let mut answer: Option<bool> = None;
         egui::Modal::new(egui::Id::unique("confirm-dialog")).show(ctx, |ui| {
@@ -1647,6 +1686,7 @@ impl CerberusApp {
                         self.start_launch(ctx, mode, false, false);
                     }
                     ConfirmKind::CustomerData => self.start_launch(ctx, mode, false, true),
+                    ConfirmKind::FreeLlmInstall => self.installer.ask(freellm_dialog::repaint(ctx)),
                 }
             }
             Some(false) => self.state.confirm = None,
@@ -1791,6 +1831,25 @@ mod tests {
     }
 
     #[test]
+    fn apply_outcome_freellm_not_installed_offers_the_website() {
+        let now = Instant::now();
+        let mut s = AppState::new();
+        s.apply_outcome(Mode::FreeLlm, LaunchOutcome::FreeLlmNotInstalled, now);
+        assert_eq!(
+            s.confirm,
+            Some(PendingConfirm { mode: Mode::FreeLlm, kind: ConfirmKind::FreeLlmInstall, customer_confirmed: false })
+        );
+        assert!(s.notice.is_none(), "handled by a dialog, not a toast");
+        for lang in ["de", "en"] {
+            crate::i18n::with_language(lang, || {
+                for key in ["freellm.install.title", "freellm.install.body", "freellm.install.yes"] {
+                    assert_ne!(crate::i18n::tr(key), key, "{lang}: {key}");
+                }
+            });
+        }
+    }
+
+    #[test]
     fn apply_outcome_vault_blocked_sets_error_notice() {
         let now = Instant::now();
         let mut s = AppState::new();
@@ -1808,7 +1867,12 @@ mod tests {
         // that through the real `AppState.confirm` field for each kind in turn (not just a bare
         // bool fed into `esc_target`), so a future kind that *should* behave differently on Esc
         // would have to change this test, not just `esc_target`'s signature.
-        for kind in [ConfirmKind::Close, ConfirmKind::FreeLlmWarning, ConfirmKind::CustomerData] {
+        for kind in [
+            ConfirmKind::Close,
+            ConfirmKind::FreeLlmWarning,
+            ConfirmKind::CustomerData,
+            ConfirmKind::FreeLlmInstall,
+        ] {
             let mut s = AppState::new();
             s.confirm = Some(PendingConfirm { mode: Mode::FreeLlm, kind, customer_confirmed: false });
             assert_eq!(
@@ -2529,6 +2593,9 @@ mod tests {
         fn tcp_reachable(&self, _url: &crate::freellm::LocalUrl) -> bool {
             true
         }
+        fn freellm_installed(&self) -> bool {
+            true
+        }
     }
 
     #[test]
@@ -2558,7 +2625,7 @@ mod tests {
         theme::apply(&ctx);
         let card = crate::view::mode_card(crate::view::ModeDisplay::Closed);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            cockpit::mode_card_ui(ui, card.clone(), None, None, None, Some(cockpit::VaultPick { list: &vaults, selected: &mut selected }));
+            cockpit::mode_card_ui(ui, card.clone(), None, None, None, Some(cockpit::VaultPick { list: &vaults, selected: &mut selected }), None);
         });
         out.textures_delta.clear();
         assert_eq!(selected.as_deref(), Some(vault_path));
@@ -2612,6 +2679,9 @@ mod tests {
             fn tcp_reachable(&self, _url: &LocalUrl) -> bool {
                 true
             }
+            fn freellm_installed(&self) -> bool {
+                true
+            }
         }
         let closes = FakeClose { running: Cell::new(true) };
         let outcome = close_obsidian(&closes);
@@ -2634,6 +2704,9 @@ mod tests {
             }
             fn sleep(&self, _d: Duration) {}
             fn tcp_reachable(&self, _url: &LocalUrl) -> bool {
+                true
+            }
+            fn freellm_installed(&self) -> bool {
                 true
             }
         }
