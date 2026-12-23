@@ -74,11 +74,29 @@ fn windows_fonts_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"))
 }
 
+/// Name of the bold font family.
+pub const BOLD: &str = "bold";
+
+/// Adds the `BOLD` family: Segoe UI Semibold in front of the normal fonts, only those without it.
+/// The family must always exist, because egui panics on an unknown one.
+fn with_bold(mut defs: FontDefinitions, fonts_dir: &Path, read: impl Fn(&Path) -> Option<Vec<u8>>) -> FontDefinitions {
+    let mut list = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let bold = ["seguisb.ttf", "segoeuib.ttf"]
+        .iter()
+        .find_map(|file| read(&fonts_dir.join(file)).map(|b| ((*file).to_string(), b)));
+    if let Some((name, bytes)) = bold {
+        defs.font_data.insert(name.clone(), std::sync::Arc::new(FontData::from_owned(bytes)));
+        list.insert(0, name);
+    }
+    defs.families.insert(FontFamily::Name(BOLD.into()), list);
+    defs
+}
+
 /// Applies fonts, visuals, spacing and text styles. Call once at startup.
 pub fn apply(ctx: &egui::Context) {
-    if let Some(fonts) = system_fonts(&windows_fonts_dir()) {
-        ctx.set_fonts(fonts);
-    }
+    let dir = windows_fonts_dir();
+    let fonts = system_fonts(&dir).unwrap_or_default();
+    ctx.set_fonts(with_bold(fonts, &dir, |p| std::fs::read(p).ok()));
     ctx.set_visuals(visuals());
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
@@ -178,6 +196,18 @@ mod tests {
         assert!(defs.font_data.contains_key("segoeui.ttf"));
         // egui defaults stay behind Segoe as fallback
         assert!(defs.families[&FontFamily::Proportional].len() > 1);
+    }
+
+    #[test]
+    fn the_bold_family_exists_with_and_without_a_bold_file() {
+        let family = FontFamily::Name(BOLD.into());
+        let with = with_bold(FontDefinitions::default(), Path::new("x"), |p| {
+            (p.file_name().is_some_and(|n| n == "seguisb.ttf")).then(|| vec![1])
+        });
+        assert_eq!(with.families[&family][0], "seguisb.ttf");
+        assert!(with.families[&family].len() > 1);
+        let without = with_bold(FontDefinitions::default(), Path::new("x"), |_| None);
+        assert_eq!(without.families[&family], without.families[&FontFamily::Proportional]);
     }
 
     #[test]

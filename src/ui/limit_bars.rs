@@ -1,9 +1,9 @@
 //! The Max limit bars: what each bar says (`card_bars`) and how it is painted (`limit_bar`).
 
 use chrono::{DateTime, Local, Utc};
-use eframe::egui::{self, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+use eframe::egui::{self, CornerRadius, FontFamily, FontId, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 
-use super::theme::palette::{AMBER, CYAN, LINE, MUTED, PANEL2, TEXT};
+use super::theme::{BOLD, palette::{AMBER, CYAN, LINE, MUTED, PANEL2, TEXT}};
 use crate::format::{format_time_by, reset_text};
 use crate::i18n::{tr, tr_args};
 use crate::limits::{BarKind, BarTone, LimitsView};
@@ -78,7 +78,15 @@ fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now
 
 /// Session and week bar, in that order.
 pub fn card_bars(view: Option<&LimitsView>, pause: Option<&Pause>, now: i64) -> [CardBar; 2] {
-    [card_bar(BarKind::Session, view, pause, now), card_bar(BarKind::Week, view, pause, now)]
+    let mut bars = [card_bar(BarKind::Session, view, pause, now), card_bar(BarKind::Week, view, pause, now)];
+    // Next to a filled bar an empty one would read as 0 %, so it says why it is empty.
+    if bars.iter().any(|b| b.percent.is_some()) {
+        let no_data = tr("limits.no_data");
+        for bar in bars.iter_mut().filter(|b| b.percent.is_none() && b.text == no_data) {
+            bar.text = tr("limits.no_value");
+        }
+    }
+    bars
 }
 
 fn fill_color(tone: BarTone) -> egui::Color32 {
@@ -86,6 +94,15 @@ fn fill_color(tone: BarTone) -> egui::Color32 {
         BarTone::Cyan => CYAN,
         BarTone::Amber | BarTone::AmberStrong => AMBER,
     }
+}
+
+/// Font of the percent figure: bold from 90 % (`AmberStrong`).
+fn percent_font(tone: BarTone) -> FontId {
+    let family = match tone {
+        BarTone::AmberStrong => FontFamily::Name(BOLD.into()),
+        BarTone::Cyan | BarTone::Amber => FontFamily::Proportional,
+    };
+    FontId::new(13.0, family)
 }
 
 /// Label left, percent and text right, the bar below. Two bars without any data show no text of
@@ -99,8 +116,7 @@ pub fn limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
             }
             if let Some(percent) = bar.percent {
                 let color = if bar.dim { MUTED } else { fill_color(bar.tone) };
-                let text = RichText::new(format!("{percent} %")).color(color);
-                ui.label(if bar.tone == BarTone::AmberStrong { text.strong() } else { text });
+                ui.label(RichText::new(format!("{percent} %")).font(percent_font(bar.tone)).color(color));
             }
         });
     });
@@ -187,6 +203,21 @@ mod tests {
         let [s, _] = card_bars(Some(&view(b)), None, NOW);
         assert_eq!(s.percent, Some(100));
         assert_ne!(s.text, tr("limits.new_window"));
+    }
+
+    #[test]
+    fn a_lone_empty_bar_says_it_has_no_data() {
+        let [s, w] = card_bars(None, Some(&pause("five_hour")), NOW);
+        assert_eq!(s.percent, Some(100));
+        assert_eq!(w.text, tr("limits.no_value"));
+        let [_, w] = card_bars(Some(&view(bar(BarKind::Session, 40.0))), None, NOW);
+        assert_eq!(w.text, tr("limits.no_value"));
+    }
+
+    #[test]
+    fn ninety_percent_uses_another_font_than_seventy() {
+        assert_ne!(percent_font(BarTone::Amber).family, percent_font(BarTone::AmberStrong).family);
+        assert_eq!(percent_font(BarTone::Cyan), percent_font(BarTone::Amber));
     }
 
     #[test]

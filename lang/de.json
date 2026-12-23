@@ -211,6 +211,7 @@
   "limits.reset_until": "bis {time}",
   "limits.new_window": "Neues Fenster",
   "limits.stale_at": "Stand {time}",
+  "limits.no_value": "keine Daten",
   "limits.no_data": "Keine Limit-Daten, siehe Einstellungen",
   "cockpit.start_heading": "STARTEN MIT",
   "tile.max.title": "Max",
