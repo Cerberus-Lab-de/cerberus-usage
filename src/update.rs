@@ -249,6 +249,27 @@ impl Default for UpdateHttp {
     }
 }
 
+impl crate::freellm_install::Fetch for UpdateHttp {
+    fn fetch(&self, url: &str, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<u16, NetError> {
+        let request = self.agent.get(url).config().timeout_global(Some(INSTALLER_TIMEOUT)).build();
+        let mut response =
+            request.header("User-Agent", USER_AGENT).call().map_err(crate::analytics::net_error)?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Ok(status);
+        }
+        let mut body = response.body_mut().as_reader();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let failed = |_: io::Error| NetError(tr("net.error"));
+        loop {
+            match io::Read::read(&mut body, &mut chunk).map_err(failed)? {
+                0 => return Ok(status),
+                n => sink(&chunk[..n]).map_err(failed)?,
+            }
+        }
+    }
+}
+
 impl Http for UpdateHttp {
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), NetError> {
         let (status, bytes) = self.get_bytes(url, headers, MAX_JSON_BYTES)?;

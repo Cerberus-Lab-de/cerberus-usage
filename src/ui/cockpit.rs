@@ -82,6 +82,27 @@ fn focus_ring(marked: bool) -> (Stroke, f32) {
     if marked { (Stroke::new(2.0, TEXT), 3.0) } else { (Stroke::new(1.5, CYAN), 0.0) }
 }
 
+/// The FreeLLM tile while FreeLLMAPI is not installed: it offers the installation instead of a start.
+fn install_tile(ui: &mut egui::Ui, width: f32, enabled: bool, blocked: Option<&str>) -> bool {
+    let button = egui::Button::new("").fill(PANEL2).stroke(Stroke::new(1.0, CYAN)).min_size(vec2(width, 54.0));
+    let response = ui.add_enabled(enabled, button);
+    let name = tr("button.freellm_install");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name.clone()));
+    let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.5) };
+    let center = response.rect.center();
+    let font = |size: f32| egui::FontId::proportional(size);
+    ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, tr("tile.free.title"), font(14.0), dim(CYAN));
+    ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, tr("tile.free.install"), font(11.0), dim(TEXT));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_stroke(response.rect, CornerRadius::same(8), Stroke::new(1.5, CYAN), StrokeKind::Inside);
+    }
+    let response = match blocked {
+        Some(text) => response.on_disabled_hover_text(text),
+        None => response,
+    };
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 /// One two-line start button. Returns true when clicked.
 fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, marked: bool, enabled: bool, blocked: Option<&str>) -> bool {
     let (title, sub, color, edge) = match mode {
@@ -134,6 +155,13 @@ fn vault_label(v: &Vault) -> String {
     v.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| v.id.clone())
 }
 
+/// What the FreeLLM tile offers while FreeLLMAPI is not installed.
+#[derive(Debug, Default)]
+pub struct FreeLlmMissing {
+    /// Set when "install" was clicked.
+    pub install: bool,
+}
+
 /// The big mode card with the three start buttons and, above them, the vault picker. Returns the
 /// mode whose button was clicked. While a launch runs every button is off and a spinner shows what
 /// happens. `blocked`: why no button may be used now (an update is running). `vaults`: the vault
@@ -145,6 +173,7 @@ pub fn mode_card_ui(
     launching: Option<(Mode, bool)>,
     blocked: Option<&str>,
     vaults: Option<VaultPick>,
+    mut freellm_missing: Option<&mut FreeLlmMissing>,
 ) -> Option<Mode> {
     let (fill, stroke, title_color) = mode_colors(card.tone);
     let mut start = None;
@@ -203,11 +232,24 @@ pub fn mode_card_ui(
             let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
             ui.horizontal(|ui| {
                 for mode in [Mode::Max, Mode::ApiKey, Mode::FreeLlm] {
-                    if start_tile(ui, mode, width, highlight == Some(mode), idle, blocked) {
+                    if mode == Mode::FreeLlm
+                        && let Some(missing) = freellm_missing.as_deref_mut()
+                    {
+                        missing.install |= install_tile(ui, width, idle, blocked);
+                    } else if start_tile(ui, mode, width, highlight == Some(mode), idle, blocked) {
                         start = Some(mode);
                     }
                 }
             });
+            // Never a dead end: a server running elsewhere can still be used.
+            if freellm_missing.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    let anyway = egui::Button::new(RichText::new(tr("cockpit.freellm_anyway")).small().color(MUTED)).frame(false);
+                    if ui.add_enabled(idle, anyway).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        start = Some(Mode::FreeLlm);
+                    }
+                });
+            }
             if let Some((_, confirmed)) = launching {
                 ui.horizontal(|ui| {
                     ui.spinner();
