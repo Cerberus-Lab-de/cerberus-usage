@@ -8,7 +8,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -317,9 +316,7 @@ pub fn persist_lock() -> MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Write;
     use tempfile::tempdir;
-    use chrono::TimeZone;
 
     fn utc(ms: i64) -> DateTime<Utc> {
         DateTime::from_timestamp_millis(ms).unwrap()
@@ -437,12 +434,12 @@ mod tests {
         t.save(t0).unwrap();
 
         // Crash: reload with obsidian_running = Some(true)
-        let mut t2 = Tracker::load(&path, utc(30000), Some(true));
+        let t2 = Tracker::load(&path, utc(30000), Some(true));
         assert_eq!(t2.windows()[0].end, None);
         assert_eq!(t2.windows()[0].last_seen, utc(30000));
 
         // Crash: reload with obsidian_running = None
-        let mut t3 = Tracker::load(&path, utc(30000), None);
+        let t3 = Tracker::load(&path, utc(30000), None);
         assert_eq!(t3.windows()[0].end, None);
         assert_eq!(t3.windows()[0].last_seen, utc(20000)); // preserved
     }
@@ -458,7 +455,7 @@ mod tests {
         t.save(t0).unwrap();
 
         // Crash: reload with obsidian_running = Some(false), seen running before
-        let mut t2 = Tracker::load(&path, utc(30000), Some(false));
+        let t2 = Tracker::load(&path, utc(30000), Some(false));
         assert_eq!(t2.windows()[0].end, Some(utc(20000)));
     }
 
