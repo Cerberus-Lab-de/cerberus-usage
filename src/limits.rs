@@ -345,8 +345,10 @@ const REWRITE_AFTER_S: i64 = 30;
 
 /// One run of the bridge: stores the windows found in Claude Code's status line
 /// JSON and returns the line to print. Input without any window leaves the file
-/// alone, and a window missing from the input keeps its stored value. A failed
-/// write is ignored: the line still shows what came in.
+/// alone, and a window missing from the input keeps its stored value. So does a
+/// window for which the input is behind a stored value that is not yet stale
+/// (an older window, or a lower percent in the same one). A failed write is
+/// ignored: the line always shows what came in.
 pub fn run_statusline(stdin_text: &str, data_dir: &Path, now: i64) -> String {
     let input = parse_statusline_input(stdin_text);
     if input.five_hour.is_some() || input.seven_day.is_some() {
@@ -383,6 +385,9 @@ fn store_statusline(input: &StatuslineInput, data_dir: &Path, now: i64) {
     let old_session = old.as_ref().and_then(|s| s.session);
     let old_week = old.as_ref().and_then(|s| s.week);
 
+    let new_session = input.five_hour.filter(|w| !is_behind(*w, old_session, now));
+    let new_week = input.seven_day.filter(|w| !is_behind(*w, old_week, now));
+
     let unchanged = |new: Option<RawWindow>, old: Option<LimitWindow>| match (new, old) {
         (None, _) => true,
         (Some(new), Some(old)) => {
@@ -392,7 +397,7 @@ fn store_statusline(input: &StatuslineInput, data_dir: &Path, now: i64) {
         }
         (Some(_), None) => false,
     };
-    if unchanged(input.five_hour, old_session) && unchanged(input.seven_day, old_week) {
+    if unchanged(new_session, old_session) && unchanged(new_week, old_week) {
         return;
     }
 
@@ -408,10 +413,25 @@ fn store_statusline(input: &StatuslineInput, data_dir: &Path, now: i64) {
             })
     };
     let file = serde_json::json!({
-        "five_hour": entry(input.five_hour, old_session),
-        "seven_day": entry(input.seven_day, old_week),
+        "five_hour": entry(new_session, old_session),
+        "seven_day": entry(new_week, old_week),
     });
     let _ = write_atomic(&data_dir.join(STATUSLINE_FILE), file.to_string().as_bytes());
+}
+
+/// Several Claude sessions each report the last values they saw, so an idle one
+/// may send older numbers than another has already stored. That holds only while
+/// the stored value is younger than [`STALE_AFTER_S`]; a stored time in the
+/// future is not trusted.
+fn is_behind(new: RawWindow, old: Option<LimitWindow>, now: i64) -> bool {
+    let Some(old) = old else {
+        return false;
+    };
+    if !(0..STALE_AFTER_S).contains(&now.saturating_sub(old.updated_at)) {
+        return false;
+    }
+    let (new_key, old_key) = (window_key(new.resets_at), window_key(old.resets_at));
+    new_key < old_key || (new_key == old_key && new.percent < old.percent)
 }
 
 fn stored_window(v: Option<&Value>) -> Option<LimitWindow> {
@@ -1050,6 +1070,56 @@ mod tests {
         backdate();
         run_statusline(&stdin_with(Some(24.0), Some(41.2)), dir.path(), now - 100);
         assert_ne!(mtime(), old);
+    }
+
+    fn stdin_window(percent: f32, resets_at: i64) -> String {
+        let window = serde_json::json!({"used_percentage": percent, "resets_at": resets_at});
+        serde_json::json!({"rate_limits": {"five_hour": window.clone(), "seven_day": window}})
+            .to_string()
+    }
+
+    /// Stores `first` at `now`, then `second` `age` seconds later; returns both stored windows.
+    fn after_two_runs(first: (f32, i64), second: (f32, i64), age: i64) -> [LimitWindow; 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_const();
+        run_statusline(&stdin_window(first.0, first.1), dir.path(), now);
+        run_statusline(&stdin_window(second.0, second.1), dir.path(), now + age);
+        let snap = read_statusline_file(dir.path()).unwrap();
+        [snap.session.unwrap(), snap.week.unwrap()]
+    }
+
+    #[test]
+    fn older_report_does_not_overwrite_a_fresh_value() {
+        let (now, reset) = (now_const(), SESSION_RESETS_AT);
+        for (name, second) in [
+            ("same window, lower percent", (40.0, reset)),
+            ("same window, lower percent, reset a second off", (40.0, reset - 1)),
+            ("older window, higher percent", (99.0, reset - 5 * 3600)),
+        ] {
+            for w in after_two_runs((50.0, reset), second, STALE_AFTER_S - 1) {
+                assert_eq!((w.percent, w.resets_at, w.updated_at), (50.0, reset, now), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn newer_or_late_reports_are_accepted() {
+        let (now, reset) = (now_const(), SESSION_RESETS_AT);
+        for (name, second, age) in [
+            ("same window, higher percent", (60.0, reset), 1),
+            ("newer window, lower percent", (2.0, reset + 5 * 3600), 1),
+            ("lower percent once stale", (40.0, reset), STALE_AFTER_S),
+            ("older window once stale", (10.0, reset - 5 * 3600), STALE_AFTER_S),
+            ("clock set back", (40.0, reset), -100),
+        ] {
+            for w in after_two_runs((50.0, reset), second, age) {
+                assert_eq!(
+                    (w.percent, w.resets_at, w.updated_at),
+                    (second.0, second.1, now + age),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

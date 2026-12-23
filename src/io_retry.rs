@@ -40,7 +40,9 @@ fn retry_with<T>(
 }
 
 /// Writes `bytes` to `path` atomically: creates parent dirs, writes `<path>.tmp`,
-/// `sync_all`, retries the rename, removes the tmp on any error.
+/// `sync_all`, retries the rename. The tmp is held exclusively while it is written, so a second writer
+/// of the same path waits or fails instead of truncating it. On an error the tmp is removed, but only
+/// if this call opened it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -48,8 +50,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    // Outside the cleanup below: a tmp we could not open belongs to another writer.
+    let mut file = retry_transient(|| open_tmp(&tmp))?;
     let result = (|| {
-        let mut file = retry_transient(|| fs::File::create(&tmp))?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -59,6 +62,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Creates (or truncates) the tmp file for writing and shares it with nobody: while it is open, any
+/// other open of it fails with raw os error 32.
+fn open_tmp(tmp: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.open(tmp)
 }
 
 #[cfg(test)]
@@ -94,6 +107,48 @@ mod tests {
         let path = dir.path().join("file.txt");
         write_atomic(&path, b"x").unwrap();
         assert!(!path.with_extension("txt.tmp").exists());
+    }
+
+    /// Opens `path` for writing and shares only what `share` allows (0 = nothing).
+    fn hold(path: &Path, share: u32) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().write(true).create(true).share_mode(share).open(path).unwrap()
+    }
+
+    #[test]
+    fn a_held_tmp_cannot_be_opened_or_truncated_by_a_second_writer() {
+        let dir = tempdir().unwrap();
+        let tmp = dir.path().join("file.txt.tmp");
+        let mut first = open_tmp(&tmp).unwrap();
+        first.write_all(b"first writer").unwrap();
+        let second = open_tmp(&tmp);
+        assert_eq!(second.err().and_then(|e| e.raw_os_error()), Some(32));
+        drop(first);
+        assert_eq!(fs::read(&tmp).unwrap(), b"first writer");
+    }
+
+    #[test]
+    fn write_atomic_against_a_held_tmp_keeps_the_target_and_errors() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        write_atomic(&path, b"old").unwrap();
+        let held = hold(&dir.path().join("file.txt.tmp"), 0);
+        assert_eq!(write_atomic(&path, b"new").unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        drop(held);
+    }
+
+    #[test]
+    fn write_atomic_does_not_delete_a_tmp_it_could_not_open() {
+        const FILE_SHARE_DELETE: u32 = 4;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        let tmp = dir.path().join("file.txt.tmp");
+        // A holder that would let us delete its file: only our own restraint keeps it.
+        let held = hold(&tmp, FILE_SHARE_DELETE);
+        assert!(write_atomic(&path, b"new").is_err());
+        drop(held);
+        assert!(tmp.exists(), "the other writer's tmp was deleted");
     }
 
     fn err(code: i32) -> io::Error {

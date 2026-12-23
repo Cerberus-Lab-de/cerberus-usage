@@ -59,3 +59,17 @@ fn bin_writes_file_for_valid_input() {
     assert_eq!(snap.week.unwrap().resets_at, 1_794_240_000);
     assert!(snap.week.unwrap().updated_at > 1_700_000_000, "stamped with the current time");
 }
+
+#[test]
+fn bin_prints_the_line_when_the_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file where the data folder should be: nothing can be written there.
+    let data = dir.path().join("config");
+    std::fs::write(&data, b"in the way").unwrap();
+    let input = br#"{"rate_limits":{"five_hour":{"used_percentage":23,"resets_at":1794136200}}}"#;
+    let out = run_bridge(input, &data);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, "5h 23 % \u{b7} 7d \u{2013}\n".as_bytes());
+    assert!(out.stderr.is_empty());
+    assert_eq!(std::fs::read(&data).unwrap(), b"in the way");
+}
