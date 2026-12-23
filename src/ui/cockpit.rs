@@ -76,6 +76,12 @@ fn start_tile_name(mode: Mode) -> String {
     })
 }
 
+/// Hover and keyboard ring of a start tile: stroke and how far inside the tile it runs.
+fn focus_ring(marked: bool) -> (Stroke, f32) {
+    // The marked tile has a cyan border already, so its ring is light and runs inside.
+    if marked { (Stroke::new(2.0, TEXT), 3.0) } else { (Stroke::new(1.5, CYAN), 0.0) }
+}
+
 /// One two-line start button. Returns true when clicked.
 fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, marked: bool, enabled: bool, blocked: Option<&str>) -> bool {
     let (title, sub, color, edge) = match mode {
@@ -98,7 +104,9 @@ fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, marked: bool, enabled: 
     ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, tr(title), font(14.0), dim(color));
     ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, tr(sub), font(11.0), dim(MUTED));
     if response.hovered() || response.has_focus() {
-        ui.painter().rect_stroke(response.rect, CornerRadius::same(8), Stroke::new(1.5, CYAN), StrokeKind::Inside);
+        let (ring, inset) = focus_ring(marked);
+        let radius = CornerRadius::same(8 - inset as u8);
+        ui.painter().rect_stroke(response.rect.shrink(inset), radius, ring, StrokeKind::Inside);
     }
     let response = match blocked {
         Some(text) => response.on_disabled_hover_text(text),
@@ -283,6 +291,12 @@ pub fn figures(report: &Report, balance: &BalanceCard, balance_issue: bool, toda
     ]
 }
 
+/// The card explains missing data once, but not above a pause: that text already says what is wrong.
+fn shows_no_data_line(bars: &[CardBar; 2], pause_text: Option<&str>) -> bool {
+    let no_data = tr("limits.no_data");
+    pause_text.is_none() && bars.iter().all(|b| b.text == no_data)
+}
+
 /// The Max limits as two bars across the window; a click opens the Max details.
 pub fn limits_card(ui: &mut egui::Ui, bars: &[CardBar; 2], pause_text: Option<&str>, open: bool) -> egui::Response {
     let mut frame = card_frame(12, open);
@@ -296,9 +310,8 @@ pub fn limits_card(ui: &mut egui::Ui, bars: &[CardBar; 2], pause_text: Option<&s
         for bar in bars {
             limit_bar(ui, bar);
         }
-        let no_data = tr("limits.no_data");
-        if bars.iter().all(|b| b.text == no_data) {
-            wrapped(ui, RichText::new(no_data).small().color(MUTED));
+        if shows_no_data_line(bars, pause_text) {
+            wrapped(ui, RichText::new(tr("limits.no_data")).small().color(MUTED));
         }
         if let Some(text) = pause_text {
             wrapped(ui, RichText::new(text).small().color(AMBER));
@@ -462,17 +475,15 @@ where
     tr_args("ui.status_line", &[("time", &format_time_by(&updated, key, fallback))])
 }
 
-/// The API cost line or card under the figures. No key, nothing yet and errors are one dim line.
+/// The API cost line or card under the figures. Nothing yet and errors are one line; what
+/// `api_note` covers (no key, not available) is shown in the balance details instead.
 pub fn api_line(ui: &mut egui::Ui, view: &ApiCard) {
-    if api_note(view).is_some() {
-        return;
-    }
     match view {
-        ApiCard::NoKey => wrapped(ui, RichText::new(tr("api.no_key")).color(MUTED)),
+        ApiCard::NoKey => {}
+        ApiCard::Error(text) if api_error_is_dim(text) => {}
         ApiCard::Pending => wrapped(ui, RichText::new(tr("api.pending")).color(MUTED)),
         ApiCard::Error(text) => {
-            let color = if api_error_is_dim(text) { MUTED } else { AMBER };
-            wrapped(ui, RichText::new(tr_args("api.error", &[("error", text.as_str())])).color(color));
+            wrapped(ui, RichText::new(tr_args("api.error", &[("error", text.as_str())])).color(AMBER));
         }
         ApiCard::Data { today, month, updated, error } => {
             egui::Frame::new()
@@ -574,19 +585,77 @@ mod tests {
     }
 
     #[test]
-    fn large_amount_fits_a_tile_at_420px() {
-        // 420 px window: 396 px content, three tiles with two 8 px gaps, minus margins and stroke.
-        let inner = tile_inner_width(tile_width(396.0, 8.0));
-        let ctx = egui::Context::default();
-        crate::ui::theme::apply(&ctx);
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let width = |size: f32| {
-                let font = egui::FontId::proportional(size);
-                ui.painter().layout_no_wrap("$12,345.67".to_string(), font, TEXT).size().x
+    fn large_amounts_keep_the_tile_size_at_420px() {
+        // 420 px window: 396 px content, three tiles with two 8 px gaps.
+        let width = tile_width(396.0, 8.0);
+        let tile = |value: &str, scale: f32| {
+            let ctx = egui::Context::default();
+            crate::ui::theme::apply(&ctx);
+            ctx.set_pixels_per_point(scale);
+            let figure = Figure {
+                kind: DetailKind::Month,
+                label: "MONAT".into(),
+                value: value.into(),
+                lines: vec![("82 Anfragen".into(), false)],
+                spark: Vec::new(),
+                share: None,
             };
-            assert!(width(fitted_size(width(24.0), inner)) <= inner);
-        });
-        out.textures_delta.clear();
+            let mut size = egui::Vec2::ZERO;
+            // Two frames: fonts and the scale factor apply from the second one on.
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    size = figure_card(ui, width, &figure, false).rect.size();
+                });
+                out.textures_delta.clear();
+            }
+            size
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let short = tile("$1.00", scale);
+            assert!((short.x - width).abs() < 1.0, "{short:?} vs {width}");
+            for amount in ["$12,345.67", "$1,234,567.89", "-$12,345.67"] {
+                // A wrapped amount would make the tile taller, an overflowing one wider.
+                let size = tile(amount, scale);
+                assert!((size - short).length() < 1.0, "{amount} at {scale}: {size:?} vs {short:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_marked_tile_has_a_focus_ring_of_its_own() {
+        let (plain, plain_inset) = focus_ring(false);
+        let (marked, inset) = focus_ring(true);
+        assert_eq!((plain.color, plain_inset), (CYAN, 0.0));
+        // The marked tile already has a cyan border: another colour, set inside it.
+        assert_ne!(marked.color, CYAN);
+        assert!(inset >= 2.0 && marked.width >= plain.width);
+        assert!(contrast_ratio(marked.color, highlight_fill()) >= 3.0);
+    }
+
+    #[test]
+    fn no_data_line_stays_away_from_a_pause_text() {
+        let bars = crate::ui::limit_bars::card_bars(None, None, 0);
+        assert!(shows_no_data_line(&bars, None));
+        assert!(!shows_no_data_line(&bars, Some("Max pausiert")));
+    }
+
+    #[test]
+    fn the_api_line_draws_nothing_for_notes() {
+        let height = |view: ApiCard| {
+            let ctx = egui::Context::default();
+            let mut used = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let top = ui.cursor().top();
+                api_line(ui, &view);
+                used = ui.cursor().top() - top;
+            });
+            out.textures_delta.clear();
+            used
+        };
+        assert_eq!(height(ApiCard::NoKey), 0.0);
+        assert_eq!(height(ApiCard::Error(ApiError::NotAvailable.to_string())), 0.0);
+        assert!(height(ApiCard::Pending) > 0.0);
+        assert!(height(ApiCard::Error(ApiError::Unauthorized.to_string())) > 0.0);
     }
 
     #[test]

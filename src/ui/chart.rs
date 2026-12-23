@@ -1,6 +1,6 @@
 //! The 30-day cost bars, drawn with the egui painter (no chart library).
 
-use eframe::egui::{self, CornerRadius, Rect, Sense, Shape, Stroke, pos2, vec2};
+use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 
 use super::theme::palette::{AMBER, CYAN, LINE, MUTED, NEUTRAL};
 use crate::format::format_date_by;
@@ -98,7 +98,29 @@ pub fn day_chart(ui: &mut egui::Ui, bars: &[DayBar]) {
     });
 }
 
-/// Cost bars without axis or tooltips for a tile: today amber, a day without cost a short stub.
+/// How one day of a mini history is painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SparkBar {
+    height: f32,
+    color: Color32,
+    outline: bool,
+}
+
+fn spark_bar(bar: &DayBar, max_nano: u64, height: f32) -> SparkBar {
+    // Requests without a price: a hollow bar like the dashed one in the detail chart.
+    if bar.unpriced_only {
+        return SparkBar { height: height * UNPRICED_FRACTION, color: MUTED, outline: true };
+    }
+    let (height, color) = if bar.cost_nano == 0 {
+        (2.0, LINE)
+    } else {
+        ((height * bar_fraction(bar.cost_nano, max_nano)).max(3.0), if bar.is_today { AMBER } else { CYAN })
+    };
+    SparkBar { height, color, outline: false }
+}
+
+/// Cost bars without axis or tooltips for a tile: today amber, a day without cost a short stub,
+/// a day with only unpriced requests a hollow bar.
 pub fn sparkline(ui: &mut egui::Ui, bars: &[DayBar], height: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -108,13 +130,13 @@ pub fn sparkline(ui: &mut egui::Ui, bars: &[DayBar], height: f32) {
     let max = bars.iter().map(|b| b.cost_nano).max().unwrap_or(0);
     for (i, bar) in bars.iter().enumerate() {
         let x = rect.left() + i as f32 * (bar_w + gap);
-        let (h, color) = if bar.cost_nano == 0 {
-            (2.0, LINE)
+        let spark = spark_bar(bar, max, height);
+        let r = Rect::from_min_max(pos2(x, rect.bottom() - spark.height), pos2(x + bar_w, rect.bottom()));
+        if spark.outline {
+            ui.painter().rect_stroke(r, 1, Stroke::new(1.0, spark.color), StrokeKind::Inside);
         } else {
-            ((height * bar_fraction(bar.cost_nano, max)).max(3.0), if bar.is_today { AMBER } else { CYAN })
-        };
-        let r = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar_w, rect.bottom()));
-        ui.painter().rect_filled(r, 1, color);
+            ui.painter().rect_filled(r, 1, spark.color);
+        }
     }
 }
 
@@ -125,6 +147,14 @@ mod tests {
 
     fn bar(cost_nano: u64, unpriced_only: bool) -> DayBar {
         DayBar { date: NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(), cost_nano, unpriced_only, is_today: false, free_requests: 0 }
+    }
+
+    #[test]
+    fn an_unpriced_day_does_not_look_like_an_idle_day() {
+        let idle = spark_bar(&bar(0, false), 100, 26.0);
+        let unpriced = spark_bar(&bar(0, true), 100, 26.0);
+        assert!(!idle.outline);
+        assert!(unpriced.outline && unpriced.height > idle.height && unpriced.color == MUTED);
     }
 
     #[test]
