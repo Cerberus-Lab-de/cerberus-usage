@@ -277,11 +277,10 @@ mod tests {
         week.stale = true;
         week.updated_at = NOW - 3600;
         let v = view(Some(bar(BarKind::Session, 23.0)), Some(week));
-        let at = chrono::DateTime::<Utc>::from_timestamp(NOW - 3600, 0).unwrap().with_timezone(&Local);
-        assert_eq!(
-            limits_tooltip(&v, NOW),
-            Some(format!("Sitzung 23 % · Woche 80 % · Stand {}", at.format("%H:%M")))
-        );
+        // An hour ago can be yesterday in the local zone, then the weekday is named too.
+        let local = |secs| chrono::DateTime::<Utc>::from_timestamp(secs, 0).unwrap().with_timezone(&Local);
+        let when = when_text(local(NOW - 3600), local(NOW));
+        assert_eq!(limits_tooltip(&v, NOW), Some(format!("Sitzung 23 % · Woche 80 % · Stand {when}")));
     }
 
     #[test]

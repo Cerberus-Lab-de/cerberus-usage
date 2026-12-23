@@ -134,7 +134,12 @@ pub fn big_limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
 }
 
 fn paint_bar(ui: &mut egui::Ui, bar: &CardBar, font: FontId, height: f32) {
-    ui.horizontal(|ui| {
+    // A row is as high as its largest text from the start. Otherwise the label is centred in a
+    // small row and a big figure placed after it hangs below.
+    let figure = ui.fonts_mut(|f| f.row_height(&font));
+    let row = vec2(ui.available_width(), figure.max(ui.spacing().interact_size.y));
+    ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_height(row.y);
         ui.label(RichText::new(&bar.label).color(TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !is_card_note(&bar.text) {
@@ -212,6 +217,39 @@ mod tests {
         for b in card_bars(Some(&view), None, NOW) {
             assert_eq!(b.text, tr("limits.only_scoped"));
             assert!(is_card_note(&b.text));
+        }
+    }
+
+    /// The vertical centre of each painted text of one bar row.
+    fn row_centres(draw: fn(&mut egui::Ui, &CardBar)) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        super::super::theme::apply(&ctx);
+        let bar = CardBar {
+            label: "Sitzung".into(),
+            percent: Some(40),
+            text: "bis 12:10".into(),
+            tone: BarTone::Cyan,
+            dim: false,
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| draw(ui, &bar));
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.pos.y + t.galley.rect.center().y),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn label_figure_and_note_share_one_centre_line() {
+        for draw in [limit_bar as fn(&mut egui::Ui, &CardBar), big_limit_bar] {
+            let centres = row_centres(draw);
+            assert_eq!(centres.len(), 3);
+            for c in &centres {
+                assert!((c - centres[0]).abs() <= 1.0, "{centres:?}");
+            }
         }
     }
 
