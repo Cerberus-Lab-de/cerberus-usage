@@ -15,6 +15,11 @@ path = "src/lib.rs"
 name = "cerberus-usage"
 path = "src/main.rs"
 
+# Console subsystem on purpose: Claude Code reads its stdout.
+[[bin]]
+name = "cerberus-usage-statusline"
+path = "src/bin/cerberus-usage-statusline.rs"
+
 [[bin]]
 name = "sign-release"
 path = "src/bin/sign-release.rs"

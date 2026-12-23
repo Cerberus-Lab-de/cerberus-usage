@@ -1,14 +1,18 @@
 //! Max limit data model: parsers for both external shapes, the merge of the two
 //! sources, and the view-model helpers the UI paints from.
 //!
-//! This module is pure: no `egui`, no `tr()`, no file or network I/O. It is meant
-//! to be usable from the tiny statusline bridge binary (a separate, small console
-//! exe) as well as from the full tray app, so it must stay a plain data/parsing
-//! layer. Source A (the statusline bridge) and source B (the `/usage` endpoint
+//! This module uses no `egui`, no `tr()` and no network. It is used by the tiny
+//! statusline bridge binary (a separate, small console exe) as well as by the full
+//! tray app, so it must stay a plain data layer; the only file it touches is the
+//! bridge's [`STATUSLINE_FILE`]. Source A (the statusline bridge) and source B (the `/usage` endpoint
 //! client) each build a [`LimitSnapshot`]; [`merge`] combines up to one snapshot
 //! from each into the [`LimitsView`] the UI renders.
 
+use std::path::Path;
+
 use serde_json::Value;
+
+use crate::io_retry::{retry_transient, write_atomic};
 
 /// How urgently a window should be shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,9 +203,12 @@ pub fn parse_usage_response(body: &str, now: i64) -> Result<LimitSnapshot, Forma
 ///
 /// # Example
 ///
+/// The shape is the one Claude Code documents: `used_percentage` (0..=100) and
+/// `resets_at` in Unix epoch seconds (not the RFC3339 strings of source B).
+///
 /// ```text
-/// {"rate_limits":{"five_hour":{"percent":23,"resets_at":"2026-11-08T11:10:00Z"},
-///                 "seven_day":{"percent":80,"resets_at":"2026-11-09T16:00:00Z"}}}
+/// {"rate_limits":{"five_hour":{"used_percentage":23,"resets_at":1794136200},
+///                 "seven_day":{"used_percentage":80,"resets_at":1794240000}}}
 /// ```
 /// gives `five_hour == Some(RawWindow { percent: 23.0, resets_at: 1794136200 })`
 /// and `seven_day == Some(RawWindow { percent: 80.0, resets_at: 1794240000 })`.
@@ -327,6 +334,96 @@ pub fn window_key(resets_at: i64) -> i64 {
     resets_at.saturating_add(1800) / 3600
 }
 
+// --- source A: the status line bridge ------------------------------------------
+
+/// File in the data folder that the bridge writes and the app reads:
+/// `{"five_hour":{"percent":..,"resets_at":..,"updated_at":..}|null,"seven_day":..}`.
+pub const STATUSLINE_FILE: &str = "limits-statusline.json";
+
+/// Unchanged values are not written again before this much time has passed.
+const REWRITE_AFTER_S: i64 = 30;
+
+/// One run of the bridge: stores the windows found in Claude Code's status line
+/// JSON and returns the line to print. Input without any window leaves the file
+/// alone, and a window missing from the input keeps its stored value. A failed
+/// write is ignored: the line still shows what came in.
+pub fn run_statusline(stdin_text: &str, data_dir: &Path, now: i64) -> String {
+    let input = parse_statusline_input(stdin_text);
+    if input.five_hour.is_some() || input.seven_day.is_some() {
+        store_statusline(&input, data_dir, now);
+    }
+    statusline_line(input.five_hour, input.seven_day)
+}
+
+/// Reads what the bridge stored. `None` when the file is missing, cut off,
+/// garbage or holds no complete window.
+pub fn read_statusline_file(dir: &Path) -> Option<LimitSnapshot> {
+    let path = dir.join(STATUSLINE_FILE);
+    let bytes = retry_transient(|| std::fs::read(&path)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let session = stored_window(value.get("five_hour"));
+    let week = stored_window(value.get("seven_day"));
+    if session.is_none() && week.is_none() {
+        return None;
+    }
+    Some(LimitSnapshot { source: LimitSource::Statusline, session, week, scoped: Vec::new() })
+}
+
+/// The `5h 23 % · 7d 80 %` line; a missing window shows as a dash.
+fn statusline_line(five_hour: Option<RawWindow>, seven_day: Option<RawWindow>) -> String {
+    let text = |w: Option<RawWindow>| match w {
+        Some(w) => format!("{:.0} %", w.percent.round()),
+        None => "\u{2013}".to_string(),
+    };
+    format!("5h {} \u{b7} 7d {}", text(five_hour), text(seven_day))
+}
+
+fn store_statusline(input: &StatuslineInput, data_dir: &Path, now: i64) {
+    let old = read_statusline_file(data_dir);
+    let old_session = old.as_ref().and_then(|s| s.session);
+    let old_week = old.as_ref().and_then(|s| s.week);
+
+    let unchanged = |new: Option<RawWindow>, old: Option<LimitWindow>| match (new, old) {
+        (None, _) => true,
+        (Some(new), Some(old)) => {
+            new.percent == old.percent
+                && new.resets_at == old.resets_at
+                && (0..REWRITE_AFTER_S).contains(&now.saturating_sub(old.updated_at))
+        }
+        (Some(_), None) => false,
+    };
+    if unchanged(input.five_hour, old_session) && unchanged(input.seven_day, old_week) {
+        return;
+    }
+
+    let entry = |new: Option<RawWindow>, old: Option<LimitWindow>| {
+        new.map(|w| (w.percent, w.resets_at, now))
+            .or_else(|| old.map(|w| (w.percent, w.resets_at, w.updated_at)))
+            .map(|(percent, resets_at, updated_at)| {
+                serde_json::json!({
+                    "percent": percent,
+                    "resets_at": resets_at,
+                    "updated_at": updated_at,
+                })
+            })
+    };
+    let file = serde_json::json!({
+        "five_hour": entry(input.five_hour, old_session),
+        "seven_day": entry(input.seven_day, old_week),
+    });
+    let _ = write_atomic(&data_dir.join(STATUSLINE_FILE), file.to_string().as_bytes());
+}
+
+fn stored_window(v: Option<&Value>) -> Option<LimitWindow> {
+    let v = v?;
+    Some(LimitWindow {
+        percent: number_as_percent(v.get("percent")?)?,
+        resets_at: v.get("resets_at")?.as_i64()?,
+        severity: LimitSeverity::Normal,
+        updated_at: v.get("updated_at")?.as_i64()?,
+    })
+}
+
 // --- internal parsing helpers -------------------------------------------------
 
 /// A JSON number, clamped to the 0..=100 percent range. Anything that is not a
@@ -374,11 +471,11 @@ fn scoped_model_name(item: &Value) -> Option<String> {
 }
 
 /// Builds a `RawWindow` from a statusline `rate_limits.<window>` entry:
-/// `percent`, `resets_at`.
+/// `used_percentage`, `resets_at` (positive Unix epoch seconds).
 fn raw_window_from_value(v: Option<&Value>) -> Option<RawWindow> {
     let v = v?;
-    let percent = number_as_percent(v.get("percent")?)?;
-    let resets_at = resets_at_from(v.get("resets_at")?)?;
+    let percent = number_as_percent(v.get("used_percentage")?)?;
+    let resets_at = v.get("resets_at")?.as_i64().filter(|t| *t > 0)?;
     Some(RawWindow { percent, resets_at })
 }
 
@@ -591,8 +688,9 @@ mod tests {
 
     #[test]
     fn statusline_input_full() {
-        let text = r#"{"rate_limits":{"five_hour":{"percent":23,"resets_at":"2026-11-08T11:10:00Z"},
-                        "seven_day":{"percent":80,"resets_at":"2026-11-09T16:00:00Z"}}}"#;
+        // Field names and units as documented for the Claude Code status line.
+        let text = r#"{"rate_limits":{"five_hour":{"used_percentage":23,"resets_at":1794136200},
+                        "seven_day":{"used_percentage":80,"resets_at":1794240000}}}"#;
         let input = parse_statusline_input(text);
         assert_eq!(
             input,
@@ -608,14 +706,21 @@ mod tests {
         let no_rate_limits = r#"{"model":"opus"}"#;
         assert_eq!(parse_statusline_input(no_rate_limits), StatuslineInput::default());
 
-        let one_window = r#"{"rate_limits":{"five_hour":{"percent":23,"resets_at":"2026-11-08T11:10:00Z"}}}"#;
+        let one_window = r#"{"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1794136200}}}"#;
         let input = parse_statusline_input(one_window);
-        assert_eq!(input.five_hour, Some(RawWindow { percent: 23.0, resets_at: SESSION_RESETS_AT }));
+        assert_eq!(input.five_hour, Some(RawWindow { percent: 23.5, resets_at: SESSION_RESETS_AT }));
         assert_eq!(input.seven_day, None);
 
-        let string_percent =
-            r#"{"rate_limits":{"five_hour":{"percent":"23","resets_at":"2026-11-08T11:10:00Z"}}}"#;
-        assert_eq!(parse_statusline_input(string_percent).five_hour, None);
+        for bad in [
+            r#"{"used_percentage":"23","resets_at":1794136200}"#,
+            r#"{"used_percentage":23,"resets_at":"soon"}"#,
+            r#"{"used_percentage":23}"#,
+            r#"{"used_percentage":23,"resets_at":-1}"#,
+            "null",
+        ] {
+            let text = format!(r#"{{"rate_limits":{{"five_hour":{bad}}}}}"#);
+            assert_eq!(parse_statusline_input(&text).five_hour, None, "{bad}");
+        }
 
         assert_eq!(parse_statusline_input("not json"), StatuslineInput::default());
         assert_eq!(parse_statusline_input(""), StatuslineInput::default());
@@ -819,5 +924,158 @@ mod tests {
 
     fn now_const() -> i64 {
         1_700_010_000
+    }
+
+    // --- status line bridge ------------------------------------------------------
+
+    fn stdin_with(five: Option<f32>, seven: Option<f32>) -> String {
+        let mut limits = serde_json::Map::new();
+        if let Some(p) = five {
+            limits.insert(
+                "five_hour".into(),
+                serde_json::json!({"used_percentage": p, "resets_at": SESSION_RESETS_AT}),
+            );
+        }
+        if let Some(p) = seven {
+            limits.insert(
+                "seven_day".into(),
+                serde_json::json!({"used_percentage": p, "resets_at": WEEK_RESETS_AT}),
+            );
+        }
+        serde_json::json!({ "rate_limits": limits }).to_string()
+    }
+
+    const DASHES: &str = "5h \u{2013} \u{b7} 7d \u{2013}";
+
+    #[test]
+    fn line_with_both_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = run_statusline(&stdin_with(Some(23.0), Some(80.0)), dir.path(), now_const());
+        assert_eq!(line, "5h 23 % \u{b7} 7d 80 %");
+
+        let snap = read_statusline_file(dir.path()).unwrap();
+        assert_eq!(snap.source, LimitSource::Statusline);
+        assert!(snap.scoped.is_empty());
+        let now = now_const();
+        assert_eq!(snap.session, Some(window(23.0, SESSION_RESETS_AT, LimitSeverity::Normal, now)));
+        assert_eq!(snap.week, Some(window(80.0, WEEK_RESETS_AT, LimitSeverity::Normal, now)));
+    }
+
+    #[test]
+    fn line_with_one_window_dashes_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = run_statusline(&stdin_with(Some(23.6), None), dir.path(), now_const());
+        assert_eq!(line, "5h 24 % \u{b7} 7d \u{2013}");
+        let line = run_statusline(&stdin_with(None, Some(80.2)), dir.path(), now_const());
+        assert_eq!(line, "5h \u{2013} \u{b7} 7d 80 %");
+    }
+
+    #[test]
+    fn run_statusline_creates_the_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("sub").join("config");
+        run_statusline(&stdin_with(Some(1.0), None), &data, now_const());
+        assert!(data.join(STATUSLINE_FILE).is_file());
+    }
+
+    #[test]
+    fn missing_rate_limits_leaves_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        run_statusline(&stdin_with(Some(23.0), Some(80.0)), dir.path(), now_const());
+        let path = dir.path().join(STATUSLINE_FILE);
+        let before = std::fs::read(&path).unwrap();
+        for text in [r#"{"model":"opus"}"#, r#"{"rate_limits":{}}"#] {
+            assert_eq!(run_statusline(text, dir.path(), now_const() + 100), DASHES);
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{text}");
+        }
+    }
+
+    #[test]
+    fn single_missing_window_keeps_old_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_const();
+        run_statusline(&stdin_with(Some(23.0), Some(80.0)), dir.path(), now);
+        run_statusline(&stdin_with(Some(30.0), None), dir.path(), now + 100);
+        let snap = read_statusline_file(dir.path()).unwrap();
+        assert_eq!(snap.session.unwrap().percent, 30.0);
+        assert_eq!(snap.session.unwrap().updated_at, now + 100);
+        assert_eq!(snap.week, Some(window(80.0, WEEK_RESETS_AT, LimitSeverity::Normal, now)));
+    }
+
+    #[test]
+    fn invalid_json_leaves_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATUSLINE_FILE);
+        assert_eq!(run_statusline("not json", dir.path(), now_const()), DASHES);
+        assert!(!path.exists(), "nothing to store, nothing created");
+
+        run_statusline(&stdin_with(Some(23.0), None), dir.path(), now_const());
+        let before = std::fs::read(&path).unwrap();
+        for text in ["not json", "", "{\"rate_limits\":"] {
+            assert_eq!(run_statusline(text, dir.path(), now_const() + 100), DASHES);
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn unchanged_values_within_30s_do_not_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATUSLINE_FILE);
+        let now = now_const();
+        let stdin = stdin_with(Some(23.5), Some(41.2));
+        run_statusline(&stdin, dir.path(), now);
+        // An mtime far in the past makes any rewrite visible, without sleeping.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let backdate = || {
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        };
+        let mtime = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        backdate();
+
+        run_statusline(&stdin, dir.path(), now + 29);
+        run_statusline(&stdin_with(Some(23.5), None), dir.path(), now + 29);
+        assert_eq!(mtime(), old);
+
+        // 30 s later the observation time is refreshed.
+        run_statusline(&stdin, dir.path(), now + 30);
+        assert_ne!(mtime(), old);
+        assert_eq!(read_statusline_file(dir.path()).unwrap().session.unwrap().updated_at, now + 30);
+
+        // A changed value is written at once.
+        backdate();
+        run_statusline(&stdin_with(Some(24.0), Some(41.2)), dir.path(), now + 31);
+        assert_ne!(mtime(), old);
+
+        // A stored time in the future (clock set back) is not trusted.
+        backdate();
+        run_statusline(&stdin_with(Some(24.0), Some(41.2)), dir.path(), now - 100);
+        assert_ne!(mtime(), old);
+    }
+
+    #[test]
+    fn reader_tolerates_partial_and_leftover_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_statusline_file(dir.path()), None, "missing");
+        let path = dir.path().join(STATUSLINE_FILE);
+        for garbage in [
+            "",
+            r#"{"five_hour":{"percent":2"#,
+            "not json",
+            "[]",
+            r#"{"five_hour":null,"seven_day":null}"#,
+            r#"{"five_hour":{"percent":23}}"#,
+        ] {
+            std::fs::write(&path, garbage).unwrap();
+            assert_eq!(read_statusline_file(dir.path()), None, "{garbage:?}");
+        }
+
+        // A tmp file left by a killed writer does not get in the way.
+        let tmp = dir.path().join(format!("{STATUSLINE_FILE}.tmp"));
+        std::fs::write(&tmp, "{half").unwrap();
+        run_statusline(&stdin_with(Some(23.0), None), dir.path(), now_const());
+        let snap = read_statusline_file(dir.path()).unwrap();
+        assert_eq!(snap.session.unwrap().percent, 23.0);
+        assert_eq!(snap.week, None);
+        assert!(!tmp.exists());
     }
 }
