@@ -44,7 +44,7 @@ use crate::secrets::{KeyringStore, SecretError, SecretStore, Slot, validate_key}
 use crate::tray::{CloseAction, Tray, TooltipInput, WindowControl, icon_state, tooltip};
 use crate::view::{
     DetailKind, EscTarget, GrowAction, GrowState, differs_from_request, esc_may_close, esc_target, grow_cap, growth_for,
-    mode_card_with_routing, shrink_to, toggle_detail,
+    mode_card_for, shrink_to, toggle_detail,
 };
 use banners::{BannerAction, BannerEvent, BannerInput, BannerItem, banner_items, banner_strip, week_banner};
 use details::{DetailData, DetailView, animated_area, effective_tab};
@@ -60,6 +60,7 @@ const START_GRACE: Duration = Duration::from_secs(15);
 const STARTED_NOTICE_TTL: Duration = Duration::from_secs(8);
 
 pub use crate::view::ModeDisplay;
+use crate::detect::Detected;
 
 /// What to show as the current mode. `started_by_app` is the mode of the last start by this app.
 /// `free_window_open` is the shared tracker's answer to "is a FreeLLM window currently open" —
@@ -76,6 +77,26 @@ pub fn mode_display(started_by_app: Option<Mode>, running: bool, free_window_ope
         None if free_window_open => ModeDisplay::FreeLlm,
         None => ModeDisplay::Unknown,
     }
+}
+
+/// Lays what the detector found over `base` (the answer of [`mode_display`]). The detector only
+/// ever moves the display towards more cost, except where nothing was known. The flag says that the
+/// shown mode comes from the detector.
+pub fn with_detection(base: ModeDisplay, detected: Option<Detected>) -> (ModeDisplay, bool) {
+    let found = match detected {
+        _ if base == ModeDisplay::Closed => return (base, false),
+        None | Some(Detected::Unverified) => return (base, false),
+        Some(Detected::Unknown) => return (ModeDisplay::Unknown, false),
+        Some(Detected::Max) => ModeDisplay::Max,
+        Some(Detected::FreeLlm) => ModeDisplay::FreeLlm,
+        Some(Detected::ApiKey) => ModeDisplay::ApiKey,
+    };
+    let cost = |m: ModeDisplay| match m {
+        ModeDisplay::ApiKey => 2,
+        ModeDisplay::FreeLlm => 1,
+        _ => 0,
+    };
+    if base == ModeDisplay::Unknown || cost(found) > cost(base) { (found, true) } else { (base, false) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +158,11 @@ pub struct AppState {
     running: Option<bool>,
     /// Whether the shared FreeLLM tracker currently has an open window, read once per frame.
     free_window_open: bool,
+    /// The last answer of the detector and whether the processes differed.
+    detected: Option<(Detected, bool)>,
+    /// The shown mode comes from the detector, not from a start by this app.
+    pub mode_detected: bool,
+    pub mode_mixed: bool,
     /// Whether a customer vault is currently open while a FreeLLM window is active, read once per
     /// frame from the same shared state. Drives the locked-vault banner and tooltip line.
     locked_vault_open: bool,
@@ -208,6 +234,9 @@ impl AppState {
             started_by_app: None,
             running: None,
             free_window_open: false,
+            detected: None,
+            mode_detected: false,
+            mode_mixed: false,
             locked_vault_open: false,
             ignore_closed_until: None,
             launching: None,
@@ -330,11 +359,20 @@ impl AppState {
     }
 
     fn recompute_mode(&mut self) {
-        self.mode = match self.running {
+        let base = match self.running {
             // No real answer yet (check blocked, settings unreadable): never claim "closed".
             None => ModeDisplay::Unknown,
             Some(running) => mode_display(self.started_by_app, running, self.free_window_open),
         };
+        let found = self.running.and(self.detected);
+        (self.mode, self.mode_detected) = with_detection(base, found.map(|(d, _)| d));
+        self.mode_mixed = self.mode != ModeDisplay::Closed && found.is_some_and(|(_, mixed)| mixed);
+    }
+
+    /// Latest answer of the detector.
+    pub fn apply_detected(&mut self, detected: Option<(Detected, bool)>) {
+        self.detected = detected;
+        self.recompute_mode();
     }
 
     /// Reads the shared FreeLLM/vault state once per frame (the caller holds the lock only long
@@ -379,6 +417,8 @@ impl AppState {
 
     fn apply_started(&mut self, mode: Mode, now: Instant) {
         self.started_by_app = Some(mode);
+        // What was found before belongs to the Obsidian that has just been replaced.
+        self.detected = None;
         self.running = Some(true);
         self.ignore_closed_until = Some(now + START_GRACE);
         self.recompute_mode();
@@ -879,6 +919,57 @@ fn spawn_mode_poller(ctx: egui::Context, shared: crate::freellm_windows::SharedF
     running
 }
 
+/// The detector's answer as one byte: 0 nothing, else the result plus [`MIXED`].
+const MIXED: u8 = 0x10;
+const DETECTED: [Detected; 5] =
+    [Detected::Max, Detected::Unverified, Detected::FreeLlm, Detected::Unknown, Detected::ApiKey];
+
+fn detected_code(found: Option<(Detected, bool)>) -> u8 {
+    found.map_or(0, |(d, mixed)| {
+        let index = DETECTED.iter().position(|&x| x == d).unwrap_or(1);
+        index as u8 + 1 + if mixed { MIXED } else { 0 }
+    })
+}
+
+fn detected_answer(code: u8) -> Option<(Detected, bool)> {
+    let index = usize::from(code & !MIXED).checked_sub(1)?;
+    DETECTED.get(index).map(|&d| (d, code & MIXED != 0))
+}
+
+/// Looks in the background at how the running Obsidian is billed (`detector`). A thread of its own,
+/// because asking the CLI can take seconds.
+fn spawn_detector(ctx: egui::Context) -> Arc<AtomicU8> {
+    let found = Arc::new(AtomicU8::new(0));
+    let out = found.clone();
+    std::thread::spawn(move || {
+        let sys = WindowsSystem { settings_path: crate::settings::default_path().ok() };
+        let folder = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let places = crate::detector::Places {
+            user_profile: folder("USERPROFILE"),
+            program_files: folder("ProgramFiles"),
+            obsidian_json: crate::vaults::obsidian_json_path(),
+        };
+        let mut detector = crate::detector::Detector::default();
+        loop {
+            if let Some(image) = sys.current_image_name() {
+                let configured = sys.settings_path.as_deref().and_then(|p| crate::settings::load(p).0.freellm_url);
+                let url = configured
+                    .and_then(|u| crate::freellm::parse_local_url(&u).ok())
+                    .or_else(|| crate::freellm::parse_local_url(crate::freellm::DEFAULT_URL).ok());
+                if let Some(url) = url {
+                    let answer = detector.detect(&crate::detector::WindowsSource, &places, &image, &url, Instant::now());
+                    let code = detected_code(answer);
+                    if out.swap(code, Ordering::Relaxed) != code {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            std::thread::sleep(MODE_POLL_INTERVAL);
+        }
+    });
+    found
+}
+
 /// The switch of the usage poller and its events. Without Claude's folder no thread is started;
 /// with it the thread runs and stays idle while the switch is off.
 fn start_limits_poller(
@@ -924,6 +1015,8 @@ pub struct CerberusApp {
     state: AppState,
     snapshots: Receiver<Snapshot>,
     obsidian_running: Arc<AtomicU8>,
+    /// The detector's answer, see [`detected_answer`].
+    detected: Arc<AtomicU8>,
     launch_rx: Option<Receiver<LaunchMsg>>,
     /// The locked-vault banner's "close Obsidian" action, running on its own thread.
     close_rx: Option<Receiver<LaunchOutcome>>,
@@ -1059,6 +1152,7 @@ impl CerberusApp {
             Arc::clone(&launch_flag),
             move || update_ctx.request_repaint(),
         );
+        let detected = spawn_detector(ctx.clone());
         let obsidian_running = spawn_mode_poller(ctx, free.clone());
 
         // Read once here; the per-frame code only looks at the cached flags.
@@ -1102,6 +1196,7 @@ impl CerberusApp {
             state,
             snapshots,
             obsidian_running,
+            detected,
             launch_rx: None,
             close_rx: None,
             free,
@@ -1208,6 +1303,7 @@ impl CerberusApp {
             (guard.tracker.free_running(), guard.locked_vault_open)
         };
         self.state.apply_free_state(free_window_open, locked_vault_open);
+        self.state.apply_detected(detected_answer(self.detected.load(Ordering::Relaxed)));
         self.state.tick_notice(now);
         self.poll_limits(ctx);
         if let (Some(tray), Some(snapshot)) = (self.tray.as_mut(), &self.state.snapshot) {
@@ -1562,7 +1658,12 @@ impl CerberusApp {
         let mut missing = self.freellm_is_missing(ctx).then(cockpit::FreeLlmMissing::default);
         if let Some(mode) = cockpit::mode_card_ui(
             ui,
-            mode_card_with_routing(self.state.mode, !self.routing_names.is_empty()),
+            mode_card_for(
+                        self.state.mode,
+                        !self.routing_names.is_empty(),
+                        self.state.mode_detected,
+                        self.state.mode_mixed,
+                    ),
             cockpit::highlighted(self.state.mode, paused),
             self.state.launching,
             self.update.start_block_reason().as_deref(),
@@ -1729,6 +1830,44 @@ mod tests {
     use super::*;
     use crate::cards::{update_settings, with_limits};
     use std::cell::RefCell;
+
+    #[test]
+    fn detection_fills_the_unknown_and_only_moves_towards_cost() {
+        use ModeDisplay as M;
+        let with = |base, d| with_detection(base, d);
+        assert_eq!(with(M::Unknown, Some(Detected::Max)), (M::Max, true));
+        assert_eq!(with(M::Unknown, Some(Detected::ApiKey)), (M::ApiKey, true));
+        assert_eq!(with(M::Unknown, Some(Detected::Unverified)), (M::Unknown, false));
+        assert_eq!(with(M::Unknown, None), (M::Unknown, false));
+        assert_eq!(with(M::Max, Some(Detected::ApiKey)), (M::ApiKey, true));
+        assert_eq!(with(M::Max, Some(Detected::FreeLlm)), (M::FreeLlm, true));
+        assert_eq!(with(M::Max, Some(Detected::Unknown)), (M::Unknown, false));
+        assert_eq!(with(M::Max, Some(Detected::Unverified)), (M::Max, false));
+        assert_eq!(with(M::ApiKey, Some(Detected::Max)), (M::ApiKey, false));
+        assert_eq!(with(M::FreeLlm, Some(Detected::Max)), (M::FreeLlm, false));
+        assert_eq!(with(M::Closed, Some(Detected::ApiKey)), (M::Closed, false));
+    }
+
+    #[test]
+    fn a_new_start_drops_what_was_detected_before() {
+        let mut s = AppState::new();
+        let now = Instant::now();
+        s.apply_running(true, now);
+        s.apply_detected(Some((Detected::ApiKey, true)));
+        assert_eq!((s.mode, s.mode_detected, s.mode_mixed), (ModeDisplay::ApiKey, true, true));
+        s.apply_started(Mode::Max, now);
+        assert_eq!((s.mode, s.mode_detected, s.mode_mixed), (ModeDisplay::Max, false, false));
+    }
+
+    #[test]
+    fn the_detector_byte_round_trips() {
+        assert_eq!(detected_answer(detected_code(None)), None);
+        for d in DETECTED {
+            for mixed in [false, true] {
+                assert_eq!(detected_answer(detected_code(Some((d, mixed)))), Some((d, mixed)));
+            }
+        }
+    }
 
     #[test]
     fn mode_unknown_if_running_but_not_started_by_app() {

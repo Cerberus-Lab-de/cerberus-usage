@@ -32,6 +32,10 @@ pub mod freellm;
 pub mod freellm_install;
 pub mod freellm_windows;
 pub mod vaults;
+pub mod detect;
+pub mod detector;
+#[cfg(windows)]
+pub mod proc_env;
 pub mod limits;
 pub mod limits_api;
 pub mod statusline_setup;

@@ -923,7 +923,7 @@ mod tests {
     }
 
     /// Modules whose texts come from the language files, outside the window code.
-    const NON_UI_MODULES: [&str; 22] = ["freellm_install", 
+    const NON_UI_MODULES: [&str; 25] = ["freellm_install", "detect", "detector", "proc_env", 
         "format", "cards", "view", "report", "worker", "analytics", "update", "update_worker", "paths", "paths_ui",
         "secrets", "settings", "cleanup", "crash", "single_instance", "launcher", "balance", "log_scan",
         "config_store", "statusline_setup", "limits_api",

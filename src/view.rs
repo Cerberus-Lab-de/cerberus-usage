@@ -79,6 +79,22 @@ pub fn mode_card_with_routing(m: ModeDisplay, routing_active: bool) -> ModeCard 
     mode_card(m)
 }
 
+/// [`mode_card_with_routing`] with the hint for a mode the app found out on its own, or for
+/// processes that differ. The routing warning and the "unknown" hint stay as they are.
+pub fn mode_card_for(m: ModeDisplay, routing_active: bool, detected: bool, mixed: bool) -> ModeCard {
+    let card = mode_card_with_routing(m, routing_active);
+    let key = match m {
+        ModeDisplay::Unknown | ModeDisplay::Closed => return card,
+        ModeDisplay::Max if routing_active => return card,
+        _ if mixed => "view.mode.mixed.hint",
+        _ if !detected => return card,
+        ModeDisplay::Max => "view.mode.max.detected",
+        ModeDisplay::ApiKey => "view.mode.api_key.detected",
+        ModeDisplay::FreeLlm => "view.mode.freellm.detected",
+    };
+    ModeCard { hint: tr(key), ..card }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailKind {
     Today,
