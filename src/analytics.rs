@@ -77,19 +77,30 @@ impl std::error::Error for NetError {}
 pub trait Http {
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), NetError>;
 
+    /// GET returning the status and the raw bytes, or `None` in place of a body longer than
+    /// `max_bytes`, so a caller can tell that from a failed request. The default goes through
+    /// [`Http::get`]; transports that can stream override it.
+    fn get_capped(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<(u16, Option<Vec<u8>>), NetError> {
+        let (status, body) = self.get(url, headers)?;
+        Ok((status, (body.len() <= max_bytes).then(|| body.into_bytes())))
+    }
+
     /// GET returning raw bytes, at most `max_bytes` (an oversized body is an error). The default
-    /// goes through [`Http::get`]; transports that can stream override it.
+    /// goes through [`Http::get_capped`].
     fn get_bytes(
         &self,
         url: &str,
         headers: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), NetError> {
-        let (status, body) = self.get(url, headers)?;
-        if body.len() > max_bytes {
-            return Err(NetError(tr("net.too_large")));
-        }
-        Ok((status, body.into_bytes()))
+        let (status, body) = self.get_capped(url, headers, max_bytes)?;
+        let body = body.ok_or_else(|| NetError(tr("net.too_large")))?;
+        Ok((status, body))
     }
 }
 
@@ -129,7 +140,33 @@ pub(crate) fn net_error(e: ureq::Error) -> NetError {
     )
 }
 
+/// The body, or `None` when it is longer than `max_bytes`.
+fn read_capped(body: &mut ureq::Body, max_bytes: usize) -> Result<Option<Vec<u8>>, NetError> {
+    // One byte more than allowed: the reader refuses a body that ends exactly at its limit.
+    match body.with_config().limit(max_bytes as u64 + 1).read_to_vec() {
+        Ok(bytes) => Ok((bytes.len() <= max_bytes).then_some(bytes)),
+        Err(ureq::Error::BodyExceedsLimit(_)) => Ok(None),
+        Err(e) => Err(net_error(e)),
+    }
+}
+
 impl Http for UreqHttp {
+    fn get_capped(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<(u16, Option<Vec<u8>>), NetError> {
+        let mut request = self.agent.get(url);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut response = request.call().map_err(net_error)?;
+        let status = response.status().as_u16();
+        let body = read_capped(response.body_mut(), max_bytes)?;
+        Ok((status, body))
+    }
+
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), NetError> {
         let mut request = self.agent.get(url);
         for (name, value) in headers {
@@ -676,6 +713,15 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_body_over_the_cap_is_told_apart_from_a_failed_read() {
+        for (length, fits) in [(0, true), (7, true), (8, true), (9, false), (100, false)] {
+            let mut body = ureq::Body::builder().data(vec![b'x'; length]);
+            let got = super::read_capped(&mut body, 8).unwrap();
+            assert_eq!(got.map(|b| b.len()), fits.then_some(length), "{length}");
+        }
+    }
+
     use super::testing::*;
     use super::*;
     use chrono::FixedOffset;

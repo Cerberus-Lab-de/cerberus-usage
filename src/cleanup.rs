@@ -16,7 +16,8 @@ const APP_EXE: &str = "cerberus-usage.exe";
 
 /// Files in `config` that are not in [`DATA_FILES`] (they are never moved from an old data folder).
 /// Each can also be left behind as `.tmp` (a cut-short save) or `.bad` (moved aside as unreadable).
-const CLEANUP_EXTRA_FILES: [&str; 3] = ["freellm-windows.json", "limits-statusline.json", "limits-api.json"];
+const CLEANUP_EXTRA_FILES: [&str; 4] =
+    ["freellm-windows.json", "limits-statusline.json", "limits-api.json", "limits-api-wait.json"];
 
 /// Deletes both legacy key slots and the data folders. Returns problem lines (they only go to
 /// `crash.log`); never panics. A folder that does not exist is not a problem.
@@ -196,7 +197,7 @@ mod tests {
     }
 
     /// The files 1.2 added to the data folder, spelled out so a name lost from the list shows here.
-    const NEW_IN_1_2: [&str; 9] = [
+    const NEW_IN_1_2: [&str; 12] = [
         "freellm-windows.json",
         "freellm-windows.json.tmp",
         "freellm-windows.json.bad",
@@ -206,6 +207,9 @@ mod tests {
         "limits-api.json",
         "limits-api.json.tmp",
         "limits-api.json.bad",
+        "limits-api-wait.json",
+        "limits-api-wait.json.tmp",
+        "limits-api-wait.json.bad",
     ];
 
     #[test]

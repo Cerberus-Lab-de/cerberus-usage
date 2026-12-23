@@ -277,6 +277,7 @@ fn remove_click(paths: &StatusLinePaths, now: i64) -> Notice {
     match statusline_setup::remove(&paths.settings, &paths.bridge, now) {
         Ok(RemoveOutcome::Removed) => info("limits.drawer.sl_removed"),
         Ok(RemoveOutcome::NothingToRemove | RemoveOutcome::NotOurs) => info("limits.drawer.sl_unchanged"),
+        Ok(RemoveOutcome::Edited) => info("limits.drawer.sl_edited"),
         Err(e) => setup_error_note(e),
     }
 }
@@ -554,6 +555,7 @@ impl CerberusApp {
                 }
             }
             StatusLineState::Ours if outdated => warn(ui, &tr("limits.drawer.sl_outdated")),
+            StatusLineState::Edited => warn(ui, &tr("limits.drawer.sl_edited")),
             StatusLineState::Unreadable => warn(ui, &tr("limits.drawer.sl_unreadable")),
             _ => {}
         }
@@ -1353,6 +1355,7 @@ mod tests {
         assert_eq!(buttons(StatusLineState::Free), (true, false));
         assert_eq!(buttons(StatusLineState::NoSettingsFile), (true, false));
         assert_eq!(buttons(StatusLineState::Ours), (false, true));
+        assert_eq!(buttons(StatusLineState::Edited), (false, false));
         assert_eq!(buttons(StatusLineState::Foreign { command: "x".into() }), (false, false));
         assert_eq!(buttons(StatusLineState::Unreadable), (false, false));
     }

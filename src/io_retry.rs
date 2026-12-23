@@ -4,7 +4,10 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+
+use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
 /// Total attempts, including the first one.
 const TRIES: u32 = 5;
@@ -62,6 +65,35 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Creates a new, empty file `<path>.cu-<process>-<n>.tmp` for writing. It never opens a file that
+/// is already there, so the caller owns it and may remove it.
+pub(crate) fn create_unique_tmp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut tries = 0;
+    loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".cu-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let name = PathBuf::from(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&name) {
+            Ok(file) => return Ok((name, file)),
+            // Left over from an earlier process with the same id.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Renames `from` to `to` in one step, but only if there is nothing at `to`: a file that is there
+/// is never replaced, the error is then `AlreadyExists`.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both strings are valid NUL-terminated UTF-16 and live across the call.
+    let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if moved == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Creates (or truncates) the tmp file for writing and shares it with nobody: while it is open, any
@@ -149,6 +181,34 @@ mod tests {
         assert!(write_atomic(&path, b"new").is_err());
         drop(held);
         assert!(tmp.exists(), "the other writer's tmp was deleted");
+    }
+
+    #[test]
+    fn a_unique_tmp_never_reuses_a_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("file.json");
+        let (first, mut file) = create_unique_tmp(&path).unwrap();
+        file.write_all(b"one").unwrap();
+        let (second, _other) = create_unique_tmp(&path).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), path.parent());
+        assert_ne!(first, dir.path().join("file.json.tmp"));
+        drop(file);
+        assert_eq!(fs::read(&first).unwrap(), b"one");
+    }
+
+    #[test]
+    fn rename_new_never_replaces() {
+        let dir = tempdir().unwrap();
+        let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"theirs").unwrap();
+        assert_eq!(rename_new(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).unwrap(), b"theirs");
+        fs::remove_file(&to).unwrap();
+        rename_new(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
     }
 
     fn err(code: i32) -> io::Error {

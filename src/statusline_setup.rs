@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::io_retry::{retry_transient, write_atomic};
+use crate::io_retry::{create_unique_tmp, rename_new, retry_transient};
 use crate::paths;
 
 /// File name of the bridge exe that sits beside the app.
@@ -29,6 +29,8 @@ pub enum StatusLineState {
     /// Readable, no status line set.
     Free,
     Ours,
+    /// Runs this app's bridge, but is not the entry [`install`] writes: the user added to it.
+    Edited,
     /// Someone else's entry; `command` is empty when the entry has no command text.
     Foreign { command: String },
     /// Not readable, or a shape that is not edited.
@@ -47,6 +49,8 @@ pub enum RemoveOutcome {
     Removed,
     NothingToRemove,
     NotOurs,
+    /// Runs this app's bridge, but was changed by hand. Left as it is.
+    Edited,
 }
 
 /// Why nothing was changed. Never carries file contents.
@@ -85,7 +89,9 @@ pub fn inspect(settings: &Path, bridge_exe: &Path) -> StatusLineState {
         Ok(None) => StatusLineState::NoSettingsFile,
         Ok(Some(doc)) => match doc.command() {
             None => StatusLineState::Free,
-            Some(command) if is_ours(&command, bridge_exe) => StatusLineState::Ours,
+            Some(command) if is_ours(&command, bridge_exe) => {
+                if doc.is_as_installed(bridge_exe) { StatusLineState::Ours } else { StatusLineState::Edited }
+            }
             Some(command) => StatusLineState::Foreign { command },
         },
     }
@@ -137,12 +143,15 @@ pub fn install(settings: &Path, bridge_exe: &Path, data_dir: &Path, now: i64) ->
     Ok(InstallOutcome::Installed)
 }
 
-/// Removes the entry, only if it is ours.
+/// Removes the entry, only if it is exactly what [`install`] writes (with any data folder).
 pub fn remove(settings: &Path, bridge_exe: &Path, now: i64) -> Result<RemoveOutcome, SetupError> {
     let Some(doc) = load(settings)? else { return Ok(RemoveOutcome::NothingToRemove) };
     let Some(index) = doc.status else { return Ok(RemoveOutcome::NothingToRemove) };
     if !doc.command().is_some_and(|c| is_ours(&c, bridge_exe)) {
         return Ok(RemoveOutcome::NotOurs);
+    }
+    if !doc.is_as_installed(bridge_exe) {
+        return Ok(RemoveOutcome::Edited);
     }
     let mut text = doc.text.clone();
     text.replace_range(doc.span(index), "");
@@ -169,9 +178,30 @@ fn is_ours(command: &str, bridge_exe: &Path) -> bool {
     first.is_some_and(|(token, _)| token.replace('\\', "/").to_lowercase() == slashed(bridge_exe).to_lowercase())
 }
 
+/// Exactly the command [`command_line`] builds for this bridge and any data folder (slashes and
+/// case ignored): nothing before it, behind it, or inside the quotes that a shell would run.
+fn is_installed_command(command: &str, bridge_exe: &Path) -> bool {
+    let normal = |s: &str| s.replace('\\', "/").to_lowercase();
+    let prefix = format!("\"{}\" --data-dir \"", normal(&slashed(bridge_exe)));
+    normal(command)
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix('"'))
+        .is_some_and(|dir| !dir.is_empty() && !dir.chars().any(|c| matches!(c, '"' | '$' | '`') || c.is_control()))
+}
+
+/// The entry as [`install`] writes it. A member that is added, or written twice, is not accepted.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    #[serde(rename = "type")]
+    kind: String,
+    command: String,
+}
+
 /// One top-level member, as byte positions in the file.
 struct Member {
     key: String,
+    value_start: usize,
     value_end: usize,
     /// Just behind the comma that follows the value, if there is one.
     comma_end: Option<usize>,
@@ -194,6 +224,16 @@ impl Doc {
         self.status?;
         let command = self.root.get("statusLine").and_then(|v| v.get("command")).and_then(|c| c.as_str());
         Some(command.unwrap_or_default().to_string())
+    }
+
+    /// Whether the entry is exactly what [`install`] writes for `bridge_exe`.
+    fn is_as_installed(&self, bridge_exe: &Path) -> bool {
+        let Some(member) = self.status.map(|i| &self.members[i]) else { return false };
+        let value = &self.text[member.value_start..member.value_end];
+        // An array of two strings would deserialize into the struct too.
+        value.starts_with('{')
+            && serde_json::from_str::<Entry>(value)
+                .is_ok_and(|e| e.kind == "command" && is_installed_command(&e.command, bridge_exe))
     }
 
     /// What to cut so that member `index` and exactly one comma go away. For an entry we inserted
@@ -234,10 +274,11 @@ fn parse(text: String) -> Result<Doc, SetupError> {
         let key_end = string_end(bytes, at);
         let key: String = serde_json::from_str(&text[at..key_end]).map_err(|_| SetupError::Invalid)?;
         // Behind the key: spaces, `:`, spaces, the value.
-        let value_end = value_end(bytes, skip_space(bytes, skip_space(bytes, key_end) + 1));
+        let value_start = skip_space(bytes, skip_space(bytes, key_end) + 1);
+        let value_end = value_end(bytes, value_start);
         at = skip_space(bytes, value_end);
         let comma_end = (bytes.get(at) == Some(&b',')).then_some(at + 1);
-        members.push(Member { key, value_end, comma_end });
+        members.push(Member { key, value_start, value_end, comma_end });
         if let Some(end) = comma_end {
             at = skip_space(bytes, end);
         }
@@ -305,22 +346,67 @@ fn check_edit(text: &str, expected: &serde_json::Map<String, serde_json::Value>)
 
 /// Backs up and replaces the file, provided it still holds `expected` (`None`: still does not exist).
 fn replace(path: &Path, expected: Option<&[u8]>, new: &[u8], now: i64) -> Result<(), SetupError> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(SetupError::Link);
-    }
-    let unchanged = || match retry_transient(|| fs::read(path)) {
-        Ok(now_there) if expected == Some(now_there.as_slice()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound && expected.is_none() => Ok(()),
-        Ok(_) => Err(SetupError::Changed),
-        Err(e) if e.kind() == ErrorKind::NotFound => Err(SetupError::Changed),
-        Err(e) => Err(SetupError::Read(e.kind())),
+    replace_hooked(path, expected, new, now, &mut || {})
+}
+
+/// [`replace`] with a hook in front of every rename attempt, so a test can act as a second writer.
+///
+/// The file is compared again right before each attempt. What can still be lost is a save that
+/// lands between that read and the rename system call; Windows offers no compare-and-rename.
+/// Without an existing file there is no such window: the rename never replaces.
+fn replace_hooked(
+    path: &Path,
+    expected: Option<&[u8]>,
+    new: &[u8],
+    now: i64,
+    before_attempt: &mut dyn FnMut(),
+) -> Result<(), SetupError> {
+    let unchanged = || {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(SetupError::Link);
+        }
+        match retry_transient(|| fs::read(path)) {
+            Ok(now_there) if expected == Some(now_there.as_slice()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound && expected.is_none() => Ok(()),
+            Ok(_) => Err(SetupError::Changed),
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(SetupError::Changed),
+            Err(e) => Err(SetupError::Read(e.kind())),
+        }
     };
     unchanged()?;
     if let Some(old) = expected {
         backup(path, old, now).map_err(|e| SetupError::Backup(e.kind()))?;
-        unchanged()?;
     }
-    write_atomic(path, new).map_err(|e| SetupError::Write(e.kind()))
+    let write_error = |e: io::Error| SetupError::Write(e.kind());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(write_error)?;
+    }
+    // A name of its own: `settings.json.tmp` may belong to someone else.
+    let (tmp, mut file) = create_unique_tmp(path).map_err(write_error)?;
+    let written = file.write_all(new).and_then(|()| file.sync_all());
+    drop(file);
+    let mut refused = None;
+    let result = written.and_then(|()| {
+        retry_transient(|| {
+            before_attempt();
+            if let Err(e) = unchanged() {
+                refused = Some(e);
+                return Err(io::Error::other("refused"));
+            }
+            match expected {
+                Some(_) => fs::rename(&tmp, path),
+                None => rename_new(&tmp, path),
+            }
+        })
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| match refused {
+        Some(refused) => refused,
+        None if expected.is_none() && e.kind() == ErrorKind::AlreadyExists => SetupError::Changed,
+        None => write_error(e),
+    })
 }
 
 /// Writes `<file>.cu-<now>.bak` beside the file. An existing backup is never overwritten: a second
@@ -622,7 +708,7 @@ mod tests {
         assert!(matches!(do_install(&path), Err(SetupError::Write(_))));
         drop(held);
         assert_eq!(fs::read(&path).unwrap(), FIXTURE.as_bytes());
-        assert!(!dir.path().join("settings.json.tmp").exists());
+        assert!(!has_tmp(dir.path()));
     }
 
     /// Needs the right to create symlinks (developer mode); without it there is nothing to test.
@@ -647,7 +733,103 @@ mod tests {
         assert_eq!(replace(&path, Some(b"{\"a\":1}"), b"{}", NOW), Err(SetupError::Changed));
         assert_eq!(replace(&path, None, b"{}", NOW), Err(SetupError::Changed));
         assert_eq!(fs::read(&path).unwrap(), b"{\"a\":2}");
-        assert!(!dir.path().join("settings.json.tmp").exists());
+        assert!(!has_tmp(dir.path()));
+    }
+
+    /// The other writer is quicker than the rename: its save stays, ours is given up.
+    #[test]
+    fn a_save_right_before_the_rename_is_not_overwritten() {
+        for expected in [Some(&b"{\"a\":1}"[..]), None] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            if let Some(old) = expected {
+                fs::write(&path, old).unwrap();
+            }
+            let got = replace_hooked(&path, expected, b"{}", NOW, &mut || fs::write(&path, b"theirs").unwrap());
+            assert_eq!(got, Err(SetupError::Changed), "{expected:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"theirs", "{expected:?}");
+            assert!(!has_tmp(dir.path()), "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_save_between_two_rename_attempts_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, path) = setup(b"{\"a\":1}");
+        // Without delete sharing the rename is refused and tried again.
+        let mut held = fs::OpenOptions::new().write(true).share_mode(1 | 2).open(&path).unwrap();
+        let mut attempts = 0;
+        let got = replace_hooked(&path, Some(b"{\"a\":1}"), b"{}", NOW, &mut || {
+            attempts += 1;
+            if attempts == 2 {
+                held.write_all(b"{\"a\":2}").unwrap();
+            }
+        });
+        drop(held);
+        assert_eq!((got, attempts), (Err(SetupError::Changed), 2));
+        assert_eq!(fs::read(&path).unwrap(), b"{\"a\":2}");
+        assert!(!has_tmp(dir.path()));
+    }
+
+    fn has_tmp(dir: &Path) -> bool {
+        snapshot_names(dir).iter().any(|n| n.ends_with(".tmp"))
+    }
+
+    fn snapshot_names(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn a_foreign_tmp_beside_the_settings_is_left_alone() {
+        let (dir, path) = setup(FIXTURE.as_bytes());
+        fs::write(dir.path().join("settings.json.tmp"), b"someone else's").unwrap();
+        do_install(&path).unwrap();
+        assert_eq!(fs::read(dir.path().join("settings.json.tmp")).unwrap(), b"someone else's");
+        do_remove(&path).unwrap();
+        assert_eq!(fs::read(dir.path().join("settings.json.tmp")).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn an_entry_with_user_additions_is_not_removed() {
+        let ours = command_line(Path::new(BRIDGE), Path::new(DATA));
+        let entry = |command: String| serde_json::json!({ "type": "command", "command": command });
+        let mut padded = entry(ours.clone());
+        padded["padding"] = 0.into();
+        let cases = vec![
+            padded.to_string(),
+            entry(format!("{ours} | tee x")).to_string(),
+            entry(format!("{ours} --extra")).to_string(),
+            entry(format!("{ours} ")).to_string(),
+            entry(r#""C:/Users/A B/App/cerberus-usage-statusline.exe""#.into()).to_string(),
+            entry(ours.replace("config\"", "config\" \"x\"")).to_string(),
+            entry(ours.replace("App/config", "$(evil)")).to_string(),
+            serde_json::json!({ "command": ours }).to_string(),
+            serde_json::json!({ "type": "other", "command": ours }).to_string(),
+            format!(r#"{{"type":"command","command":"x | y","command":{}}}"#, serde_json::Value::from(ours.clone())),
+        ];
+        for value in cases {
+            let (dir, path) = setup(format!("{{\"statusLine\":{value},\"b\":1}}").as_bytes());
+            let before = snapshot(dir.path());
+            assert_eq!(state(&path), StatusLineState::Edited, "{value}");
+            assert_eq!(do_remove(&path).unwrap(), RemoveOutcome::Edited, "{value}");
+            assert_eq!(do_install(&path).unwrap(), InstallOutcome::AlreadyOurs, "{value}");
+            assert_eq!(snapshot(dir.path()), before, "{value}");
+        }
+    }
+
+    /// Claude Code or an editor may lay the entry out anew without changing what it says.
+    #[test]
+    fn a_reformatted_entry_with_another_data_dir_is_still_removed() {
+        for command in [
+            r#""C:\Users\A B\App\cerberus-usage-statusline.exe" --data-dir "D:\elsewhere\""#,
+            r#""c:/users/a b/APP/Cerberus-Usage-Statusline.EXE" --DATA-DIR "C:/x""#,
+        ] {
+            let entry = serde_json::json!({ "statusLine": { "command": command, "type": "command" } });
+            let (_dir, path) = setup(serde_json::to_string_pretty(&entry).unwrap().as_bytes());
+            assert_eq!(state(&path), StatusLineState::Ours, "{command}");
+            assert_eq!(do_remove(&path).unwrap(), RemoveOutcome::Removed, "{command}");
+            assert_eq!(state(&path), StatusLineState::Free, "{command}");
+        }
     }
 
     #[test]
@@ -671,15 +853,20 @@ mod tests {
     }
 
     #[test]
-    fn inspect_detects_ours_with_backslash_and_case_variants() {
+    fn inspect_tells_other_shapes_of_our_command_apart() {
+        let found = |command: &str| {
+            let text = serde_json::json!({ "statusLine": { "type": "command", "command": command } }).to_string();
+            let (_dir, path) = setup(text.as_bytes());
+            state(&path)
+        };
+        let exact = r#""C:\Users\A B\App\cerberus-usage-statusline.exe" --data-dir "C:\x""#;
+        assert_eq!(found(exact), StatusLineState::Ours);
         for command in [
-            r#""C:\Users\A B\App\cerberus-usage-statusline.exe" --data-dir "C:\x""#,
             r#""c:/users/a b/APP/Cerberus-Usage-Statusline.EXE""#,
             r#"  "C:/Users/A B\App/cerberus-usage-statusline.exe" --data-dir x"#,
         ] {
-            let text = serde_json::json!({ "statusLine": { "type": "command", "command": command } }).to_string();
-            let (_dir, path) = setup(text.as_bytes());
-            assert_eq!(state(&path), StatusLineState::Ours, "{command}");
+            // Recognised as this app's, but not what install writes.
+            assert_eq!(found(command), StatusLineState::Edited, "{command}");
         }
     }
 

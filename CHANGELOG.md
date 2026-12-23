@@ -13,8 +13,10 @@
 - The limits have two sources, and you set up each one yourself in the settings:
   - Claude Code's status line, through the second program `cerberus-usage-statusline.exe`. "Set up status line" adds the entry only if there is none yet and backs up an existing `settings.json` first; "Remove status line" and the uninstaller remove only the app's own entry. It needs Git Bash: without it, Claude Code runs the command through PowerShell, where it does not work.
   - A usage request to Anthropic, off by default. It reads the login token from Claude's `.credentials.json` and sends it only to `api.anthropic.com/api/oauth/usage`. This endpoint is not officially documented and may stop working.
+- A status line entry you added to by hand is never removed, neither by the app nor by the uninstaller; the settings drawer says so.
+- The usage request keeps its waiting time across restarts, so right after a restart the next request can take a few minutes.
 - Claude's `settings.json` and `.credentials.json` are looked for in `CLAUDE_CONFIG_DIR` if it is set to an absolute path, otherwise in `%USERPROFILE%\.claude`.
-- New files in the data folder: `limits-statusline.json`, `limits-api.json` and `freellm-windows.json`. The installer now ships two programs. The privacy section of the README covers the new behaviour.
+- New files in the data folder: `limits-statusline.json`, `limits-api.json`, `limits-api-wait.json` and `freellm-windows.json`. The installer now ships two programs. The privacy section of the README covers the new behaviour.
 - Going back to 1.1.0: remove the status line in the app first, because 1.1.0 cannot remove that entry. 1.1.0 looks in the old folder, so it starts without your settings and keys; updating to 1.2.0 again brings them back.
 
 ## [1.1.1] - 2026-11-06

@@ -8,6 +8,9 @@
 //! memory only for the request: the file text, the token and the header value built here are
 //! zeroed afterwards, but the copies inside serde's parser buffers and the header `ureq` builds
 //! from that value are not.
+//!
+//! The time of the last request and the wait after it are kept in [`WAIT_FILE`], so a restart does
+//! not ask sooner. A panic around a request is caught, and its message is not logged.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,13 +21,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::analytics::{Http, NetError};
-use crate::i18n::tr;
+use crate::analytics::Http;
+use crate::crash::catch_sensitive;
 use crate::io_retry::{retry_transient, write_atomic};
 use crate::limits::{
     LimitSeverity, LimitSnapshot, LimitSource, LimitWindow, ScopedWindow, parse_usage_response,
@@ -35,6 +38,9 @@ pub const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
 /// File in the data folder with the last good answer: percentages and times only.
 pub const API_FILE: &str = "limits-api.json";
+
+/// File in the data folder with the time of the last request and the wait after it, nothing else.
+pub const WAIT_FILE: &str = "limits-api-wait.json";
 
 const MAX_BODY: usize = 1024 * 1024;
 const BASE_INTERVAL_S: u64 = 300;
@@ -71,12 +77,22 @@ struct CredentialsFile {
     oauth: Option<OauthEntry>,
 }
 
+/// A token that is zeroed from the moment it is parsed, also when the rest of the file is broken.
+struct Secret(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|s| Secret(Zeroizing::new(s)))
+    }
+}
+
 /// Everything else in the file, the refresh token included, is skipped by the parser.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OauthEntry {
-    access_token: Option<String>,
-    expires_at: Option<i64>,
+    access_token: Option<Secret>,
+    /// Milliseconds; a JSON number, which may be written as `1.79e12`.
+    expires_at: Option<f64>,
     /// Declared but not used yet.
     #[allow(dead_code)]
     subscription_type: Option<IgnoredAny>,
@@ -90,14 +106,15 @@ pub fn read_credentials(path: &Path) -> Result<Credentials, CredError> {
     // The parser's message can quote the file, so it is dropped.
     let file: CredentialsFile = serde_json::from_str(&text).map_err(|_| CredError::Unreadable)?;
     let entry = file.oauth.ok_or(CredError::NoToken)?;
-    let token = Zeroizing::new(entry.access_token.ok_or(CredError::NoToken)?);
+    let Secret(token) = entry.access_token.ok_or(CredError::NoToken)?;
     if token.is_empty() {
         return Err(CredError::NoToken);
     }
     if !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(CredError::BadToken);
     }
-    Ok(Credentials { token, expires_at_ms: entry.expires_at })
+    // `as` saturates, and JSON has no NaN.
+    Ok(Credentials { token, expires_at_ms: entry.expires_at.map(|at| at as i64) })
 }
 
 /// State of source B after the last attempt.
@@ -111,6 +128,8 @@ pub enum ApiState {
     FormatUnknown,
     Offline,
     NoCredentials,
+    /// The attempt itself broke (a panic); the next one comes as usual.
+    Failed,
 }
 
 /// One attempt: reads the token, asks [`USAGE_URL`] and returns a snapshot only on success.
@@ -137,9 +156,10 @@ pub fn fetch_once(
         ("anthropic-beta", "oauth-2025-04-20"),
         ("user-agent", user_agent.as_str()),
     ];
-    match http.get_bytes(USAGE_URL, &headers, MAX_BODY) {
-        Ok((200, body)) => match std::str::from_utf8(&body)
-            .ok()
+    match http.get_capped(USAGE_URL, &headers, MAX_BODY) {
+        Ok((200, body)) => match body
+            .as_deref()
+            .and_then(|body| std::str::from_utf8(body).ok())
             .and_then(|text| parse_usage_response(text, now_s).ok())
         {
             Some(snapshot) => (ApiState::Ok, Some(snapshot)),
@@ -148,8 +168,6 @@ pub fn fetch_once(
         Ok((401, _)) => (ApiState::Expired, None),
         Ok((429, _)) => (ApiState::RateLimited, None),
         Ok(_) => (ApiState::Offline, None),
-        // The transport reports an oversized body as an error, but the server did answer.
-        Err(e) if e == NetError(tr("net.too_large")) => (ApiState::FormatUnknown, None),
         Err(_) => (ApiState::Offline, None),
     }
 }
@@ -163,6 +181,11 @@ pub struct Backoff {
 impl Backoff {
     pub fn new() -> Self {
         Self { interval_s: BASE_INTERVAL_S }
+    }
+
+    /// Continues with a stored wait, kept within its normal bounds.
+    fn restored(interval_s: u64) -> Self {
+        Self { interval_s: interval_s.clamp(BASE_INTERVAL_S, MAX_INTERVAL_S) }
     }
 
     pub fn on_result(&mut self, s: &ApiState) {
@@ -249,6 +272,28 @@ pub fn load_snapshot(dir: &Path) -> Option<LimitSnapshot> {
     Some(LimitSnapshot { source: LimitSource::Api, session, week, scoped })
 }
 
+/// Writes [`WAIT_FILE`] into `dir`. A failure only means a restart may ask sooner.
+fn save_wait(dir: &Path, attempt_ms: i64, interval_s: u64) {
+    let file = json!({ "last_attempt_ms": attempt_ms, "wait_s": interval_s });
+    let _ = write_atomic(&dir.join(WAIT_FILE), file.to_string().as_bytes());
+}
+
+/// Last attempt (Unix milliseconds) and wait (seconds) from [`WAIT_FILE`]; `None` if there is none
+/// or it is garbage.
+fn load_wait(dir: &Path) -> Option<(i64, u64)> {
+    let path = dir.join(WAIT_FILE);
+    let bytes = retry_transient(|| std::fs::read(&path)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    Some((value.get("last_attempt_ms")?.as_i64()?, value.get("wait_s")?.as_u64()?))
+}
+
+/// What is left of a stored wait. A time in the future (the clock was set back) counts as now, so it
+/// never blocks longer than one wait.
+fn remaining(wait: Duration, attempt_ms: i64, now_ms: i64) -> Duration {
+    let elapsed = u64::try_from(now_ms.saturating_sub(attempt_ms)).unwrap_or(0);
+    wait.saturating_sub(Duration::from_millis(elapsed))
+}
+
 /// Waiting times of the poller. `base` is the wait that stands for [`Backoff`]'s five minutes,
 /// `min` the shortest wait, `tick` how often the switch is looked at.
 #[derive(Debug, Clone, Copy)]
@@ -287,23 +332,38 @@ pub fn spawn_poller(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut backoff = Backoff::new();
+        let wait = |backoff: &Backoff| {
+            (timing.base * backoff.interval_s() as u32 / BASE_INTERVAL_S as u32).max(timing.min)
+        };
         // Kept while switched off, so that switching off and on again does not skip the wait.
-        let mut last: Option<Instant> = None;
+        let mut due: Option<Instant> = None;
+        if let Some((attempt_ms, interval_s)) = load_wait(&dir) {
+            backoff = Backoff::restored(interval_s);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            due = Some(Instant::now() + remaining(wait(&backoff), attempt_ms, now_ms));
+            if attempt_ms > now_ms {
+                save_wait(&dir, now_ms, backoff.interval_s());
+            }
+        }
         loop {
             std::thread::sleep(timing.tick);
             if !enabled.load(Ordering::SeqCst) {
                 continue;
             }
-            let factor = backoff.interval_s() as u32;
-            let wait = (timing.base * factor / BASE_INTERVAL_S as u32).max(timing.min);
-            if last.is_some_and(|at| at.elapsed() < wait) {
+            if due.is_some_and(|at| Instant::now() < at) {
                 continue;
             }
-            last = Some(Instant::now());
+            let at = Instant::now();
             let now = chrono::Utc::now();
-            let (state, snapshot) =
-                fetch_once(&creds, &*http, now.timestamp(), now.timestamp_millis());
+            // Also before the request, so a restart while it runs does not repeat it at once.
+            save_wait(&dir, now.timestamp_millis(), backoff.interval_s());
+            let (state, snapshot) = catch_sensitive(|| {
+                fetch_once(&creds, &*http, now.timestamp(), now.timestamp_millis())
+            })
+            .unwrap_or((ApiState::Failed, None));
             backoff.on_result(&state);
+            save_wait(&dir, now.timestamp_millis(), backoff.interval_s());
+            due = Some(at + wait(&backoff));
             // Switched off while the request was under way: its answer is neither kept nor shown.
             if !enabled.load(Ordering::SeqCst) {
                 continue;
@@ -352,7 +412,7 @@ mod tests {
     }
 
     /// Answers every request with the same reply. Only `get` is implemented, so the size limit of
-    /// the default `get_bytes` applies as it does for the real transport.
+    /// the default `get_capped` applies as it does for the real transport.
     struct Fake {
         reply: Result<(u16, String), NetError>,
         calls: Mutex<Vec<Call>>,
@@ -748,16 +808,21 @@ mod tests {
 
     impl Http for SwitchOffInFlight {
         fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<(u16, String), NetError> {
-            unreachable!("only get_bytes is used")
+            unreachable!("only get_capped is used")
         }
 
-        fn get_bytes(&self, _url: &str, _headers: &[(&str, &str)], _max: usize) -> Result<(u16, Vec<u8>), NetError> {
+        fn get_capped(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            _max: usize,
+        ) -> Result<(u16, Option<Vec<u8>>), NetError> {
             let mut calls = self.calls.lock().unwrap();
             calls.push(Instant::now());
             if calls.len() == 1 {
                 self.enabled.store(false, Ordering::SeqCst);
             }
-            Ok((self.status, fixture("usage-both.json").into_bytes()))
+            Ok((self.status, Some(fixture("usage-both.json").into_bytes())))
         }
     }
 
@@ -802,6 +867,138 @@ mod tests {
             drop(rx);
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_float_expiry_is_still_a_login() {
+        let (_dir, path) =
+            creds_file(r#"{"claudeAiOauth":{"accessToken":"abc","expiresAt":1.79e12}}"#);
+        assert_eq!(read_credentials(&path).unwrap().expires_at_ms, Some(1_790_000_000_000));
+    }
+
+    /// The wording of an error is never a signal: it changes with the language.
+    #[test]
+    fn oversize_is_not_recognised_by_its_wording() {
+        let (_dir, path) = valid_creds();
+        let http = Fake::new(Err(NetError(crate::i18n::tr("net.too_large"))));
+        assert_eq!(fetch_once(&path, &*http, NOW_S, NOW_MS), (ApiState::Offline, None));
+    }
+
+    #[test]
+    fn a_restart_does_not_skip_the_wait() {
+        let (_c, path) = valid_creds();
+        let dir = tempfile::tempdir().unwrap();
+        let http = Fake::status(429, "");
+        for _ in 0..2 {
+            let (tx, rx) = channel();
+            let timing = PollTiming {
+                base: Duration::from_secs(60),
+                min: Duration::from_secs(30),
+                tick: Duration::from_millis(2),
+            };
+            let enabled = Arc::new(AtomicBool::new(true));
+            let handle = spawn_poller(
+                enabled.clone(),
+                path.clone(),
+                dir.path().to_path_buf(),
+                http.clone(),
+                timing,
+                tx,
+                egui::Context::default(),
+            );
+            let _ = rx.recv_timeout(Duration::from_millis(300));
+            drop(rx);
+            drop(handle);
+        }
+        assert_eq!(http.calls().len(), 1);
+        // The backoff is kept too, and nothing but the two numbers is written.
+        let (_, interval_s) = load_wait(dir.path()).unwrap();
+        assert_eq!(interval_s, 600);
+        let raw = std::fs::read_to_string(dir.path().join(WAIT_FILE)).unwrap();
+        assert!(!raw.contains("MARKER") && !raw.contains("Bearer"), "{raw}");
+    }
+
+    #[test]
+    fn a_stored_wait_never_blocks_longer_than_an_hour() {
+        let hour = Duration::from_secs(3600);
+        assert_eq!(Backoff::restored(u64::MAX).interval_s(), 3600);
+        assert_eq!(Backoff::restored(0).interval_s(), 300);
+        assert_eq!(remaining(hour, NOW_MS, NOW_MS), hour);
+        assert_eq!(remaining(hour, NOW_MS - 1_000, NOW_MS), Duration::from_secs(3599));
+        assert_eq!(remaining(hour, NOW_MS - 3_600_000, NOW_MS), Duration::ZERO);
+        for future in [NOW_MS + 1, NOW_MS + 86_400_000_000, i64::MAX] {
+            assert_eq!(remaining(hour, future, NOW_MS), hour, "{future}");
+        }
+        assert_eq!(remaining(hour, i64::MIN, NOW_MS), Duration::ZERO);
+    }
+
+    #[test]
+    fn garbage_and_a_time_in_the_future_in_the_wait_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_wait(dir.path()), None);
+        for garbage in ["", "{", "[]", "{}", r#"{"last_attempt_ms":"1","wait_s":300}"#, r#"{"last_attempt_ms":1,"wait_s":-1}"#] {
+            std::fs::write(dir.path().join(WAIT_FILE), garbage).unwrap();
+            assert_eq!(load_wait(dir.path()), None, "{garbage:?}");
+        }
+        // With a time far ahead the poller waits once, and pulls the stored time back to now.
+        save_wait(dir.path(), i64::MAX, 300);
+        let (_c, path) = valid_creds();
+        let (tx, rx) = channel();
+        let timing = PollTiming {
+            base: Duration::from_millis(100),
+            min: Duration::from_millis(1),
+            tick: Duration::from_millis(2),
+        };
+        let handle = spawn_poller(
+            Arc::new(AtomicBool::new(true)),
+            path,
+            dir.path().to_path_buf(),
+            Fake::ok(),
+            timing,
+            tx,
+            egui::Context::default(),
+        );
+        rx.recv_timeout(Duration::from_secs(5)).expect("not blocked by the future time");
+        assert!(load_wait(dir.path()).unwrap().0 <= chrono::Utc::now().timestamp_millis());
+        drop(rx);
+        handle.join().unwrap();
+    }
+
+    struct Panics(Mutex<u32>);
+
+    impl Http for Panics {
+        fn get(&self, _url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), NetError> {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            panic!("boom {headers:?}");
+        }
+    }
+
+    #[test]
+    fn a_panic_does_not_end_the_poller() {
+        let (_c, path) = valid_creds();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = channel();
+        let timing = PollTiming {
+            base: Duration::from_millis(5),
+            min: Duration::from_millis(1),
+            tick: Duration::from_millis(2),
+        };
+        let enabled = Arc::new(AtomicBool::new(true));
+        let handle = spawn_poller(
+            enabled,
+            path,
+            dir.path().to_path_buf(),
+            Arc::new(Panics(Mutex::new(0))),
+            timing,
+            tx,
+            egui::Context::default(),
+        );
+        for _ in 0..2 {
+            let event = rx.recv_timeout(Duration::from_secs(5)).expect("an event after a panic");
+            assert_eq!(event, LimitsEvent::Api(ApiState::Failed, None));
+        }
+        drop(rx);
+        handle.join().unwrap();
     }
 
     #[test]

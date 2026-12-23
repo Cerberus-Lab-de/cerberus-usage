@@ -379,6 +379,7 @@ pub(super) fn api_state_text(state: ApiState) -> String {
         ApiState::FormatUnknown => "limits.api.format_unknown",
         ApiState::Offline => "limits.api.offline",
         ApiState::NoCredentials => "limits.api.no_credentials",
+        ApiState::Failed => "limits.api.failed",
     })
 }
 
@@ -547,8 +548,8 @@ mod tests {
     fn every_api_state_has_its_own_text() {
         use ApiState::*;
         let texts: std::collections::BTreeSet<String> =
-            [Off, Ok, Expired, RateLimited, FormatUnknown, Offline, NoCredentials].into_iter().map(api_state_text).collect();
-        assert_eq!(texts.len(), 7);
+            [Off, Ok, Expired, RateLimited, FormatUnknown, Offline, NoCredentials, Failed].into_iter().map(api_state_text).collect();
+        assert_eq!(texts.len(), 8);
         assert!(texts.iter().all(|t| !t.starts_with("limits.")), "{texts:?}");
         assert_eq!(api_state_text(Expired), "Max-Anmeldung abgelaufen, Claude einmal starten");
     }
