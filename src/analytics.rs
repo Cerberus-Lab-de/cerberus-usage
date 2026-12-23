@@ -141,8 +141,11 @@ pub(crate) fn net_error(e: ureq::Error) -> NetError {
     )
 }
 
+/// Largest text answer [`UreqHttp`] reads (what `ureq` itself allows, here after unpacking).
+const MAX_TEXT_BODY: usize = 10 * 1024 * 1024;
+
 /// The body, or `None` when it is longer than `max_bytes`, on the wire or unpacked.
-fn read_capped(body: &mut ureq::Body, max_bytes: usize) -> Result<Option<Vec<u8>>, NetError> {
+pub(crate) fn read_capped(body: &mut ureq::Body, max_bytes: usize) -> Result<Option<Vec<u8>>, NetError> {
     // One byte more than allowed: the reader refuses a body that ends exactly at its limit.
     let cap = (max_bytes as u64).saturating_add(1);
     // `limit` counts the bytes as received, `take` what they unpack to.
@@ -183,9 +186,11 @@ impl Http for UreqHttp {
         }
         let mut response = request.call().map_err(net_error)?;
         let status = response.status().as_u16();
-        let body = match response.body_mut().read_to_string() {
+        let read = read_capped(response.body_mut(), MAX_TEXT_BODY)
+            .and_then(|body| body.ok_or_else(|| NetError(tr("net.too_large"))));
+        let body = match read {
             Err(_) if status != 200 => String::new(),
-            read => read.map_err(net_error)?,
+            read => String::from_utf8_lossy(&read?).into_owned(),
         };
         Ok((status, body))
     }
@@ -651,6 +656,72 @@ impl ApiPoller {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport};
+
+    /// A transport that answers every request with fixed bytes: the real client, no socket.
+    #[derive(Debug)]
+    struct Canned(Vec<u8>);
+
+    #[derive(Debug)]
+    struct CannedStream {
+        rest: Vec<u8>,
+        buffers: LazyBuffers,
+    }
+
+    impl Connector for Canned {
+        type Out = CannedStream;
+
+        fn connect(&self, _: &ConnectionDetails, _: Option<()>) -> Result<Option<CannedStream>, ureq::Error> {
+            Ok(Some(CannedStream { rest: self.0.clone(), buffers: LazyBuffers::new(8192, 8192) }))
+        }
+    }
+
+    impl Transport for CannedStream {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            let free = self.buffers.input_append_buf();
+            let n = free.len().min(self.rest.len());
+            free[..n].copy_from_slice(&self.rest[..n]);
+            self.buffers.input_appended(n);
+            self.rest.drain(..n);
+            Ok(n > 0)
+        }
+
+        fn is_open(&mut self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoDns;
+
+    impl Resolver for NoDns {
+        fn resolve(&self, _: &ureq::http::Uri, _: &ureq::config::Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut addrs = self.empty();
+            addrs.push(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+            Ok(addrs)
+        }
+    }
+
+    /// A real `ureq` client whose transport answers every request with this response.
+    pub fn canned_agent(status: &str, headers: &str, length: usize, body: &[u8]) -> ureq::Agent {
+        let mut bytes = format!("HTTP/1.1 {status}\r\n{headers}content-length: {length}\r\n\r\n").into_bytes();
+        bytes.extend_from_slice(body);
+        let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build();
+        ureq::Agent::with_parts(config, Canned(bytes), NoDns)
+    }
+
+    /// 4000 times `x`, gzip compressed.
+    pub const GZIPPED: &[u8] = &[31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 218, 139, 111, 12, 31, 160, 0, 0, 0, 128, 183, 1, 72, 159, 186, 236, 160, 15, 0, 0];
+
     use crate::secrets::SecretError;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -725,70 +796,11 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
-    use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport};
-
-    /// A transport that answers every request with fixed bytes: the real client, no socket.
-    #[derive(Debug)]
-    struct Canned(Vec<u8>);
-
-    #[derive(Debug)]
-    struct CannedStream {
-        rest: Vec<u8>,
-        buffers: LazyBuffers,
-    }
-
-    impl Connector for Canned {
-        type Out = CannedStream;
-
-        fn connect(&self, _: &ConnectionDetails, _: Option<()>) -> Result<Option<CannedStream>, ureq::Error> {
-            Ok(Some(CannedStream { rest: self.0.clone(), buffers: LazyBuffers::new(8192, 8192) }))
-        }
-    }
-
-    impl Transport for CannedStream {
-        fn buffers(&mut self) -> &mut dyn Buffers {
-            &mut self.buffers
-        }
-
-        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
-            Ok(())
-        }
-
-        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
-            let free = self.buffers.input_append_buf();
-            let n = free.len().min(self.rest.len());
-            free[..n].copy_from_slice(&self.rest[..n]);
-            self.buffers.input_appended(n);
-            self.rest.drain(..n);
-            Ok(n > 0)
-        }
-
-        fn is_open(&mut self) -> bool {
-            false
-        }
-    }
-
-    #[derive(Debug)]
-    struct NoDns;
-
-    impl Resolver for NoDns {
-        fn resolve(&self, _: &ureq::http::Uri, _: &ureq::config::Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
-            let mut addrs = self.empty();
-            addrs.push(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
-            Ok(addrs)
-        }
-    }
+    use super::testing::{GZIPPED, canned_agent};
 
     fn canned(status: &str, headers: &str, length: usize, body: &[u8]) -> super::UreqHttp {
-        let mut bytes = format!("HTTP/1.1 {status}\r\n{headers}content-length: {length}\r\n\r\n").into_bytes();
-        bytes.extend_from_slice(body);
-        let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build();
-        super::UreqHttp { agent: ureq::Agent::with_parts(config, Canned(bytes), NoDns) }
+        super::UreqHttp { agent: canned_agent(status, headers, length, body) }
     }
-
-    /// 4000 times `x`, gzip compressed.
-    const GZIPPED: &[u8] = &[31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 218, 139, 111, 12, 31, 160, 0, 0, 0, 128, 183, 1, 72, 159, 186, 236, 160, 15, 0, 0];
 
     #[test]
     fn the_cap_counts_the_decoded_size() {
@@ -810,6 +822,21 @@ mod tests {
         let http = canned("200 OK", "content-encoding: gzip\r\n", broken.len(), &broken);
         assert!(http.get_capped("http://canned.invalid/", &[], 5000).is_err(), "the checksum is wrong");
         assert_eq!(http.get_capped("http://canned.invalid/", &[], 100).unwrap(), (200, None));
+    }
+
+    /// The cost API reads text; 10 MiB is its limit, counted after unpacking.
+    #[test]
+    fn a_text_answer_is_capped_at_its_unpacked_size() {
+        // gzip members may follow each other; each of these unpacks to 4000 bytes.
+        let get = |members: usize| {
+            let body = GZIPPED.repeat(members);
+            assert!(body.len() < 200 * 1024);
+            canned("200 OK", "content-encoding: gzip\r\n", body.len(), &body).get("http://canned.invalid/", &[])
+        };
+        let fits = 10 * 1024 * 1024 / 4000;
+        assert_eq!(get(fits).map(|(status, text)| (status, text.len())), Ok((200, fits * 4000)));
+        let over = get(fits + 1).map(|(status, text)| (status, text.len()));
+        assert_eq!(over, Err(super::NetError(crate::i18n::tr("net.too_large"))));
     }
 
     #[test]

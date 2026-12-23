@@ -273,15 +273,8 @@ impl Http for UpdateHttp {
         }
         let mut response = request.call().map_err(crate::analytics::net_error)?;
         let status = response.status().as_u16();
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(max_bytes as u64)
-            .read_to_vec()
-            .map_err(|e| match e {
-                ureq::Error::BodyExceedsLimit(_) => NetError(tr("net.too_large")),
-                other => crate::analytics::net_error(other),
-            })?;
+        let bytes = crate::analytics::read_capped(response.body_mut(), max_bytes)?
+            .ok_or_else(|| NetError(tr("net.too_large")))?;
         Ok((status, bytes))
     }
 }
@@ -1055,5 +1048,31 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert!(run_installer(&tmp.path().join("NUL.exe")).is_err());
         assert!(run_installer(&tmp.path().join("setup.bat")).is_err());
+    }
+
+    fn canned(headers: &str, body: &[u8]) -> UpdateHttp {
+        UpdateHttp { agent: crate::analytics::testing::canned_agent("200 OK", headers, body.len(), body) }
+    }
+
+    /// The signature is checked over these bytes, so they arrive exactly as sent, up to the limit.
+    #[test]
+    fn a_download_arrives_unchanged_up_to_its_limit() {
+        let sent: Vec<u8> = (0..=255u8).cycle().take(100_000).collect();
+        for max in [sent.len(), sent.len() + 1, MAX_INSTALLER_BYTES] {
+            let got = canned("", &sent).get_bytes("http://canned.invalid/", &[], max);
+            assert!(got == Ok((200, sent.clone())), "{max}");
+        }
+        let got = canned("", &sent).get_bytes("http://canned.invalid/", &[], sent.len() - 1);
+        assert_eq!(got, Err(NetError(tr("net.too_large"))));
+    }
+
+    #[test]
+    fn a_packed_download_is_capped_at_its_unpacked_size() {
+        // The wrong checksum at the end is only seen by a reader that unpacks everything first.
+        let mut broken = crate::analytics::testing::GZIPPED.to_vec();
+        let checksum = broken.len() - 8;
+        broken[checksum] ^= 0xff;
+        let got = canned("content-encoding: gzip\r\n", &broken).get_bytes("http://canned.invalid/", &[], 100);
+        assert_eq!(got, Err(NetError(tr("net.too_large"))));
     }
 }
