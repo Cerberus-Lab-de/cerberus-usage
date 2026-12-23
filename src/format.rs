@@ -3,10 +3,11 @@
 
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Weekday};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc, Weekday};
 
 use crate::i18n::{thousands_separator, tr, tr_args, tr_n};
 use crate::launcher::{LaunchOutcome, Mode};
+use crate::limits::{BarView, LimitsView};
 
 /// Text shown next to every cost figure.
 pub fn cost_note() -> String {
@@ -19,7 +20,7 @@ pub fn format_count(n: u64) -> String {
     let separator = thousands_separator();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 * separator.len());
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push_str(&separator);
         }
         out.push(c);
@@ -94,6 +95,64 @@ where
     )
 }
 
+/// `12:10` on the day of `now`, `Mo 17:00` otherwise.
+pub fn when_text<Tz: TimeZone>(at: DateTime<Tz>, now: DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let time = format_time_by(&at, "format.time_short", "%H:%M");
+    if at.date_naive() == now.date_naive() {
+        return time;
+    }
+    format!("{} {time}", weekday_label(at.weekday()))
+}
+
+/// When a limit window resets: `bis 12:10` on the day of `now`, `bis Mo 17:00` otherwise.
+pub fn reset_text<Tz: TimeZone>(resets_at: DateTime<Tz>, now: DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    tr_args("limits.reset_until", &[("time", &when_text(resets_at, now))])
+}
+
+/// Unix seconds as local time.
+pub fn local_time(secs: i64) -> Option<DateTime<Local>> {
+    DateTime::<Utc>::from_timestamp(secs, 0).map(|t| t.with_timezone(&Local))
+}
+
+/// The number a limit bar shows. `None` after a passed reset (the new window has no data yet; a
+/// pause wins over that) and for a value that is no number.
+pub fn limit_percent(bar: &BarView) -> Option<u8> {
+    let new_window = bar.reset_passed && !bar.paused;
+    (!new_window && bar.percent.is_finite()).then(|| bar.percent.clamp(0.0, 100.0).round() as u8)
+}
+
+/// The tray tooltip's limit part: `Sitzung 23 % · Woche 80 %`, with the time of the oldest stale
+/// value (and its weekday when that is not today). `None` without any number.
+pub fn limits_tooltip(view: &LimitsView, now: i64) -> Option<String> {
+    let session = view.session.filter(|b| limit_percent(b).is_some());
+    let week = view.week.filter(|b| limit_percent(b).is_some());
+    let number = |bar: &BarView| limit_percent(bar).unwrap_or_default().to_string();
+    let single = |key: &str, bar: &BarView| format!("{} {} %", tr(key), number(bar));
+    let mut text = match (&session, &week) {
+        (Some(s), Some(w)) => tr_args("limits.tooltip", &[("s", &number(s)), ("w", &number(w))]),
+        (Some(s), None) => single("limits.session", s),
+        (None, Some(w)) => single("limits.week", w),
+        (None, None) => return None,
+    };
+    let stale_since = [session, week]
+        .into_iter()
+        .flatten()
+        .filter(|b| b.stale && !b.paused)
+        .map(|b| b.updated_at.min(now))
+        .min();
+    if let Some((at, today)) = stale_since.and_then(local_time).zip(local_time(now)) {
+        let time = when_text(at, today);
+        let _ = write!(text, " · {}", tr_args("limits.stale_at", &[("time", &time)]));
+    }
+    Some(text)
+}
+
 /// Warning for routing variables that were left untouched. Takes names only, never values.
 pub fn routing_warning(names: &[&str]) -> Option<String> {
     if names.is_empty() {
@@ -118,6 +177,7 @@ pub fn mode_label(mode: Mode) -> String {
     match mode {
         Mode::Max => tr("format.mode.max"),
         Mode::ApiKey => tr("format.mode.api_key"),
+        Mode::FreeLlm => tr("format.mode.freellm"),
     }
 }
 
@@ -129,18 +189,105 @@ pub fn outcome_message(mode: Mode, outcome: LaunchOutcome) -> Option<String> {
         LaunchOutcome::NeedsConfirmation => None,
         LaunchOutcome::CloseTimedOut => Some(tr("format.outcome.close_timed_out")),
         LaunchOutcome::ProcessCheckFailed => Some(tr("format.outcome.process_check_failed")),
+        // `MissingKey` is shared between `ApiKey` and `FreeLlm` (see `launcher::launch`'s doc
+        // comment): the text must say which key is missing.
         LaunchOutcome::MissingKey => {
-            Some(tr_args("format.outcome.missing_key", &[("settings", &tr("ui.settings"))]))
+            let key = if mode == Mode::FreeLlm { "format.outcome.missing_freellm_key" } else { "format.outcome.missing_key" };
+            Some(tr_args(key, &[("settings", &tr("ui.settings"))]))
         }
         LaunchOutcome::ObsidianNotFound => Some(tr("format.outcome.not_found")),
         LaunchOutcome::ObsidianUnavailable(e) => Some(e.to_string()),
+        LaunchOutcome::FreeLlmNotRunning => Some(tr("format.outcome.freellm_not_running")),
+        LaunchOutcome::FreeLlmUrlInvalid => Some(tr("format.outcome.freellm_url_invalid")),
+        LaunchOutcome::VaultBlocked => Some(tr("format.outcome.vault_blocked")),
+        // Both are handled by a dialog (`draw_confirm`), never a toast.
+        LaunchOutcome::NeedsCustomerConfirmation => None,
+        LaunchOutcome::Closed => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_time_from_another_day_names_the_day() {
+        use chrono::{DateTime, Utc};
+        let local = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap().with_timezone(&chrono::Local);
+        let (now, then) = (1_800_000_000, 1_800_000_000 - 2 * 86_400);
+        let mut week = bar(BarKind::Week, 40.0);
+        week.stale = true;
+        week.updated_at = then;
+        let view = LimitsView { session: None, week: Some(week), scoped: Vec::new(), week_banner_key: None };
+        let when = when_text(local(then), local(now));
+        assert_ne!(when, format_time_by(&local(then), "format.time_short", "%H:%M"));
+        let text = limits_tooltip(&view, now).unwrap();
+        assert!(text.ends_with(&tr_args("limits.stale_at", &[("time", &when)])), "{text}");
+    }
+
+    #[test]
+    fn reset_text_same_day_and_other_day() {
+        use chrono::{FixedOffset, TimeZone as _};
+        let zone = FixedOffset::east_opt(3600).unwrap();
+        let at = |d, h, m| zone.with_ymd_and_hms(2026, 11, d, h, m, 0).unwrap();
+        // 2026-11-09 is a Monday.
+        assert_eq!(reset_text(at(9, 12, 10), at(9, 8, 0)), "bis 12:10");
+        assert_eq!(reset_text(at(9, 17, 0), at(8, 8, 0)), "bis Mo 17:00");
+    }
+
     use super::*;
+    use crate::limits::{BarKind, BarTone, BarView, LimitSource, LimitsView};
     use chrono::{FixedOffset, Local, TimeZone, Utc};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn bar(kind: BarKind, percent: f32) -> BarView {
+        BarView {
+            kind,
+            percent,
+            resets_at: Some(NOW + 3600),
+            tone: BarTone::Cyan,
+            stale: false,
+            reset_passed: false,
+            updated_at: NOW,
+            source: LimitSource::Statusline,
+            paused: false,
+        }
+    }
+
+    fn view(session: Option<BarView>, week: Option<BarView>) -> LimitsView {
+        LimitsView { session, week, scoped: Vec::new(), week_banner_key: None }
+    }
+
+    #[test]
+    fn limits_tooltip_with_both_values() {
+        let v = view(Some(bar(BarKind::Session, 23.0)), Some(bar(BarKind::Week, 80.0)));
+        assert_eq!(limits_tooltip(&v, NOW).as_deref(), Some("Sitzung 23 % · Woche 80 %"));
+    }
+
+    #[test]
+    fn limits_tooltip_without_data_is_none() {
+        assert_eq!(limits_tooltip(&view(None, None), NOW), None);
+        let mut passed = bar(BarKind::Session, 0.0);
+        passed.reset_passed = true;
+        assert_eq!(limits_tooltip(&view(Some(passed), None), NOW), None, "a new window has no number yet");
+    }
+
+    #[test]
+    fn limits_tooltip_stale_adds_stand_time() {
+        let mut week = bar(BarKind::Week, 80.0);
+        week.stale = true;
+        week.updated_at = NOW - 3600;
+        let v = view(Some(bar(BarKind::Session, 23.0)), Some(week));
+        // An hour ago can be yesterday in the local zone, then the weekday is named too.
+        let local = |secs| chrono::DateTime::<Utc>::from_timestamp(secs, 0).unwrap().with_timezone(&Local);
+        let when = when_text(local(NOW - 3600), local(NOW));
+        assert_eq!(limits_tooltip(&v, NOW), Some(format!("Sitzung 23 % · Woche 80 % · Stand {when}")));
+    }
+
+    #[test]
+    fn limits_tooltip_with_one_bar_only() {
+        assert_eq!(limits_tooltip(&view(Some(bar(BarKind::Session, 23.0)), None), NOW).as_deref(), Some("Sitzung 23 %"));
+        assert_eq!(limits_tooltip(&view(None, Some(bar(BarKind::Week, 80.0))), NOW).as_deref(), Some("Woche 80 %"));
+    }
 
     #[test]
     fn counts_get_german_thousand_separators() {
@@ -228,8 +375,42 @@ mod tests {
     }
 
     #[test]
+    fn freellm_mode_label_in_de_and_en() {
+        use crate::i18n::with_language;
+        assert_eq!(mode_label(Mode::FreeLlm), "FreeLLM");
+        with_language("en", || assert_eq!(mode_label(Mode::FreeLlm), "FreeLLM"));
+    }
+
+    #[test]
+    fn every_new_outcome_has_text_in_de_and_en() {
+        use crate::i18n::with_language;
+        let cases = [
+            (Mode::FreeLlm, LaunchOutcome::FreeLlmNotRunning, "format.outcome.freellm_not_running"),
+            (Mode::FreeLlm, LaunchOutcome::FreeLlmUrlInvalid, "format.outcome.freellm_url_invalid"),
+            (Mode::FreeLlm, LaunchOutcome::VaultBlocked, "format.outcome.vault_blocked"),
+            (Mode::FreeLlm, LaunchOutcome::MissingKey, "format.outcome.missing_freellm_key"),
+        ];
+        for (mode, outcome, key) in cases {
+            for lang in ["de", "en"] {
+                with_language(lang, || {
+                    let text = outcome_message(mode, outcome.clone()).unwrap();
+                    assert!(!text.is_empty(), "{lang}: {key} is empty");
+                    assert_ne!(text, key, "{lang}: {key} has no translated text");
+                });
+            }
+        }
+        // ApiKey's MissingKey must stay on the existing "API key" wording, not the FreeLLM one.
+        with_language("de", || {
+            assert!(outcome_message(Mode::ApiKey, LaunchOutcome::MissingKey).unwrap().contains("API-Key"));
+            assert!(outcome_message(Mode::FreeLlm, LaunchOutcome::MissingKey).unwrap().contains("FreeLLM"));
+        });
+    }
+
+    #[test]
     fn outcome_messages_cover_all_but_confirmation() {
         assert!(outcome_message(Mode::Max, LaunchOutcome::NeedsConfirmation).is_none());
+        assert!(outcome_message(Mode::FreeLlm, LaunchOutcome::NeedsCustomerConfirmation).is_none());
+        assert!(outcome_message(Mode::Max, LaunchOutcome::Closed).is_none());
         for o in [
             LaunchOutcome::Started,
             LaunchOutcome::CloseTimedOut,

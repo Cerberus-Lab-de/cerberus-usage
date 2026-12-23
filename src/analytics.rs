@@ -13,6 +13,7 @@
 //! a live counter.
 
 use std::fmt;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
@@ -77,19 +78,30 @@ impl std::error::Error for NetError {}
 pub trait Http {
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), NetError>;
 
+    /// GET returning the status and the raw bytes, or `None` in place of a body longer than
+    /// `max_bytes`, so a caller can tell that from a failed request. The default goes through
+    /// [`Http::get`]; transports that can stream override it.
+    fn get_capped(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<(u16, Option<Vec<u8>>), NetError> {
+        let (status, body) = self.get(url, headers)?;
+        Ok((status, (body.len() <= max_bytes).then(|| body.into_bytes())))
+    }
+
     /// GET returning raw bytes, at most `max_bytes` (an oversized body is an error). The default
-    /// goes through [`Http::get`]; transports that can stream override it.
+    /// goes through [`Http::get_capped`].
     fn get_bytes(
         &self,
         url: &str,
         headers: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<(u16, Vec<u8>), NetError> {
-        let (status, body) = self.get(url, headers)?;
-        if body.len() > max_bytes {
-            return Err(NetError(tr("net.too_large")));
-        }
-        Ok((status, body.into_bytes()))
+        let (status, body) = self.get_capped(url, headers, max_bytes)?;
+        let body = body.ok_or_else(|| NetError(tr("net.too_large")))?;
+        Ok((status, body))
     }
 }
 
@@ -129,7 +141,44 @@ pub(crate) fn net_error(e: ureq::Error) -> NetError {
     )
 }
 
+/// Largest text answer [`UreqHttp`] reads (what `ureq` itself allows, here after unpacking).
+const MAX_TEXT_BODY: usize = 10 * 1024 * 1024;
+
+/// The body, or `None` when it is longer than `max_bytes`, on the wire or unpacked.
+pub(crate) fn read_capped(body: &mut ureq::Body, max_bytes: usize) -> Result<Option<Vec<u8>>, NetError> {
+    // One byte more than allowed: the reader refuses a body that ends exactly at its limit.
+    let cap = (max_bytes as u64).saturating_add(1);
+    // `limit` counts the bytes as received, `take` what they unpack to.
+    let mut reader = body.with_config().limit(cap).reader().take(cap);
+    let mut bytes = Vec::new();
+    match reader.read_to_end(&mut bytes).map_err(ureq::Error::from) {
+        Ok(_) => Ok((bytes.len() <= max_bytes).then_some(bytes)),
+        Err(ureq::Error::BodyExceedsLimit(_)) => Ok(None),
+        Err(e) => Err(net_error(e)),
+    }
+}
+
 impl Http for UreqHttp {
+    fn get_capped(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<(u16, Option<Vec<u8>>), NetError> {
+        let mut request = self.agent.get(url);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut response = request.call().map_err(net_error)?;
+        let status = response.status().as_u16();
+        // Only a 200 needs its body: otherwise the status says what happened (429 must slow us down).
+        let body = match read_capped(response.body_mut(), max_bytes) {
+            Err(_) if status != 200 => Some(Vec::new()),
+            read => read?,
+        };
+        Ok((status, body))
+    }
+
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), NetError> {
         let mut request = self.agent.get(url);
         for (name, value) in headers {
@@ -137,7 +186,14 @@ impl Http for UreqHttp {
         }
         let mut response = request.call().map_err(net_error)?;
         let status = response.status().as_u16();
-        let body = response.body_mut().read_to_string().map_err(net_error)?;
+        let read = read_capped(response.body_mut(), MAX_TEXT_BODY)
+            .and_then(|body| body.ok_or_else(|| NetError(tr("net.too_large"))));
+        // A 2xx has to be whole and real text; for any other status the body is only informative.
+        let body = if (200..=299).contains(&status) {
+            String::from_utf8(read?).map_err(|_| NetError(tr("net.error")))?
+        } else {
+            read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+        };
         Ok((status, body))
     }
 }
@@ -602,6 +658,72 @@ impl ApiPoller {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport};
+
+    /// A transport that answers every request with fixed bytes: the real client, no socket.
+    #[derive(Debug)]
+    struct Canned(Vec<u8>);
+
+    #[derive(Debug)]
+    struct CannedStream {
+        rest: Vec<u8>,
+        buffers: LazyBuffers,
+    }
+
+    impl Connector for Canned {
+        type Out = CannedStream;
+
+        fn connect(&self, _: &ConnectionDetails, _: Option<()>) -> Result<Option<CannedStream>, ureq::Error> {
+            Ok(Some(CannedStream { rest: self.0.clone(), buffers: LazyBuffers::new(8192, 8192) }))
+        }
+    }
+
+    impl Transport for CannedStream {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            let free = self.buffers.input_append_buf();
+            let n = free.len().min(self.rest.len());
+            free[..n].copy_from_slice(&self.rest[..n]);
+            self.buffers.input_appended(n);
+            self.rest.drain(..n);
+            Ok(n > 0)
+        }
+
+        fn is_open(&mut self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoDns;
+
+    impl Resolver for NoDns {
+        fn resolve(&self, _: &ureq::http::Uri, _: &ureq::config::Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut addrs = self.empty();
+            addrs.push(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+            Ok(addrs)
+        }
+    }
+
+    /// A real `ureq` client whose transport answers every request with this response.
+    pub fn canned_agent(status: &str, headers: &str, length: usize, body: &[u8]) -> ureq::Agent {
+        let mut bytes = format!("HTTP/1.1 {status}\r\n{headers}content-length: {length}\r\n\r\n").into_bytes();
+        bytes.extend_from_slice(body);
+        let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build();
+        ureq::Agent::with_parts(config, Canned(bytes), NoDns)
+    }
+
+    /// 4000 times `x`, gzip compressed.
+    pub const GZIPPED: &[u8] = &[31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 218, 139, 111, 12, 31, 160, 0, 0, 0, 128, 183, 1, 72, 159, 186, 236, 160, 15, 0, 0];
+
     use crate::secrets::SecretError;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -621,6 +743,7 @@ pub(crate) mod testing {
             Ok(match s {
                 Slot::AdminKey => self.admin.lock().unwrap().clone(),
                 Slot::ApiKey => None,
+                Slot::FreeLlmKey => None,
             })
         }
         fn set(&self, s: Slot, v: &str) -> Result<(), SecretError> {
@@ -675,6 +798,80 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use super::testing::{GZIPPED, canned_agent};
+
+    fn canned(status: &str, headers: &str, length: usize, body: &[u8]) -> super::UreqHttp {
+        super::UreqHttp { agent: canned_agent(status, headers, length, body) }
+    }
+
+    #[test]
+    fn the_cap_counts_the_decoded_size() {
+        let http = canned("200 OK", "content-encoding: gzip\r\n", GZIPPED.len(), GZIPPED);
+        assert!(GZIPPED.len() < 100);
+        let get = |max| http.get_capped("http://canned.invalid/", &[], max).unwrap();
+        assert_eq!(get(100), (200, None));
+        assert_eq!(get(3999), (200, None));
+        assert_eq!(get(4000), (200, Some(vec![b'x'; 4000])));
+    }
+
+    /// Inflating must stop at the cap: the wrong checksum at the end is only seen by a reader that
+    /// unpacks everything first, however large that is.
+    #[test]
+    fn nothing_past_the_cap_is_unpacked() {
+        let mut broken = GZIPPED.to_vec();
+        let checksum = broken.len() - 8;
+        broken[checksum] ^= 0xff;
+        let http = canned("200 OK", "content-encoding: gzip\r\n", broken.len(), &broken);
+        assert!(http.get_capped("http://canned.invalid/", &[], 5000).is_err(), "the checksum is wrong");
+        assert_eq!(http.get_capped("http://canned.invalid/", &[], 100).unwrap(), (200, None));
+    }
+
+    /// The cost API reads text; 10 MiB is its limit, counted after unpacking.
+    #[test]
+    fn a_text_answer_is_capped_at_its_unpacked_size() {
+        // gzip members may follow each other; each of these unpacks to 4000 bytes.
+        let get = |members: usize| {
+            let body = GZIPPED.repeat(members);
+            assert!(body.len() < 200 * 1024);
+            canned("200 OK", "content-encoding: gzip\r\n", body.len(), &body).get("http://canned.invalid/", &[])
+        };
+        let fits = 10 * 1024 * 1024 / 4000;
+        assert_eq!(get(fits).map(|(status, text)| (status, text.len())), Ok((200, fits * 4000)));
+        let over = get(fits + 1).map(|(status, text)| (status, text.len()));
+        assert_eq!(over, Err(super::NetError(crate::i18n::tr("net.too_large"))));
+    }
+
+    /// Any 2xx is an answer to be read: it must arrive whole and be real text.
+    #[test]
+    fn a_successful_text_answer_is_read_strictly() {
+        let get = |status, length, body: &[u8]| canned(status, "", length, body).get("http://canned.invalid/", &[]);
+        assert!(get("206 Partial Content", 100, b"ab").is_err(), "cut short");
+        assert!(get("200 OK", 3, b"a\xffb").is_err(), "not UTF-8");
+        assert_eq!(get("429 Too Many Requests", 3, b"a\xffb"), Ok((429, "a\u{fffd}b".to_string())));
+        assert_eq!(get("206 Partial Content", 2, b"ab"), Ok((206, "ab".to_string())));
+    }
+
+    #[test]
+    fn a_status_survives_a_body_that_cannot_be_read() {
+        // The connection ends before the announced length.
+        let limited = canned("429 Too Many Requests", "", 100, b"ab");
+        assert_eq!(limited.get_capped("http://canned.invalid/", &[], 1000).unwrap(), (429, Some(Vec::new())));
+        assert_eq!(limited.get("http://canned.invalid/", &[]).unwrap(), (429, String::new()));
+        // A successful answer that is cut short is still a failed request.
+        let cut = canned("200 OK", "", 100, b"ab");
+        assert!(cut.get_capped("http://canned.invalid/", &[], 1000).is_err());
+        assert!(cut.get("http://canned.invalid/", &[]).is_err());
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_told_apart_from_a_failed_read() {
+        for (length, fits) in [(0, true), (7, true), (8, true), (9, false), (100, false)] {
+            let mut body = ureq::Body::builder().data(vec![b'x'; length]);
+            let got = super::read_capped(&mut body, 8).unwrap();
+            assert_eq!(got.map(|b| b.len()), fits.then_some(length), "{length}");
+        }
+    }
+
     use super::testing::*;
     use super::*;
     use chrono::FixedOffset;

@@ -26,6 +26,10 @@ pub struct UsageRecord {
     pub output: u64,
     pub speed: Option<String>,
     pub geo: Option<String>,
+    /// Client that produced the line (e.g. `"sdk-ts"`, `"cli"`). Missing in logs written before
+    /// this field existed; such records deserialize to `None` via `#[serde(default)]`.
+    #[serde(default)]
+    pub entrypoint: Option<String>,
 }
 
 /// A rate-limit event found in a `quotaLimits` field.
@@ -44,9 +48,11 @@ pub struct FileMark {
 }
 
 /// Version of the saved state. 1: token fields are the maximum over repeated lines.
+/// 2: records also carry `entrypoint`, read from the log line.
 /// Older files keep their records (the history of deleted logs) but lose their read marks,
-/// so every existing log is read again and the maximum corrects the records in place.
-pub const STATE_VERSION: u32 = 1;
+/// so every existing log is read again and the maximum (and, as of version 2, the
+/// `entrypoint`) corrects the records in place.
+pub const STATE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanState {
@@ -127,6 +133,7 @@ struct Line {
     #[serde(rename = "quotaLimits")]
     quota_limits: Option<QuotaLimits>,
     message: Option<Message>,
+    entrypoint: Option<String>,
 }
 
 /// `message` is normally an object; tolerate any other shape.
@@ -172,6 +179,16 @@ struct QuotaLimits {
 
 fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|v| !v.is_empty())
+}
+
+/// Accepts the `entrypoint` field only when it is 1 to 32 chars of `[A-Za-z0-9_-]`; any other
+/// shape (empty, too long, or carrying unexpected characters) becomes `None`.
+fn valid_entrypoint(s: Option<String>) -> Option<String> {
+    s.filter(|v| {
+        !v.is_empty()
+            && v.len() <= 32
+            && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
 }
 
 /// Last non-empty path component of `cwd`, accepting `/` and `\` separators.
@@ -233,6 +250,7 @@ fn parse_line(
                 output: usage.output_tokens.unwrap_or(0),
                 speed: non_empty(usage.speed),
                 geo: non_empty(usage.inference_geo),
+                entrypoint: valid_entrypoint(line.entrypoint),
             })
         })(),
         _ => None,
@@ -419,6 +437,9 @@ fn insert_record(state: &mut ScanState, record: UsageRecord) -> bool {
             existing.cache_5m = existing.cache_5m.max(record.cache_5m);
             existing.cache_1h = existing.cache_1h.max(record.cache_1h);
             existing.output = existing.output.max(record.output);
+            if existing.entrypoint.is_none() {
+                existing.entrypoint = record.entrypoint;
+            }
             if existing.is_subagent && !record.is_subagent {
                 existing.is_subagent = false;
                 existing.project = record.project;
@@ -553,6 +574,29 @@ mod tests {
 
     fn run(root: &Path, state: &mut ScanState) -> ScanStats {
         scan(root, state, &|_, _| {}).unwrap()
+    }
+
+    /// A line like `usage_line`, but carrying (or omitting) the top-level `entrypoint` field.
+    fn entrypoint_line(id: &str, entrypoint: Option<&str>) -> String {
+        let mut v = json!({
+            "timestamp": TS,
+            "cwd": "C:\\Work\\demo-project",
+            "sessionId": "sess-1",
+            "message": {
+                "id": id,
+                "model": "claude-sonnet-5",
+                "usage": {
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        });
+        if let Some(e) = entrypoint {
+            v["entrypoint"] = json!(e);
+        }
+        v.to_string()
     }
 
     /// A line like `usage_line`, but with explicit token fields.
@@ -735,6 +779,83 @@ mod tests {
         assert_eq!(
             state.files[&file].offset,
             (first.len() + second.len() + 2) as u64
+        );
+    }
+
+    #[test]
+    fn scan_reads_entrypoint() {
+        let dir = tempfile::tempdir().unwrap();
+        write_lines(
+            &dir.path().join("proj").join("a.jsonl"),
+            &[
+                entrypoint_line("e_sdk", Some("sdk-ts")),
+                entrypoint_line("e_cli", Some("cli")),
+                entrypoint_line("e_none", None),
+                entrypoint_line("e_bad", Some("this value has spaces and is far too long to be valid!!")),
+            ],
+        );
+        let mut state = ScanState::default();
+        run(dir.path(), &mut state);
+        assert_eq!(state.records["e_sdk"].entrypoint.as_deref(), Some("sdk-ts"));
+        assert_eq!(state.records["e_cli"].entrypoint.as_deref(), Some("cli"));
+        assert_eq!(state.records["e_none"].entrypoint, None);
+        assert_eq!(state.records["e_bad"].entrypoint, None);
+    }
+
+    #[test]
+    fn repeated_line_fills_missing_entrypoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("proj").join("a.jsonl");
+        write_lines(&file, &[entrypoint_line("m", None)]);
+        let mut state = ScanState::default();
+        run(dir.path(), &mut state);
+        assert_eq!(state.records["m"].entrypoint, None);
+
+        state.dirty = false;
+        append(&file, &format!("{}\n", entrypoint_line("m", Some("sdk-ts"))));
+        run(dir.path(), &mut state);
+        assert_eq!(state.records["m"].entrypoint.as_deref(), Some("sdk-ts"));
+        assert!(state.dirty, "filling a missing entrypoint must mark the state dirty");
+
+        state.dirty = false;
+        append(&file, &format!("{}\n", entrypoint_line("m", Some("cli"))));
+        run(dir.path(), &mut state);
+        assert_eq!(
+            state.records["m"].entrypoint.as_deref(),
+            Some("sdk-ts"),
+            "an existing Some is never overwritten by a later line"
+        );
+    }
+
+    #[test]
+    fn old_state_file_without_entrypoint_loads_and_triggers_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        write_lines(&logs.join("p/a.jsonl"), &[entrypoint_line("m", Some("sdk-ts"))]);
+        let mut old = ScanState::default();
+        run(&logs, &mut old);
+
+        // Write it as a version-1 file whose record predates the `entrypoint` field.
+        let mut value = serde_json::to_value(&old).unwrap();
+        value["version"] = json!(1);
+        for rec in value["records"].as_object_mut().unwrap().values_mut() {
+            rec.as_object_mut().unwrap().remove("entrypoint");
+        }
+        let path = dir.path().join("state.json");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let loaded = load_state_checked(&path);
+        let mut state = loaded.state;
+        assert_eq!(state.records.len(), 1, "records are kept");
+        assert_eq!(state.records["m"].entrypoint, None, "missing field deserializes as None");
+        assert_eq!(state.version, STATE_VERSION, "version becomes 2");
+        assert!(state.files.is_empty(), "read marks are cleared so every log is read again");
+
+        run(&logs, &mut state);
+        assert_eq!(
+            state.records["m"].entrypoint.as_deref(),
+            Some("sdk-ts"),
+            "the rescan fills the missing entrypoint"
         );
     }
 

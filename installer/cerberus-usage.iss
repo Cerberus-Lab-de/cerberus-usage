@@ -1,7 +1,7 @@
 ﻿; Inno Setup script for Cerberus Usage.
 ; Build:  ISCC.exe /DAppVersion=1.0.0 installer\cerberus-usage.iss   (release.ps1 does this)
 ; Output: dist\CerberusUsage-Setup-<version>.exe
-; Optional: /DExeDir=<folder with cerberus-usage.exe>, default ..\target\release.
+; Optional: /DExeDir=<folder with the built exes>, default ..\target\release.
 
 #ifndef AppVersion
   #error AppVersion is not defined. Pass /DAppVersion=x.y.z
@@ -57,8 +57,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; The app and the license texts. The signing tool (sign-release.exe) is never shipped.
+; The app, the status line bridge and the license texts. The signing tool (sign-release.exe) is never shipped.
 Source: "{#ExeDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+; A running Claude Code session can hold the bridge for a moment. CloseApplications covers that;
+; restartreplace only takes effect in an elevated setup, which this per-user install normally is not.
+Source: "{#ExeDir}\cerberus-usage-statusline.exe"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Language files. Updates overwrite these two; a custom language lives in its own file with its own code.
@@ -132,6 +135,9 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     CloseApp;
+    // Takes our status line out of Claude's settings, for every kind of uninstall: the bridge goes
+    // with the app. The result is ignored, the uninstall goes on either way.
+    Exec(ExpandConstant('{app}\{#AppExe}'), '--remove-statusline', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     // Silent uninstalls keep the data (default answer: no).
     if not UninstallSilent then
     begin

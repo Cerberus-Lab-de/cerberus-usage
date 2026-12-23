@@ -125,6 +125,7 @@ mod tests {
             output: 0,
             speed: None,
             geo: None,
+            entrypoint: None,
         }
     }
 
@@ -205,6 +206,18 @@ mod tests {
     }
 
     #[test]
+    fn the_5_6_models_are_priced() {
+        let t = PriceTable::embedded();
+        for (model, input, cache_read, output) in
+            [("claude-opus-5-6", 4000, 200, 20000), ("claude-sonnet-5-6", 2000, 100, 10000)]
+        {
+            let mut r = rec(model);
+            (r.input, r.cache_read, r.output) = (10, 100, 1);
+            assert_eq!(t.cost_nanousd(&r), Some(10 * input + 100 * cache_read + output), "{model}");
+        }
+    }
+
+    #[test]
     fn haiku_switches_above_100k_prompt_tokens() {
         let t = PriceTable::embedded();
         let mut lo = rec("claude-haiku-5-5");
@@ -224,7 +237,7 @@ mod tests {
         let t = PriceTable::load(&p);
         assert_eq!(t.as_of(), PriceTable::embedded().as_of());
         let missing = PriceTable::load(&dir.path().join("nope.json"));
-        assert_eq!(missing.as_of(), "2026-11-05");
+        assert_eq!(missing.as_of(), "2026-12-23");
         let mut r = rec("claude-opus-5-5");
         r.output = 15_000;
         assert_eq!(t.cost_nanousd(&r), Some(300_000_000));

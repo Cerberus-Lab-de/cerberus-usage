@@ -10,10 +10,15 @@ use eframe::egui::text::{LayoutJob, TextWrapping};
 use super::chart::day_chart;
 use super::theme::palette::{AMBER, BG, CYAN, CYAN_DARK, LINE, MUTED, PANEL, PANEL2, TEXT};
 use super::cost_cell_text;
+use super::limit_bars::{big_limit_bar, card_bars, has_bars};
 use crate::analytics::ApiError;
 use crate::cards::{BalanceCard, api_error_text};
-use crate::format::{cost_note, format_count, format_date_by, pause_text, requests_text, unpriced_text};
+use crate::format::{
+    cost_note, format_count, format_date_by, local_time, pause_text, requests_text, unpriced_text, when_text,
+};
 use crate::i18n::{tr, tr_args};
+use crate::limits::{LimitSource, LimitsView};
+use crate::limits_api::ApiState;
 use crate::pricing::format_usd;
 use crate::report::{Bucket, Report};
 use crate::view::{DetailKind, bar_fraction, day_bars, truncate_name};
@@ -79,6 +84,13 @@ pub fn token_summary(b: &Bucket) -> String {
     )
 }
 
+/// The FreeLLM row's texts: request count, tokens, and the zero cost that a free `Bucket` is
+/// guaranteed to have (`Bucket::add_free` never prices a request; see `Report::free_today`'s doc
+/// comment). Never summed into the cost total shown above it.
+pub fn free_row_texts(free: &Bucket) -> (String, String, String) {
+    (requests_text(free.requests), token_summary(free), format_usd(free.cost_nano))
+}
+
 /// What the list of a Today/Month detail shows, with its title and the text for "nothing yet".
 pub fn rows_for<'a>(kind: DetailKind, tab: DetailTab, report: &'a Report) -> (String, String, Vec<(Cow<'a, str>, &'a Bucket)>) {
     let named = |rows: &'a [(String, Bucket)]| rows.iter().map(|(n, b)| (Cow::Borrowed(n.as_str()), b)).collect::<Vec<_>>();
@@ -110,6 +122,12 @@ pub struct DetailData<'a> {
     pub report: &'a Report,
     pub balance: &'a BalanceCard,
     pub balance_error: Option<&'a ApiError>,
+    /// Why there are no API costs (no admin key, not available); see `cockpit::api_note`.
+    pub api_note: Option<&'a str>,
+    /// The merged Max limits of both sources.
+    pub limits: Option<&'a LimitsView>,
+    /// How the last usage request went; `None` while source B is off.
+    pub limits_api: Option<ApiState>,
 }
 
 /// What the user did inside a detail area this frame.
@@ -241,6 +259,19 @@ fn warn_line(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(AMBER));
 }
 
+/// Informational "FreeLLM" row: requests, tokens and the zero cost `free_row_texts` reports.
+/// Drawn separately from the cost total above, never added into it.
+fn free_row(ui: &mut egui::Ui, free: &Bucket) {
+    let (requests, tokens, cost) = free_row_texts(free);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr("details.free.label")).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(cost).color(MUTED));
+        });
+    });
+    ui.label(RichText::new(format!("{requests} · {tokens}")).small().color(MUTED));
+}
+
 fn figure_lines(ui: &mut egui::Ui, b: &Bucket) {
     ui.label(requests_text(b.requests));
     ui.label(RichText::new(token_summary(b)).small().color(MUTED));
@@ -262,8 +293,11 @@ fn history(ui: &mut egui::Ui, kind: DetailKind, data: &DetailData, view: &mut De
         });
     });
     let today = Local::now().date_naive();
-    day_chart(ui, &day_bars(&data.report.by_day, today, DAYS));
+    day_chart(ui, &day_bars(&data.report.by_day, &data.report.free_by_day, today, DAYS));
     explanation(ui, &tr("details.history.note"));
+    ui.add_space(2.0);
+    let free = if kind == DetailKind::Today { &data.report.free_today } else { &data.report.free_month };
+    free_row(ui, free);
     ui.add_space(2.0);
     let (title, empty, rows) = rows_for(kind, view.tab, data.report);
     ui.label(RichText::new(title).strong());
@@ -293,13 +327,88 @@ fn balance(ui: &mut egui::Ui, data: &DetailData, out: &mut DetailOutput) {
             }
         }
     }
+    if let Some(note) = data.api_note {
+        ui.label(RichText::new(note).color(MUTED));
+    }
     if ui.link(tr("details.balance.change")).clicked() {
         out.open_drawer = true;
     }
 }
 
+/// `Woche Fable 0 %`, one line per model with its own weekly window.
+fn scoped_lines(view: &LimitsView, now: i64) -> Vec<String> {
+    view.scoped
+        .iter()
+        .map(|scoped| {
+            let name = tr_args("limits.scoped_week", &[("model", &scoped.model)]);
+            let window = &scoped.window;
+            if window.resets_at <= now {
+                return format!("{name} · {}", tr("limits.new_window"));
+            }
+            format!("{name} {:.0} %", window.percent.round())
+        })
+        .collect()
+}
+
+/// Where the shown values come from and when they were fetched, one line per source.
+fn source_lines(view: &LimitsView, now: i64) -> Vec<String> {
+    let Some(today) = local_time(now) else { return Vec::new() };
+    [(LimitSource::Statusline, "limits.source.statusline"), (LimitSource::Api, "limits.source.api")]
+        .into_iter()
+        .filter_map(|(source, key)| {
+            let bars = [view.session, view.week].into_iter().flatten();
+            let scoped = view.scoped.iter().filter(|_| source == LimitSource::Api).map(|s| s.window.updated_at);
+            // A pause without data has no reset time and no real source.
+            let newest = bars
+                .filter(|b| b.source == source && b.resets_at.is_some())
+                .map(|b| b.updated_at)
+                .chain(scoped)
+                .max()?;
+            let time = when_text(local_time(newest.min(now))?, today);
+            Some(tr_args("limits.fetched_at", &[("source", &tr(key)), ("time", &time)]))
+        })
+        .collect()
+}
+
+pub(super) fn api_state_text(state: ApiState) -> String {
+    tr(match state {
+        ApiState::Off => "limits.api.off",
+        ApiState::Ok => "limits.api.ok",
+        ApiState::Expired => "limits.api.expired",
+        ApiState::RateLimited => "limits.api.rate_limited",
+        ApiState::FormatUnknown => "limits.api.format_unknown",
+        ApiState::Offline => "limits.api.offline",
+        ApiState::NoCredentials => "limits.api.no_credentials",
+        ApiState::Failed => "limits.api.failed",
+    })
+}
+
+/// Both limit bars with what only the details have room for, and why the usage request fails.
+fn limit_block(ui: &mut egui::Ui, data: &DetailData) {
+    let now = chrono::Utc::now().timestamp();
+    let has_data = |v: &&LimitsView| v.session.is_some() || v.week.is_some() || !v.scoped.is_empty();
+    if let Some(view) = data.limits.filter(has_data) {
+        // With only per-model windows the two bars would be empty; their lines say it all.
+        if has_bars(view) {
+            for bar in card_bars(Some(view), data.report.pause.as_ref(), now) {
+                big_limit_bar(ui, &bar);
+            }
+        }
+        for line in scoped_lines(view, now) {
+            ui.label(line);
+        }
+        for line in source_lines(view, now) {
+            explanation(ui, &line);
+        }
+    }
+    if let Some(state) = data.limits_api.filter(|s| !matches!(s, ApiState::Ok | ApiState::Off)) {
+        warn_line(ui, &api_state_text(state));
+    }
+}
+
 fn max_status(ui: &mut egui::Ui, data: &DetailData) {
     let report = data.report;
+    limit_block(ui, data);
     ui.label(RichText::new(tr("details.max.title")).small().color(MUTED));
     ui.label(RichText::new(figure_value(&report.last_5h)).text_style(egui::TextStyle::Name(super::theme::BIG.into())).strong());
     figure_lines(ui, &report.last_5h);
@@ -396,6 +505,68 @@ mod tests {
         assert_eq!(token_summary(&b), "1.000 Ein · 2.500 Cache · 7 Aus");
     }
 
+    const NOW: i64 = 1_800_000_000;
+
+    fn limits_view(updated_at: i64) -> LimitsView {
+        use crate::limits::{LimitSeverity, LimitSnapshot, LimitSource, LimitWindow, ScopedWindow, merge};
+        let window = |percent| LimitWindow { percent, resets_at: NOW + 3600, severity: LimitSeverity::Normal, updated_at };
+        let a = LimitSnapshot {
+            source: LimitSource::Statusline,
+            session: Some(window(23.0)),
+            week: None,
+            scoped: Vec::new(),
+        };
+        let b = LimitSnapshot {
+            source: LimitSource::Api,
+            session: None,
+            week: Some(window(80.0)),
+            scoped: vec![ScopedWindow { model: "Fable".into(), window: window(0.0) }],
+        };
+        merge(Some(&a), Some(&b), NOW, None)
+    }
+
+    #[test]
+    fn details_list_scoped_week_line() {
+        assert_eq!(scoped_lines(&limits_view(NOW), NOW), ["Woche Fable 0 %"]);
+    }
+
+    #[test]
+    fn details_name_source_and_fetch_time() {
+        let at = chrono::DateTime::<chrono::Utc>::from_timestamp(NOW - 60, 0).unwrap().with_timezone(&Local);
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(NOW, 0).unwrap().with_timezone(&Local);
+        let when = crate::format::when_text(at, now);
+        assert_eq!(
+            source_lines(&limits_view(NOW - 60), NOW),
+            [format!("Quelle: Claude-Statuszeile, Stand {when}"), format!("Quelle: Usage-Abfrage, Stand {when}")]
+        );
+        // A pause without any data has no source to name.
+        let paused = crate::limits::merge(None, None, NOW, Some(crate::limits::BarKind::Week));
+        assert!(source_lines(&paused, NOW).is_empty());
+    }
+
+    #[test]
+    fn every_api_state_has_its_own_text() {
+        use ApiState::*;
+        let texts: std::collections::BTreeSet<String> =
+            [Off, Ok, Expired, RateLimited, FormatUnknown, Offline, NoCredentials, Failed].into_iter().map(api_state_text).collect();
+        assert_eq!(texts.len(), 8);
+        assert!(texts.iter().all(|t| !t.starts_with("limits.")), "{texts:?}");
+        assert_eq!(api_state_text(Expired), "Max-Anmeldung abgelaufen, Claude einmal starten");
+    }
+
+    #[test]
+    fn details_free_row_reports_zero_cost() {
+        let free = Bucket { requests: 3, input: 100, output: 50, ..Bucket::default() };
+        let (requests, tokens, cost) = free_row_texts(&free);
+        assert_eq!(cost, "$0.00");
+        assert_eq!(requests, "3 Anfragen");
+        assert_eq!(tokens, "100 Ein · 0 Cache · 50 Aus");
+        // A priced bucket would never reach this helper with a non-zero cost, but if it did the
+        // helper must still report the bucket's own cost -- it never clamps to zero on its own.
+        let priced = Bucket { requests: 1, cost_nano: 1_230_000_000, ..Bucket::default() };
+        assert_ne!(free_row_texts(&priced).2, "$0.00");
+    }
+
     /// Draws every detail, the figure cards and the banners through a few frames, so a layout panic shows
     /// up in the tests (no assertions on pixels, and egui does not panic on an id clash).
     #[test]
@@ -413,9 +584,21 @@ mod tests {
             today_by_model: vec![],
             by_day: vec![(today, b(5)), (today - chrono::Duration::days(1), Bucket { requests: 2, unpriced_requests: 2, ..Bucket::default() })],
             pause: Some(Pause { until: chrono::Utc::now(), limit_type: "seven_day".into() }),
+            free_today: Bucket::default(),
+            free_month: Bucket::default(),
+            free_by_day: Vec::new(),
         };
-        let balance = BalanceCard::Estimate { value: "$1.00".into(), deducted: false, details: vec!["Startwert".into()], note: Some("n".into()) };
-        let data = DetailData { report: &report, balance: &balance, balance_error: Some(&ApiError::NotAvailable) };
+        let balance = BalanceCard::Estimate { value: "$1.00".into(), deducted: false, details: vec!["Startwert".into()], note: Some("n".into()), share: None };
+        let data = DetailData {
+            report: &report,
+            balance: &balance,
+            balance_error: Some(&ApiError::NotAvailable),
+            api_note: Some("x"),
+            limits: None,
+            limits_api: None,
+        };
+        let limits = limits_view(NOW - 3600);
+        let with_limits = DetailData { limits: Some(&limits), limits_api: Some(ApiState::Expired), ..data };
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
         let logo = ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), Default::default());
@@ -432,18 +615,139 @@ mod tests {
                         };
                         let mut output = ctx.run_ui(input, |ui| {
                             crate::ui::cockpit::top_bar(ui, &logo, &mut drawer);
-                            crate::ui::banners::banner_strip(ui, &[(crate::view::Tone::Amber, "x".into())], Some(0));
+                            crate::ui::banners::banner_strip(
+                                ui,
+                                &[crate::ui::banners::BannerItem {
+                                    id: "x",
+                                    tone: crate::view::Tone::Amber,
+                                    text: "x".into(),
+                                    action: None,
+                                    dismiss_key: Some("x".into()),
+                                }],
+                            );
                             let card = crate::view::mode_card(crate::view::ModeDisplay::Max);
-                            crate::ui::cockpit::mode_card_ui(ui, card, Some((crate::launcher::Mode::Max, false)), None);
-                            let figs = crate::ui::cockpit::figures(&report, &balance, true);
+                            crate::ui::cockpit::mode_card_ui(ui, card, None, Some((crate::launcher::Mode::Max, false)), None, None);
+                            let figs = crate::ui::cockpit::figures(&report, &balance, true, chrono::Local::now().date_naive());
                             crate::ui::cockpit::figure_cards(ui, &figs, Some(kind));
                             animated_area(ui, egui::Id::unique("t-area"), openness, |ui| show(ui, kind, &data, &mut view));
+                            animated_area(ui, egui::Id::unique("t-limits"), openness, |ui| {
+                                show(ui, kind, &with_limits, &mut view)
+                            });
                             crate::ui::cockpit::scan_progress(ui, 1, 3);
                             crate::ui::cockpit::api_line(ui, &crate::cards::ApiCard::NoKey);
                         });
                         output.textures_delta.clear();
                     }
                 }
+            }
+        }
+    }
+
+    /// The vault picker row (one vault, then three) draws without panicking at a narrow and a wide
+    /// window width. Also pins the "label only for one vault" behaviour: a single vault seeds
+    /// `selected` on its own (nothing to click), while three vaults leave an unset `selected` alone
+    /// (the combo never forces a pick).
+    #[test]
+    fn mode_card_renders_vault_pickers_without_panicking() {
+        use crate::vaults::Vault;
+        use std::path::PathBuf;
+
+        let make_vaults = |n: usize| -> Vec<Vault> {
+            (0..n)
+                .map(|i| Vault {
+                    id: format!("vault-{i}"),
+                    path: PathBuf::from(format!(r"C:\Vaults\Vault{i}")),
+                    last_opened: None,
+                    is_customer: false,
+                    open: false,
+                })
+                .collect()
+        };
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let card = crate::view::mode_card(crate::view::ModeDisplay::Closed);
+        for width in [360.0, 520.0] {
+            for count in [1, 3] {
+                let vaults = make_vaults(count);
+                let mut selected = None;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    crate::ui::cockpit::mode_card_ui(
+                        ui,
+                        card.clone(),
+                        None,
+                        None,
+                        None,
+                        Some(crate::ui::cockpit::VaultPick { list: &vaults, selected: &mut selected }),
+                    );
+                });
+                output.textures_delta.clear();
+                if count == 1 {
+                    // The selection key is the vault PATH, never the obsidian.json id.
+                    assert_eq!(
+                        selected,
+                        Some(vaults[0].path.to_string_lossy().into_owned()),
+                        "width {width}: single vault must self-select by path"
+                    );
+                } else {
+                    assert_eq!(selected, None, "width {width}: the combo must never force a pick on its own");
+                }
+            }
+        }
+    }
+
+    /// Same render pattern as `every_detail_and_the_cockpit_pieces_draw_without_panicking`, but with
+    /// a report that carries FreeLLM data (`free_today`, `free_month`, `free_by_day`): the new
+    /// "FreeLLM" row in the details and the chart's free row must draw without panicking too.
+    #[test]
+    fn chart_and_details_render_with_free_data() {
+        let b = |n: u64| Bucket { requests: 3, cost_nano: n, input: 10, ..Bucket::default() };
+        let free = |n: u64| Bucket { requests: n, input: 20, output: 5, ..Bucket::default() };
+        let today = Local::now().date_naive();
+        let report = Report {
+            today: b(5),
+            month: b(50),
+            last_5h: b(1),
+            by_project: vec![("p".into(), b(5))],
+            by_model: vec![("m".into(), b(5))],
+            today_by_project: vec![("p".into(), b(2))],
+            today_by_model: vec![],
+            by_day: vec![(today, b(5))],
+            pause: None,
+            free_today: free(4),
+            free_month: free(40),
+            free_by_day: vec![(today, free(4)), (today - chrono::Duration::days(1), free(1))],
+        };
+        let balance = BalanceCard::NoBaseline;
+        let data = DetailData {
+            report: &report,
+            balance: &balance,
+            balance_error: None,
+            api_note: None,
+            limits: None,
+            limits_api: None,
+        };
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let logo = ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), Default::default());
+        let mut view = DetailView::default();
+        let mut drawer = false;
+        for width in [360.0, 520.0] {
+            for kind in [DetailKind::Today, DetailKind::Month] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 800.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    crate::ui::cockpit::top_bar(ui, &logo, &mut drawer);
+                    let figs = crate::ui::cockpit::figures(&report, &balance, true, chrono::Local::now().date_naive());
+                    crate::ui::cockpit::figure_cards(ui, &figs, Some(kind));
+                    animated_area(ui, egui::Id::unique("free-area"), 1.0, |ui| show(ui, kind, &data, &mut view));
+                });
+                output.textures_delta.clear();
             }
         }
     }

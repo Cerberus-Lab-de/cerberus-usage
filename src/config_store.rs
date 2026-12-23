@@ -35,7 +35,7 @@ fn b64_encode(data: &[u8]) -> String {
 /// Strict standard base64 with padding; `None` on any irregularity.
 fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
@@ -86,6 +86,7 @@ fn slot_of(s: &mut Settings, slot: Slot) -> &mut Option<StoredKey> {
     match slot {
         Slot::ApiKey => &mut s.api_key,
         Slot::AdminKey => &mut s.admin_key,
+        Slot::FreeLlmKey => &mut s.freellm_key,
     }
 }
 
@@ -166,7 +167,11 @@ impl SecretStore for ConfigStore {
 pub fn set_plaintext(path: &Path, on: bool) -> Result<Settings, String> {
     update_settings(path, |current| {
         let mut next = current.clone();
-        for key in [&mut next.api_key, &mut next.admin_key] {
+        for key in [
+            &mut next.api_key,
+            &mut next.admin_key,
+            &mut next.freellm_key,
+        ] {
             if let Some(stored) = key.as_ref() {
                 let plain = decode(stored).map_err(|_| tr("config.switch.undecryptable"))?;
                 *key = Some(encode(&plain, on).map_err(|_| tr("config.switch.encrypt_failed"))?);
@@ -279,7 +284,7 @@ fn migrate_with(
     if settings::load(&config.path).1.is_some() {
         return result;
     }
-    for slot in [Slot::ApiKey, Slot::AdminKey] {
+    for slot in [Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey] {
         match migrate_slot(legacy, config, slot, &verify, &flush) {
             Move::Failed => result.not_moved.push(slot),
             Move::OldEntryLeft => result.old_entry_left.push(slot),
@@ -352,6 +357,7 @@ mod tests {
 
     const KEY: &str = "sk-ant-test-NICHTECHT-1234";
     const ADMIN: &str = "sk-ant-admin01-NICHTECHT-5678";
+    const FREELLM: &str = "freellm-test-NICHTECHT-9999";
 
     fn temp() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -369,6 +375,7 @@ mod tests {
         match s {
             Slot::ApiKey => "api",
             Slot::AdminKey => "admin",
+            Slot::FreeLlmKey => "freellm",
         }
     }
 
@@ -466,6 +473,35 @@ mod tests {
         assert_eq!(store.get(Slot::AdminKey).unwrap().as_deref(), Some(ADMIN));
     }
 
+    #[test]
+    fn freellm_key_roundtrips_encrypted_and_is_not_in_the_file_in_clear() {
+        let (_d, path) = temp();
+        let store = ConfigStore::new(path.clone());
+        store.set(Slot::FreeLlmKey, FREELLM).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("NICHTECHT") && text.contains("\"dpapi\""), "{text}");
+        assert_eq!(store.get(Slot::FreeLlmKey).unwrap().as_deref(), Some(FREELLM));
+    }
+
+    #[test]
+    fn plaintext_switch_covers_freellm_key() {
+        let (_d, path) = temp();
+        let store = ConfigStore::new(path.clone());
+        store.set(Slot::FreeLlmKey, FREELLM).unwrap();
+
+        let on = set_plaintext(&path, true).unwrap();
+        assert!(on.keys_plaintext);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(FREELLM) && !text.contains("dpapi"), "{text}");
+        assert_eq!(store.get(Slot::FreeLlmKey).unwrap().as_deref(), Some(FREELLM));
+
+        let off = set_plaintext(&path, false).unwrap();
+        assert!(!off.keys_plaintext);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("NICHTECHT") && !text.contains("\"plain\""), "{text}");
+        assert_eq!(store.get(Slot::FreeLlmKey).unwrap().as_deref(), Some(FREELLM));
+    }
+
     fn foreign_blob_settings() -> Settings {
         Settings {
             api_key: Some(StoredKey { form: KeyForm::Dpapi, value: b64_encode(b"a blob from another user") }),
@@ -478,6 +514,20 @@ mod tests {
     fn switch_refuses_when_a_key_cannot_be_decrypted() {
         let (_d, path) = temp();
         settings::save(&path, &foreign_blob_settings()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let err = set_plaintext(&path, true).unwrap_err();
+        assert!(!err.contains("NICHTECHT"));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "file must stay byte-identical");
+    }
+
+    #[test]
+    fn undecryptable_freellm_key_aborts_the_plaintext_switch() {
+        let (_d, path) = temp();
+        let foreign = Settings {
+            freellm_key: Some(StoredKey { form: KeyForm::Dpapi, value: b64_encode(b"a blob from another user") }),
+            ..Settings::default()
+        };
+        settings::save(&path, &foreign).unwrap();
         let before = std::fs::read(&path).unwrap();
         let err = set_plaintext(&path, true).unwrap_err();
         assert!(!err.contains("NICHTECHT"));
@@ -665,6 +715,19 @@ mod tests {
         assert!(!legacy.inner.has(Slot::ApiKey) && !legacy.inner.has(Slot::AdminKey));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("NICHTECHT") && text.contains("\"dpapi\""), "encrypted by default: {text}");
+    }
+
+    #[test]
+    fn migrate_keys_visits_freellm_slot() {
+        let (_d, path) = temp();
+        let legacy = legacy_with_both();
+        legacy.inner.set(Slot::FreeLlmKey, FREELLM).unwrap();
+        let config = ConfigStore::new(path.clone());
+        assert!(migrate_keys(&legacy, &config).is_empty());
+        assert_eq!(config.get(Slot::FreeLlmKey).unwrap().as_deref(), Some(FREELLM));
+        assert!(!legacy.inner.has(Slot::FreeLlmKey));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("NICHTECHT"), "{text}");
     }
 
     #[test]

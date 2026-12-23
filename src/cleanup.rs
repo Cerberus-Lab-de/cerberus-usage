@@ -14,6 +14,11 @@ use crate::secrets::{SecretStore, Slot};
 /// Name of the executable that has to sit next to the `config` folder.
 const APP_EXE: &str = "cerberus-usage.exe";
 
+/// Files in `config` that are not in [`DATA_FILES`] (they are never moved from an old data folder).
+/// Each can also be left behind as `.tmp` (a cut-short save) or `.bad` (moved aside as unreadable).
+const CLEANUP_EXTRA_FILES: [&str; 4] =
+    ["freellm-windows.json", "limits-statusline.json", "limits-api.json", "limits-api-wait.json"];
+
 /// Deletes both legacy key slots and the data folders. Returns problem lines (they only go to
 /// `crash.log`); never panics. A folder that does not exist is not a problem.
 ///
@@ -29,7 +34,11 @@ pub fn uninstall_cleanup(store: &dyn SecretStore, config_dir: Option<&Path>, leg
     if let Some(dir) = legacy_dir {
         if is_legacy_dir(dir) { doomed.push(dir) } else { problems.push(tr("cleanup.dir_refused")) }
     }
-    for (slot, key) in [(Slot::ApiKey, "cleanup.api_key_failed"), (Slot::AdminKey, "cleanup.admin_key_failed")] {
+    for (slot, key) in [
+        (Slot::ApiKey, "cleanup.api_key_failed"),
+        (Slot::AdminKey, "cleanup.admin_key_failed"),
+        (Slot::FreeLlmKey, "cleanup.freellm_key_failed"),
+    ] {
         if let Err(e) = store.delete(slot) {
             problems.push(tr_args(key, &[("error", &e.to_string())]));
         }
@@ -52,6 +61,9 @@ fn remove_config_dir(dir: &Path) -> std::io::Result<()> {
     let mut own: Vec<String> = DATA_FILES.iter().map(|n| n.to_string()).collect();
     own.extend(DATA_FILES.iter().map(|n| format!("{n}.moving")));
     own.extend(["settings.json.tmp", "scan_state.json.tmp"].map(String::from));
+    for n in CLEANUP_EXTRA_FILES {
+        own.extend([n.to_string(), format!("{n}.tmp"), format!("{n}.bad")]);
+    }
     for name in own {
         match crate::io_retry::retry_transient(|| std::fs::remove_file(dir.join(&name))) {
             Ok(()) => {}
@@ -154,6 +166,14 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_cleanup_deletes_all_three_slots() {
+        let store = FakeStore::default();
+        let problems = uninstall_cleanup(&store, None, None);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(*store.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey]);
+    }
+
+    #[test]
     fn cleanup_removes_keys_and_both_data_dirs() {
         let tmp = tempfile::tempdir().unwrap();
         let config = app_with_exe(tmp.path());
@@ -173,7 +193,49 @@ mod tests {
         assert!(!config.exists() && !legacy.exists());
         assert!(sibling.exists(), "sibling directory must stay");
         assert!(tmp.path().join("app").join(APP_EXE).exists(), "only config goes, not the app folder content");
-        assert_eq!(*store.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey]);
+        assert_eq!(*store.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey]);
+    }
+
+    /// The files 1.2 added to the data folder, spelled out so a name lost from the list shows here.
+    const NEW_IN_1_2: [&str; 12] = [
+        "freellm-windows.json",
+        "freellm-windows.json.tmp",
+        "freellm-windows.json.bad",
+        "limits-statusline.json",
+        "limits-statusline.json.tmp",
+        "limits-statusline.json.bad",
+        "limits-api.json",
+        "limits-api.json.tmp",
+        "limits-api.json.bad",
+        "limits-api-wait.json",
+        "limits-api-wait.json.tmp",
+        "limits-api-wait.json.bad",
+    ];
+
+    #[test]
+    fn config_dir_with_all_1_2_files_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = app_with_exe(tmp.path());
+        std::fs::create_dir_all(config.join("updates")).unwrap();
+        for name in DATA_FILES.iter().chain(NEW_IN_1_2.iter()) {
+            std::fs::write(config.join(name), b"x").unwrap();
+        }
+        remove_config_dir(&config).unwrap();
+        assert!(!config.exists());
+    }
+
+    #[test]
+    fn foreign_file_still_keeps_the_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = app_with_exe(tmp.path());
+        std::fs::create_dir_all(&config).unwrap();
+        for name in NEW_IN_1_2.iter().copied().chain(["limits-other.json"]) {
+            std::fs::write(config.join(name), b"x").unwrap();
+        }
+        let error = remove_config_dir(&config).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+        let left: Vec<_> = std::fs::read_dir(&config).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["limits-other.json"]);
     }
 
     #[test]
@@ -213,7 +275,7 @@ mod tests {
 
         assert!(problems.is_empty(), "{problems:?}");
         assert!(!config_dir.exists(), "the config with the keys goes with the data folder");
-        assert_eq!(*legacy.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey]);
+        assert_eq!(*legacy.deleted.borrow(), vec![Slot::ApiKey, Slot::AdminKey, Slot::FreeLlmKey]);
     }
 
     #[test]
@@ -235,9 +297,9 @@ mod tests {
 
         let problems = uninstall_cleanup(&store, Some(&config), None);
 
-        // Both slots are tried even though the first failed; the folder is removed regardless.
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert_eq!(store.deleted.borrow().len(), 2);
+        // All three slots are tried even though the first failed; the folder is removed regardless.
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(store.deleted.borrow().len(), 3);
         assert!(!config.exists());
         assert!(problems.iter().all(|p| !p.contains("sk-ant")));
     }
@@ -334,6 +396,6 @@ mod tests {
         let problems = uninstall_cleanup(&store, Some(&tmp.path().join("nope")), Some(&legacy));
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(!legacy.exists());
-        assert_eq!(store.deleted.borrow().len(), 2);
+        assert_eq!(store.deleted.borrow().len(), 3);
     }
 }

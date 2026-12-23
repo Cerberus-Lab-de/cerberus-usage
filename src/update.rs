@@ -180,7 +180,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 || !s.is_ascii() {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }
     s.as_bytes()
@@ -273,15 +273,13 @@ impl Http for UpdateHttp {
         }
         let mut response = request.call().map_err(crate::analytics::net_error)?;
         let status = response.status().as_u16();
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(max_bytes as u64)
-            .read_to_vec()
-            .map_err(|e| match e {
-                ureq::Error::BodyExceedsLimit(_) => NetError(tr("net.too_large")),
-                other => crate::analytics::net_error(other),
-            })?;
+        let read = crate::analytics::read_capped(response.body_mut(), max_bytes)
+            .and_then(|body| body.ok_or_else(|| NetError(tr("net.too_large"))));
+        // Only a 200 needs its body: otherwise the status says what happened (GitHub's limit).
+        let bytes = match read {
+            Err(_) if status != 200 => Vec::new(),
+            read => read?,
+        };
         Ok((status, bytes))
     }
 }
@@ -1055,5 +1053,45 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert!(run_installer(&tmp.path().join("NUL.exe")).is_err());
         assert!(run_installer(&tmp.path().join("setup.bat")).is_err());
+    }
+
+    fn canned(headers: &str, body: &[u8]) -> UpdateHttp {
+        UpdateHttp { agent: crate::analytics::testing::canned_agent("200 OK", headers, body.len(), body) }
+    }
+
+    /// The signature is checked over these bytes, so they arrive exactly as sent, up to the limit.
+    #[test]
+    fn a_download_arrives_unchanged_up_to_its_limit() {
+        let sent: Vec<u8> = (0..=255u8).cycle().take(100_000).collect();
+        for max in [sent.len(), sent.len() + 1, MAX_INSTALLER_BYTES] {
+            let got = canned("", &sent).get_bytes("http://canned.invalid/", &[], max);
+            assert!(got == Ok((200, sent.clone())), "{max}");
+        }
+        let got = canned("", &sent).get_bytes("http://canned.invalid/", &[], sent.len() - 1);
+        assert_eq!(got, Err(NetError(tr("net.too_large"))));
+    }
+
+    #[test]
+    fn a_packed_download_is_capped_at_its_unpacked_size() {
+        // The wrong checksum at the end is only seen by a reader that unpacks everything first.
+        let mut broken = crate::analytics::testing::GZIPPED.to_vec();
+        let checksum = broken.len() - 8;
+        broken[checksum] ^= 0xff;
+        let got = canned("content-encoding: gzip\r\n", &broken).get_bytes("http://canned.invalid/", &[], 100);
+        assert_eq!(got, Err(NetError(tr("net.too_large"))));
+    }
+
+    /// 403 and 429 are how GitHub says "limit reached": the status must get through to say so.
+    #[test]
+    fn an_error_status_survives_a_body_that_cannot_be_used() {
+        for (status, code) in [("403 Forbidden", 403), ("429 Too Many Requests", 429)] {
+            // Cut short, and longer than allowed.
+            for (length, max) in [(100, 1000), (2, 1)] {
+                let http = UpdateHttp { agent: crate::analytics::testing::canned_agent(status, "", length, b"ab") };
+                assert_eq!(http.get_bytes("http://canned.invalid/", &[], max), Ok((code, Vec::new())), "{status} {max}");
+            }
+        }
+        let cut = UpdateHttp { agent: crate::analytics::testing::canned_agent("200 OK", "", 100, b"ab") };
+        assert!(cut.get_bytes("http://canned.invalid/", &[], 1000).is_err());
     }
 }

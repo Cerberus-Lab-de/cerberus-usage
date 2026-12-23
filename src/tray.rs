@@ -190,20 +190,74 @@ pub fn icon_with_badge(rgba: &[u8], width: u32, height: u32, state: IconState) -
     out
 }
 
-/// Tooltip text: mode, today's estimated cost, a hint when warnings are active. Windows cuts tooltips
-/// at 127 characters. Built from the snapshot only, which never holds a key.
-pub fn tooltip(snapshot: &Snapshot, mode: ModeDisplay, routing_active: bool) -> String {
-    let title = mode_card_with_routing(mode, routing_active).title;
-    let key = if routing_active && mode == ModeDisplay::Max { "tray.tip.mode_routing" } else { "tray.tip.mode" };
-    let mut parts = vec![tr_args(key, &[("mode", &title)])];
-    if let Some(report) = &snapshot.report {
+/// Everything the tray tooltip is built from. `snapshot` never holds a key. `limits` is the Max
+/// limit part (`format::limits_tooltip`).
+pub struct TooltipInput<'a> {
+    pub snapshot: &'a Snapshot,
+    pub mode: ModeDisplay,
+    pub routing_active: bool,
+    pub locked_vault_open: bool,
+    pub limits: Option<String>,
+}
+
+/// One tooltip part. Priority order (lowest dropped first) and display order differ: priority is
+/// `Today < Warning < LockedVault < Limits < Mode` (mode is never dropped), display order is
+/// mode, limits, today, locked-vault, warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TooltipPart {
+    Mode,
+    Limits,
+    Today,
+    LockedVault,
+    Warning,
+}
+
+/// Lowest priority first: dropped first when the tooltip is too long. `Mode` never appears here.
+const DROP_ORDER: [TooltipPart; 4] =
+    [TooltipPart::Today, TooltipPart::Warning, TooltipPart::LockedVault, TooltipPart::Limits];
+
+/// Windows cuts tooltips at 127 UTF-16 code units.
+const MAX_UTF16_UNITS: usize = 127;
+
+/// Tooltip text: mode, limits, today's estimated cost, a locked-vault notice, a warning hint — in
+/// that display order. When the joined text would exceed Windows' 127 UTF-16 code units, whole parts
+/// are dropped lowest priority first (see `DROP_ORDER`); the mode part is never dropped.
+pub fn tooltip(input: &TooltipInput) -> String {
+    let title = mode_card_with_routing(input.mode, input.routing_active).title;
+    let mode_key =
+        if input.routing_active && input.mode == ModeDisplay::Max { "tray.tip.mode_routing" } else { "tray.tip.mode" };
+    let mode_text = tr_args(mode_key, &[("mode", &title)]);
+
+    let today_text = input.snapshot.report.as_ref().map(|report| {
         let note = tr(if report.today.unpriced_requests > 0 { "tray.tip.incomplete" } else { "tray.tip.estimated" });
-        parts.push(tr_args("tray.tip.today", &[("amount", &figure_value(&report.today)), ("note", &note)]));
+        tr_args("tray.tip.today", &[("amount", &figure_value(&report.today)), ("note", &note)])
+    });
+    let warning_text = (!input.snapshot.alerts.is_empty()).then(|| tr("tray.tip.warning"));
+    let locked_vault_text = input.locked_vault_open.then(|| tr("tray.tip.locked_vault"));
+
+    // Display order: mode, limits, today, locked-vault, warning.
+    let mut parts = [
+        (TooltipPart::Mode, Some(mode_text)),
+        (TooltipPart::Limits, input.limits.clone()),
+        (TooltipPart::Today, today_text),
+        (TooltipPart::LockedVault, locked_vault_text),
+        (TooltipPart::Warning, warning_text),
+    ];
+
+    loop {
+        let joined = parts.iter().filter_map(|(_, t)| t.clone()).collect::<Vec<_>>().join(" · ");
+        if joined.encode_utf16().count() <= MAX_UTF16_UNITS {
+            return joined;
+        }
+        let Some(&drop) = DROP_ORDER.iter().find(|p| parts.iter().any(|(kind, text)| kind == *p && text.is_some()))
+        else {
+            // Only the mode part is left; return it even if it somehow still does not fit.
+            return joined;
+        };
+        if let Some(slot) = parts.iter_mut().find(|(kind, _)| *kind == drop) {
+            slot.1 = None;
+        }
     }
-    if !snapshot.alerts.is_empty() {
-        parts.push(tr("tray.tip.warning"));
-    }
-    parts.join(" · ")
 }
 
 /// Labels of the tray menu in the language in use: "open" and "quit".
@@ -324,26 +378,33 @@ mod tests {
         }
     }
 
+    /// Same defaults as the old 3-argument `tooltip`: no limits, no locked vault.
+    fn tip_input(snapshot: &Snapshot, mode: ModeDisplay, routing_active: bool) -> TooltipInput<'_> {
+        TooltipInput { snapshot, mode, routing_active, locked_vault_open: false, limits: None }
+    }
+
     #[test]
     fn tooltip_flags_a_routed_max() {
-        let tip = tooltip(&snapshot(0), ModeDisplay::Max, true);
+        let s = snapshot(0);
+        let tip = tooltip(&tip_input(&s, ModeDisplay::Max, true));
         assert!(tip.contains("Umleitung aktiv"), "{tip}");
-        assert!(!tooltip(&snapshot(0), ModeDisplay::ApiKey, true).contains("Umleitung"));
+        assert!(!tooltip(&tip_input(&s, ModeDisplay::ApiKey, true)).contains("Umleitung"));
     }
 
     #[test]
     fn tray_tooltip_shows_mode_and_today_cost() {
-        let tip = tooltip(&snapshot(1_230_000_000), ModeDisplay::Max, false);
+        let s = snapshot(1_230_000_000);
+        let tip = tooltip(&tip_input(&s, ModeDisplay::Max, false));
         assert!(tip.contains("Max") && tip.contains("$1.23"), "{tip}");
         assert!(tip.len() < 128, "Windows truncates tooltips at 127 characters: {tip}");
         // Without a report yet there is still a valid tooltip.
         let mut s = snapshot(0);
         s.report = None;
-        assert!(tooltip(&s, ModeDisplay::Closed, false).contains("Cerberus Usage"));
+        assert!(tooltip(&tip_input(&s, ModeDisplay::Closed, false)).contains("Cerberus Usage"));
         // Alerts are mentioned; no key material can be in a snapshot tooltip.
         let mut s = snapshot(0);
         s.alerts = vec![Alert::LowBalance];
-        assert!(tooltip(&s, ModeDisplay::ApiKey, false).contains("Warnung"));
+        assert!(tooltip(&tip_input(&s, ModeDisplay::ApiKey, false)).contains("Warnung"));
     }
 
     #[test]
@@ -356,20 +417,68 @@ mod tests {
         };
         // Nothing could be priced: a dash and the incomplete hint, never "$0.00".
         let all = with_today(Bucket { requests: 4, unpriced_requests: 4, ..Default::default() });
-        let tip = tooltip(&all, ModeDisplay::Max, false);
+        let tip = tooltip(&tip_input(&all, ModeDisplay::Max, false));
         assert!(tip.contains("heute –") && tip.contains("unvollständig") && !tip.contains("$0.00"), "{tip}");
         // Partly unpriced: the (too low) number is shown with the hint.
         let part = with_today(Bucket { requests: 4, unpriced_requests: 1, cost_nano: 2_000_000_000, ..Default::default() });
-        let tip = tooltip(&part, ModeDisplay::Max, false);
+        let tip = tooltip(&tip_input(&part, ModeDisplay::Max, false));
         assert!(tip.contains("$2.00") && tip.contains("unvollständig"), "{tip}");
         // Fully priced: no hint.
         let ok = with_today(Bucket { requests: 4, cost_nano: 2_000_000_000, ..Default::default() });
-        assert!(!tooltip(&ok, ModeDisplay::Max, false).contains("unvollständig"));
-        // The longest variant still fits Windows' 127 characters.
-        let mut long = with_today(Bucket { requests: 4, unpriced_requests: 1, cost_nano: 1_234_567_000_000_000, ..Default::default() });
-        long.alerts = vec![Alert::LowBalance];
-        let tip = tooltip(&long, ModeDisplay::Unknown, true);
-        assert!(tip.chars().count() < 128, "{} chars: {tip}", tip.chars().count());
+        assert!(!tooltip(&tip_input(&ok, ModeDisplay::Max, false)).contains("unvollständig"));
+    }
+
+    #[test]
+    fn tooltip_includes_locked_vault_notice() {
+        let s = snapshot(0);
+        let input = TooltipInput { locked_vault_open: true, ..tip_input(&s, ModeDisplay::FreeLlm, false) };
+        let tip = tooltip(&input);
+        assert!(tip.contains(&tr("tray.tip.locked_vault")), "{tip}");
+    }
+
+    #[test]
+    fn tooltip_includes_limits_when_given() {
+        let s = snapshot(0);
+        let limits = "Wochenlimit fast erreicht, Reset Mo 17:00".to_string();
+        let input = TooltipInput { limits: Some(limits.clone()), ..tip_input(&s, ModeDisplay::Max, false) };
+        let tip = tooltip(&input);
+        assert!(tip.contains(&limits), "{tip}");
+    }
+
+    #[test]
+    fn longest_variant_fits_127_utf16_units() {
+        // Every optional part present at once: limits, locked-vault notice, a warning, and an
+        // unpriced-but-huge today's cost. The truncation logic must still bring this under the limit.
+        let mut s = snapshot(0);
+        s.report.as_mut().unwrap().today =
+            crate::report::Bucket { requests: 4, unpriced_requests: 1, cost_nano: 1_234_567_000_000_000, ..Default::default() };
+        s.alerts = vec![Alert::LowBalance];
+        let input = TooltipInput {
+            locked_vault_open: true,
+            limits: Some("Wochenlimit fast erreicht, Reset Mo 17:00".to_string()),
+            ..tip_input(&s, ModeDisplay::Unknown, true)
+        };
+        let tip = tooltip(&input);
+        let units = tip.encode_utf16().count();
+        assert!(units <= 127, "{units} units: {tip}");
+    }
+
+    #[test]
+    fn truncation_keeps_mode_then_limits_before_warnings() {
+        // Mode + limits alone fit comfortably; adding today's cost and a warning blows the budget.
+        // The lowest-priority parts (today, then warning) must be the ones dropped, never the mode
+        // or the limits text.
+        let mut s = snapshot(0);
+        s.report.as_mut().unwrap().today = crate::report::Bucket { requests: 1, cost_nano: 5_000_000_000, ..Default::default() };
+        s.alerts = vec![Alert::LowBalance];
+        let limits = "x".repeat(80);
+        let input = TooltipInput { limits: Some(limits.clone()), ..tip_input(&s, ModeDisplay::Closed, false) };
+        let tip = tooltip(&input);
+        assert!(tip.encode_utf16().count() <= 127, "{tip}");
+        assert!(tip.contains("Cerberus Usage"), "mode must survive: {tip}");
+        assert!(tip.contains(&limits), "limits must survive: {tip}");
+        assert!(!tip.contains("heute"), "today should have been dropped first: {tip}");
+        assert!(!tip.contains("Warnung"), "warning should have been dropped next: {tip}");
     }
 
     #[test]
@@ -385,15 +494,17 @@ mod tests {
         use crate::i18n::with_language;
         let mut s = snapshot(1_230_000_000);
         s.alerts = vec![Alert::LowBalance];
-        let tip = with_language("en", || tooltip(&s, ModeDisplay::Max, true));
+        let tip = with_language("en", || tooltip(&tip_input(&s, ModeDisplay::Max, true)));
         assert_eq!(tip, "Cerberus Usage · Max (redirect active) · today $1.23 (estimated) · warning");
         // The same snapshot reads German under German, so a switch changes the next tooltip at once.
-        let de = with_language("de", || tooltip(&s, ModeDisplay::Max, true));
+        let de = with_language("de", || tooltip(&tip_input(&s, ModeDisplay::Max, true)));
         assert_eq!(de, "Cerberus Usage · Max (Umleitung aktiv) · heute $1.23 (geschätzt) · Warnung");
         let incomplete = Bucket { requests: 4, unpriced_requests: 1, cost_nano: 2_000_000_000, ..Default::default() };
         let mut part = snapshot(0);
         part.report.as_mut().unwrap().today = incomplete;
-        assert!(with_language("en", || tooltip(&part, ModeDisplay::Closed, false)).contains("estimated, incomplete"));
+        assert!(
+            with_language("en", || tooltip(&tip_input(&part, ModeDisplay::Closed, false))).contains("estimated, incomplete")
+        );
     }
 
     #[test]

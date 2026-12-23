@@ -883,6 +883,28 @@ mod tests {
         set
     }
 
+    /// Keys live in settings.json. The Windows credential store is only the pre-1.1 place, so only texts
+    /// about moving from it or about the read fallback to it may name it.
+    #[test]
+    fn no_text_claims_the_credential_store_holds_a_key() {
+        const LEGACY: [&str; 4] =
+            ["secrets.error.store_unavailable", "move.not_moved", "move.old_left", "cards.api.key_unreadable"];
+        let names = ["credential manager", "credential store", "anmeldeinformation", "schlüsselspeicher"];
+        for (lang, json) in [("de", DE_JSON), ("en", EN_JSON)] {
+            let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+            let stale: Vec<&String> = map
+                .iter()
+                .filter(|(key, _)| !LEGACY.contains(&key.as_str()))
+                .filter(|(_, value)| {
+                    let text = value.as_str().unwrap_or_default().to_lowercase();
+                    names.iter().any(|name| text.contains(name))
+                })
+                .map(|(key, _)| key)
+                .collect();
+            assert!(stale.is_empty(), "{lang}: {stale:?}");
+        }
+    }
+
     #[test]
     fn builtins_have_same_keys_and_placeholders() {
         let de: serde_json::Map<String, serde_json::Value> = serde_json::from_str(DE_JSON).unwrap();
@@ -901,15 +923,15 @@ mod tests {
     }
 
     /// Modules whose texts come from the language files, outside the window code.
-    const NON_UI_MODULES: [&str; 19] = [
+    const NON_UI_MODULES: [&str; 21] = [
         "format", "cards", "view", "report", "worker", "analytics", "update", "update_worker", "paths", "paths_ui",
         "secrets", "settings", "cleanup", "crash", "single_instance", "launcher", "balance", "log_scan",
-        "config_store",
+        "config_store", "statusline_setup", "limits_api",
     ];
 
     /// The window code and the tray: every text the user sees there comes from the language files.
-    const UI_MODULES: [&str; 9] = [
-        "ui/mod", "ui/cockpit", "ui/details", "ui/banners", "ui/chart", "ui/drawer", "ui/updates", "ui/theme", "tray",
+    const UI_MODULES: [&str; 10] = [
+        "ui/mod", "ui/limit_bars", "ui/cockpit", "ui/details", "ui/banners", "ui/chart", "ui/drawer", "ui/updates", "ui/theme", "tray",
     ];
 
     /// The part of a source file before its test module.
@@ -1107,5 +1129,34 @@ mod tests {
             })
             .collect();
         assert!(unused.is_empty(), "keys in lang/en.json that no non-test code uses:\n{unused:#?}");
+    }
+
+    const LIMITS_KEYS: [&str; 21] = [
+        "limits.heading", "limits.session", "limits.week", "limits.reset_until", "limits.new_window", "limits.stale_at",
+        "limits.no_value", "limits.no_data", "limits.scoped_week", "limits.source.statusline", "limits.source.api",
+        "limits.fetched_at", "limits.tooltip", "limits.banner.week", "limits.api.off", "limits.api.ok",
+        "limits.api.expired", "limits.api.rate_limited", "limits.api.format_unknown", "limits.api.offline",
+        "limits.api.no_credentials",
+    ];
+
+    #[test]
+    fn limits_keys_present_in_de_and_en() {
+        for (name, json) in [("de", DE_JSON), ("en", EN_JSON)] {
+            let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+            for key in LIMITS_KEYS {
+                let text = map.get(key).and_then(|v| v.as_str());
+                assert!(text.is_some_and(|t| !t.is_empty()), "{name}: {key} is missing or empty");
+            }
+        }
+    }
+
+    #[test]
+    fn no_em_dash_in_limits_texts() {
+        for (name, json) in [("de", DE_JSON), ("en", EN_JSON)] {
+            let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+            for (key, value) in map.iter().filter(|(k, _)| k.starts_with("limits.")) {
+                assert!(!value.as_str().unwrap_or_default().contains('\u{2014}'), "{name}: {key}");
+            }
+        }
     }
 }

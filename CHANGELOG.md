@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.2.0] - unreleased
+
+- Price list updated (2026-12-23): Claude Opus 5.6 and Claude Sonnet 5.6 are now priced. Before, their requests counted as "not priced".
+- Coming from 1.1.0 (1.1.1 was never published): on the first start, your data moves from `%LOCALAPPDATA%\CerberusUsage` into the `config` folder next to the app, and your keys are kept. Deleting the install folder now deletes your data too, so copy `config` first if you want to keep it. Details are under [1.1.1] in `CHANGELOG.md`.
+- Tidied cockpit: three start tiles (Max, API key, FreeLLM), a card for the Max limits, and three cost tiles with a small daily history and a balance bar. "Last 5 hours" moved into the Max details.
+- The footer says once that costs are estimates. The notice about a missing admin key or an unavailable Cost API now sits in the balance details.
+- New start button "FreeLLM": starts Obsidian against a FreeLLM API running on your own PC, with its own key. Only local addresses are accepted (`127.0.0.1`, `localhost`, `[::1]`). Before starting, the app checks the address with a TCP connect that sends no data. The first FreeLLM start after the app was launched asks you to confirm a notice: free providers may store what you send.
+- Claudian requests made while Obsidian ran in FreeLLM mode are shown as free, separately, and are not added to Claude's cost. Requests from a terminal at the same time count as usual.
+- New vault picker above the start buttons, for all three modes, filled from Obsidian's own vault list (read only).
+- Customer-data lock for FreeLLM: every vault counts as containing customer data until you untick it in the settings, and so does an unknown vault. FreeLLM does not start such a vault. The switch "FreeLLM may open vaults with customer data" (off by default) allows it, with a confirmation at every start. While the switch is off, a red banner warns when such a vault is opened later in a FreeLLM session and offers to close Obsidian; the app cannot prevent the opening itself.
+- New Max limit bars for the session (5 hours) and the week, with percent and reset time. They turn amber from 70 % and are emphasised from 90 %; values older than 15 minutes are dimmed and marked with their time. The details also list weekly limits per model when the usage request reports them. The tray tooltip shows both percentages, and a banner appears when the week reaches 90 % (you can close it once per window).
+- The limits have two sources, and you set up each one yourself in the settings:
+  - Claude Code's status line, through the second program `cerberus-usage-statusline.exe`. "Set up status line" adds the entry only if there is none yet and backs up an existing `settings.json` first; "Remove status line" and the uninstaller remove only the app's own entry. It needs Git Bash: without it, Claude Code runs the command through PowerShell, where it does not work.
+  - A usage request to Anthropic, off by default. It reads the login token from Claude's `.credentials.json` and sends it only to `api.anthropic.com/api/oauth/usage`. This endpoint is not officially documented and may stop working.
+- A status line entry you added to by hand is never removed, neither by the app nor by the uninstaller; the settings drawer says so.
+- The usage request keeps its waiting time across restarts, so right after a restart the next request can take a few minutes.
+- Claude's `settings.json` and `.credentials.json` are looked for in `CLAUDE_CONFIG_DIR` if it is set to an absolute path, otherwise in `%USERPROFILE%\.claude`.
+- New files in the data folder: `limits-statusline.json`, `limits-api.json`, `limits-api-wait.json` and `freellm-windows.json`. The installer now ships two programs. The privacy section of the README covers the new behaviour.
+- Going back to 1.1.0: remove the status line in the app first, because 1.1.0 cannot remove that entry. 1.1.0 looks in the old folder, so it starts without your settings and keys; updating to 1.2.0 again brings them back.
+
 ## [1.1.1] - 2026-11-06
 
 - The data now lives in a `config` folder next to the app (by default `%LOCALAPPDATA%\Programs\CerberusUsage\config\`) instead of `%LOCALAPPDATA%\CerberusUsage\`: `settings.json` with your keys, the scan state, `prices.json`, `crash.log` and the installer log. If the app folder cannot be written to, the app keeps using `%LOCALAPPDATA%\CerberusUsage`.

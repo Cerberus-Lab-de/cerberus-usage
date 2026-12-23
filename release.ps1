@@ -187,13 +187,14 @@ function Invoke-RemappedCargo([string[]]$cargoArgs) {
 }
 # A running copy from target\release locks the exe and makes this step fail: quit it first.
 Invoke-RemappedCargo @('build', '--release', '--locked')
-$exe = Join-Path $targetDir 'release\cerberus-usage.exe'
-if (-not (Test-Path -LiteralPath $exe)) { throw "Build-Ergebnis fehlt: $exe" }
+$exes = @('cerberus-usage.exe', 'cerberus-usage-statusline.exe') | ForEach-Object { Join-Path $targetDir "release\$_" }
+foreach ($exe in $exes) {
+    if (-not (Test-Path -LiteralPath $exe)) { throw "Build-Ergebnis fehlt: $exe" }
+}
 
-Step 'Exe auf lokale Pfade prüfen'
-# The exe must not contain the user profile folder or the repo path, as ASCII or UTF-16.
+Step 'Exes auf lokale Pfade prüfen'
+# No shipped exe may contain the user profile folder or the repo path, as ASCII or UTF-16.
 $latin1 = [System.Text.Encoding]::GetEncoding(28591)
-$exeText = $latin1.GetString([System.IO.File]::ReadAllBytes($exe))
 function Count-Hits([string]$haystack, [string]$needle) {
     $count = 0
     $at = 0
@@ -207,18 +208,22 @@ $needles = [ordered]@{
     'Repo-Pfad (/)' = ($root -replace '\\', '/')
 }
 $totalHits = 0
-foreach ($label in $needles.Keys) {
-    $ascii = $needles[$label]
-    $wide = $latin1.GetString([System.Text.Encoding]::Unicode.GetBytes($ascii))
-    $a = Count-Hits $exeText $ascii
-    $w = Count-Hits $exeText $wide
-    Write-Host ("  {0,-14} ASCII: {1,5}  UTF-16: {2,5}" -f $label, $a, $w)
-    $totalHits += $a + $w
+foreach ($exe in $exes) {
+    Write-Host (Split-Path -Leaf $exe)
+    $exeText = $latin1.GetString([System.IO.File]::ReadAllBytes($exe))
+    foreach ($label in $needles.Keys) {
+        $ascii = $needles[$label]
+        $wide = $latin1.GetString([System.Text.Encoding]::Unicode.GetBytes($ascii))
+        $a = Count-Hits $exeText $ascii
+        $w = Count-Hits $exeText $wide
+        Write-Host ("  {0,-14} ASCII: {1,5}  UTF-16: {2,5}" -f $label, $a, $w)
+        $totalHits += $a + $w
+    }
 }
 if ($totalHits -gt 0) {
-    throw "Die Exe enthält lokale Pfade ($totalHits Treffer, siehe oben). Nicht veröffentlichen."
+    throw "Die Exes enthalten lokale Pfade ($totalHits Treffer, siehe oben). Nicht veröffentlichen."
 }
-Write-Host 'Keine lokalen Pfade in der Exe.'
+Write-Host 'Keine lokalen Pfade in den Exes.'
 
 # --- 5. Installer --------------------------------------------------------------------------------
 Step 'Installer bauen'

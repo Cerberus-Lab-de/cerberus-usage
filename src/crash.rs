@@ -4,6 +4,8 @@
 //! The panic text is cut short and any `sk-ant-` token is blanked, so even an unexpected key in a
 //! panic message would not reach the file.
 
+use std::any::Any;
+use std::cell::Cell;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -96,17 +98,43 @@ pub fn report_startup_failure(error: &dyn std::fmt::Display) {
     show_error_box(&startup_box_text(&error.to_string()));
 }
 
+thread_local! {
+    /// Set while this thread handles data that must not reach a log, see [`catch_sensitive`].
+    static SENSITIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Stands in for the message of a panic inside [`catch_sensitive`].
+const WITHHELD: &str = "panic in a background request, message withheld";
+
+/// Runs `f` and returns `None` if it panics. While it runs, the panic hook logs only the place of a
+/// panic, never its message: that could quote a token or a server's answer.
+pub fn catch_sensitive<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let before = SENSITIVE.replace(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    SENSITIVE.set(before);
+    result.ok()
+}
+
+/// What the hook writes for a panic, and whether the message may also go to the previous hook.
+fn panic_message(payload: &(dyn Any + Send)) -> (String, bool) {
+    if SENSITIVE.get() {
+        return (WITHHELD.to_string(), false);
+    }
+    let message = match payload.downcast_ref::<&str>() {
+        Some(s) => (*s).to_string(),
+        None => payload.downcast_ref::<String>().cloned().unwrap_or_else(|| "(no text)".to_string()),
+    };
+    (message, true)
+}
+
 /// Writes every panic to `crash.log`. A panic on the main (UI) thread also shows a message box,
 /// because the window is gone right after. The previous hook (stderr output in debug builds) still runs.
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let (message, forward) = panic_message(info.payload());
         // Nothing in here may panic, or the process aborts without a trace.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let message = match info.payload().downcast_ref::<&str>() {
-                Some(s) => (*s).to_string(),
-                None => info.payload().downcast_ref::<String>().cloned().unwrap_or_else(|| "(no text)".to_string()),
-            };
             let location = info.location().map(|l| (l.file(), l.line()));
             if let Some(path) = log_path() {
                 let _ = append_entry(&path, &format_entry(Local::now(), location, &message));
@@ -115,7 +143,10 @@ pub fn install_panic_hook() {
                 show_error_box(&panic_box_text());
             }
         }));
-        previous(info);
+        // The previous hook prints the message.
+        if forward {
+            previous(info);
+        }
     }));
 }
 
@@ -152,6 +183,17 @@ mod tests {
         std::fs::write(&path, vec![b'x'; (MAX_LOG_BYTES + 1) as usize]).unwrap();
         append_entry(&path, "fresh\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+    }
+
+    #[test]
+    fn a_panic_around_the_token_is_logged_without_its_message() {
+        let payload: Box<dyn Any + Send> = Box::new("Bearer NOTREAL-token".to_string());
+        assert_eq!(panic_message(&*payload), ("Bearer NOTREAL-token".to_string(), true));
+        let caught = catch_sensitive(|| panic_message(&*payload));
+        assert_eq!(caught, Some((WITHHELD.to_string(), false)));
+        // The panic is caught, and the flag does not stick to the thread.
+        assert_eq!(catch_sensitive(|| -> u8 { panic!("expected by this test") }), None);
+        assert!(panic_message(&*payload).1);
     }
 
     #[test]

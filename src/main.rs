@@ -1,9 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use cerberus_usage::{cleanup, crash, data_dir, i18n, single_instance, ui};
+use cerberus_usage::{cleanup, crash, data_dir, i18n, paths, single_instance, statusline_setup, ui};
 
 fn main() -> eframe::Result {
-    // Only flag: run by the uninstaller after the user agreed. No window, no single-instance lock.
+    // The two flags are run by the uninstaller. No window, no single-instance lock.
+    // Takes our status line out of Claude's settings. Always 0: the uninstall goes on either way.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--remove-statusline") {
+        let bridge = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(statusline_setup::BRIDGE_EXE)));
+        if let (Some(claude), Some(bridge)) = (statusline_setup::claude_paths(&paths::real_env), bridge) {
+            let _ = statusline_setup::remove(&claude.settings, &bridge, chrono::Utc::now().timestamp());
+        }
+        std::process::exit(0);
+    }
+    // Run after the user agreed to delete the app data.
     if std::env::args_os().nth(1).is_some_and(|a| a == "--uninstall-cleanup") {
         std::process::exit(cleanup::run_uninstall_cleanup());
     }
