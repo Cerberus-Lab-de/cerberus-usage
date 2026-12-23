@@ -1443,8 +1443,7 @@ impl CerberusApp {
     fn freellm_is_missing(&mut self, ctx: &egui::Context) -> bool {
         const EVERY: Duration = Duration::from_secs(3);
         if self.freellm_missing.1.is_none_or(|at| at.elapsed() >= EVERY) {
-            let installed = crate::freellm::installed(&real_env, &|p| p.is_dir());
-            self.freellm_missing = (!installed, Some(Instant::now()));
+            self.freellm_missing = (!crate::freellm::installed_here(), Some(Instant::now()));
         }
         let missing = self.freellm_missing.0 && self.state.settings.freellm_url.is_none();
         if missing {

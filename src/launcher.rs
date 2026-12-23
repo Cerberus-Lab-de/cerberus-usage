@@ -509,7 +509,7 @@ impl System for WindowsSystem {
     }
 
     fn freellm_installed(&self) -> bool {
-        freellm::installed(&real_env, &|p| p.is_dir())
+        freellm::installed_here()
     }
 }
 

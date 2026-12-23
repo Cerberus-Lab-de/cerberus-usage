@@ -14,21 +14,30 @@ pub const DEFAULT_URL: &str = "http://127.0.0.1:31415";
 /// Where to get FreeLLMAPI. Fixed on purpose: nothing from the settings decides what the browser opens.
 pub const WEBSITE: &str = "https://freellmapi.co";
 
-/// Whether the FreeLLMAPI desktop app seems to be on this PC: its program folder or its data
-/// folder exists. Only asked after the preflight failed, so a server running elsewhere never
-/// depends on this answer.
-pub fn installed(env: &dyn Fn(&str) -> Option<OsString>, is_dir: &dyn Fn(&Path) -> bool) -> bool {
-    let places: [(&str, &[&str]); 3] = [
-        ("LOCALAPPDATA", &["Programs", "freellmapi-desktop"]),
-        ("ProgramFiles", &["freellmapi-desktop"]),
-        ("APPDATA", &["FreeLLMAPI"]),
-    ];
-    places.iter().any(|(var, parts)| {
-        env(var).filter(|base| !base.is_empty()).is_some_and(|base| {
-            let mut path = PathBuf::from(base);
-            path.extend(parts.iter());
-            is_dir(&path)
+/// Whether the FreeLLMAPI desktop app is on this PC: its program in one of the usual folders, or
+/// the Microsoft Store package. The data folder does not count, it survives an uninstall. Only
+/// asked after the preflight failed, so a server running elsewhere never depends on this answer.
+pub fn installed(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    is_file: &dyn Fn(&Path) -> bool,
+    entries: &dyn Fn(&Path) -> Vec<String>,
+) -> bool {
+    let base = |var: &str| env(var).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let program = |root: PathBuf| is_file(&root.join("freellmapi-desktop").join("FreeLLMAPI.exe"));
+    let local = base("LOCALAPPDATA");
+    local.clone().is_some_and(|l| program(l.join("Programs")))
+        || base("ProgramFiles").is_some_and(program)
+        || local.is_some_and(|l| {
+            entries(&l.join("Packages")).iter().any(|name| name.starts_with("TashAhmed.FreeLLMAPI_"))
         })
+}
+
+/// [`installed`] against this PC.
+pub fn installed_here() -> bool {
+    installed(&crate::paths::real_env, &|p| p.is_file(), &|dir| {
+        std::fs::read_dir(dir)
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default()
     })
 }
 
@@ -277,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn installed_is_found_by_program_or_data_folder() {
+    fn installed_is_found_by_the_program_or_the_store_package() {
         use std::ffi::OsString;
         use std::path::Path;
         let env = |name: &str| match name {
@@ -286,15 +295,22 @@ mod tests {
             "ProgramFiles" => Some(OsString::from("P")),
             _ => None,
         };
+        let no_packages = |_: &Path| Vec::new();
         for present in [
-            Path::new("L").join("Programs").join("freellmapi-desktop"),
-            Path::new("P").join("freellmapi-desktop"),
-            Path::new("R").join("FreeLLMAPI"),
+            Path::new("L").join("Programs").join("freellmapi-desktop").join("FreeLLMAPI.exe"),
+            Path::new("P").join("freellmapi-desktop").join("FreeLLMAPI.exe"),
         ] {
-            assert!(installed(&env, &|p| p == present), "{}", present.display());
+            assert!(installed(&env, &|p| p == present, &no_packages), "{}", present.display());
         }
-        assert!(!installed(&env, &|_| false));
-        assert!(!installed(&|_| None, &|_| true), "no environment, nothing to look at");
+        let store = |p: &Path| {
+            assert_eq!(p, Path::new("L").join("Packages"));
+            vec!["Other_1".to_string(), "TashAhmed.FreeLLMAPI_abc123".to_string()]
+        };
+        assert!(installed(&env, &|_| false, &store), "the Microsoft Store build");
+        // The data folder survives an uninstall, so it proves nothing.
+        assert!(!installed(&env, &|p| p == Path::new("R").join("FreeLLMAPI"), &no_packages));
+        assert!(!installed(&env, &|_| false, &no_packages));
+        assert!(!installed(&|_| None, &|_| true, &store), "no environment, nothing to look at");
     }
 
     #[test]

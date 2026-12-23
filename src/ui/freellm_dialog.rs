@@ -70,6 +70,14 @@ pub fn draw(ctx: &egui::Context, installer: &mut Installer) {
                 ui.add_space(8.0);
                 button(ui, "button.cancel", Answer::Close);
             }
+            State::Starting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr("freellm.install.starting"));
+                });
+                // The next frame starts the setup.
+                ui.ctx().request_repaint();
+            }
             State::Started => {
                 ui.label(tr("freellm.install.started"));
                 ui.add_space(8.0);

@@ -2,9 +2,10 @@
 //!
 //! FreeLLMAPI is a third-party program and its setup is not signed by us. What is checked: the
 //! file comes over https from that one repository, has the announced size and matches the SHA-256
-//! that GitHub lists for the release asset. The setup then runs visibly, never silently.
+//! that GitHub lists for the release asset. Upstream builds a one-click setup: once started it
+//! installs without further questions, so the user's yes in our dialog is the only one.
 
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::analytics::{Http, NetError};
 use crate::i18n::{tr, tr_args};
-use crate::update::{MAX_INSTALLER_BYTES, MAX_JSON_BYTES, UpdateError, UpdateHttp, hex_encode, recheck_installer};
+use crate::update::{MAX_INSTALLER_BYTES, MAX_JSON_BYTES, UpdateError, UpdateHttp, hex_encode};
 
 pub const LATEST_URL: &str = "https://api.github.com/repos/tashfeenahmed/freellmapi/releases/latest";
 pub const DOWNLOAD_PREFIX: &str = "https://github.com/tashfeenahmed/freellmapi/releases/download/";
@@ -130,16 +131,23 @@ pub fn download(
         let mut file = std::fs::File::create(&part).map_err(save_failed)?;
         let mut hasher = Sha256::new();
         let mut done = 0u64;
+        let mut write_error = None;
         let status = fetch.fetch(&offer.url, &mut |chunk| {
             done += chunk.len() as u64;
             if cancel.load(Ordering::Relaxed) || done > offer.size {
                 return Err(io::Error::other("stopped"));
             }
             hasher.update(chunk);
-            file.write_all(chunk)?;
+            if let Err(e) = file.write_all(chunk) {
+                write_error = Some(e);
+                return Err(io::Error::other("stopped"));
+            }
             progress(done);
             Ok(())
         });
+        if let Some(e) = write_error {
+            return Err(save_failed(e));
+        }
         let status = status.map_err(|e| UpdateError::Network(e.0))?;
         if status != 200 {
             return Err(UpdateError::Network(tr_args("update.installer_http", &[("code", &status.to_string())])));
@@ -158,7 +166,53 @@ pub fn download(
     result
 }
 
-/// GitHub over [`UpdateHttp`]; the setup goes into the app's `updates` folder, which the next
+/// A downloaded setup whose checksum matched. While it is held nobody can change or replace the
+/// file; dropping it without having started it deletes the file.
+pub struct Verified {
+    path: PathBuf,
+    lock: Option<std::fs::File>,
+    keep: bool,
+}
+
+impl Verified {
+    fn new(path: PathBuf, lock: Option<std::fs::File>) -> Self {
+        Self { path, lock, keep: false }
+    }
+}
+
+impl Drop for Verified {
+    fn drop(&mut self) {
+        self.lock = None;
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// What the installer needs from the outside world.
+pub trait Backend: Send + Sync {
+    fn lookup(&self) -> Result<Offer, UpdateError>;
+    fn download(&self, offer: &Offer, progress: &dyn Fn(u64), cancel: &AtomicBool) -> Result<PathBuf, UpdateError>;
+    /// Checks the file on disk once more and keeps it open against changes. Slow: not for the
+    /// window thread.
+    fn verify(&self, path: &Path, sha256: &str) -> Result<Verified, String>;
+    /// Starts the verified setup.
+    fn start(&self, ready: &Verified) -> Result<(), String>;
+}
+
+/// An empty folder for one download below `base`, after clearing what earlier ones left. A setup
+/// that is still running keeps its own file, so a second attempt never collides with it.
+fn fresh_dir(base: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let _ = std::fs::remove_dir_all(base);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    base.join(format!("{nanos}-{}", NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// GitHub over [`UpdateHttp`]; the setup goes below the app's `updates` folder, which the next
 /// app start empties.
 pub struct RealBackend;
 
@@ -168,11 +222,12 @@ impl Backend for RealBackend {
     }
 
     fn download(&self, offer: &Offer, progress: &dyn Fn(u64), cancel: &AtomicBool) -> Result<PathBuf, UpdateError> {
-        let dir = crate::update::default_update_dir().join("freellm");
+        let dir = fresh_dir(&crate::update::default_update_dir().join("freellm"));
         download(&UpdateHttp::new(), offer, &dir, progress, cancel)
     }
 
-    fn start(&self, path: &Path, sha256: &str) -> Result<(), String> {
+    fn verify(&self, path: &Path, sha256: &str) -> Result<Verified, String> {
+        use std::os::windows::fs::OpenOptionsExt as _;
         let name_ok = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -180,18 +235,30 @@ impl Backend for RealBackend {
         if !path.is_absolute() || !name_ok {
             return Err(tr("freellm.install.start_failed"));
         }
-        recheck_installer(path, sha256).map_err(|e| e.to_string())?;
-        // No shell and no arguments: the user sees the setup and clicks through it.
-        std::process::Command::new(path).spawn().map(drop).map_err(|_| tr("freellm.install.start_failed"))
+        // FILE_SHARE_READ only: no write and no delete until the setup has been started.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+            .map_err(|_| tr("freellm.install.unreadable"))?;
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut chunk).map_err(|_| tr("freellm.install.unreadable"))? {
+                0 => break,
+                n => hasher.update(&chunk[..n]),
+            }
+        }
+        let matches = hex_encode(hasher.finalize().as_slice()) == sha256;
+        let ready = Verified::new(path.to_path_buf(), Some(file));
+        // A mismatch drops `ready`, which deletes the file.
+        if matches { Ok(ready) } else { Err(UpdateError::ChecksumMismatch.to_string()) }
     }
-}
 
-/// What the installer needs from the outside world.
-pub trait Backend: Send + Sync {
-    fn lookup(&self) -> Result<Offer, UpdateError>;
-    fn download(&self, offer: &Offer, progress: &dyn Fn(u64), cancel: &AtomicBool) -> Result<PathBuf, UpdateError>;
-    /// Checks the file once more and starts it.
-    fn start(&self, path: &Path, sha256: &str) -> Result<(), String>;
+    fn start(&self, ready: &Verified) -> Result<(), String> {
+        // No shell and no arguments.
+        std::process::Command::new(&ready.path).spawn().map(drop).map_err(|_| tr("freellm.install.start_failed"))
+    }
 }
 
 /// Where the flow stands. The window draws a dialog for everything but `Idle`.
@@ -202,6 +269,8 @@ pub enum State {
     /// Nothing is downloaded before the user agrees to this offer.
     Confirm(Offer),
     Downloading { offer: Offer, done: u64 },
+    /// Verified; started by the next [`Installer::poll`], until then it can still be cancelled.
+    Starting,
     Started,
     Failed(String),
 }
@@ -209,23 +278,25 @@ pub enum State {
 enum Event {
     Offer(Result<Offer, UpdateError>),
     Progress(u64),
-    Downloaded(Result<PathBuf, UpdateError>),
+    Downloaded(Result<Verified, String>),
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
-/// The install flow: lookup, confirmation, download, start. Network work runs on a thread; the
-/// setup is started from [`Installer::poll`], so a cancel is never overtaken by it.
+/// The install flow: lookup, confirmation, download, start. Network and hashing run on a thread;
+/// only the short start happens in [`Installer::poll`], one frame after the file is ready, so a
+/// cancel is never overtaken by it.
 pub struct Installer {
     backend: Arc<dyn Backend>,
     state: State,
     events: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
+    ready: Option<Verified>,
 }
 
 impl Installer {
     pub fn new(backend: Arc<dyn Backend>) -> Self {
-        Self { backend, state: State::Idle, events: None, cancel: Arc::new(AtomicBool::new(false)) }
+        Self { backend, state: State::Idle, events: None, cancel: Arc::new(AtomicBool::new(false)), ready: None }
     }
 
     pub fn state(&self) -> &State {
@@ -261,7 +332,16 @@ impl Installer {
                     repaint();
                 }
             };
-            send(Event::Downloaded(backend.download(&offer, &progress, cancel)));
+            let result = match backend.download(&offer, &progress, cancel) {
+                // Cancelled after the last chunk: nobody will take the file over.
+                Ok(path) if cancel.load(Ordering::Relaxed) => {
+                    let _ = std::fs::remove_file(path);
+                    return;
+                }
+                Ok(path) => backend.verify(&path, &offer.sha256),
+                Err(e) => Err(e.to_string()),
+            };
+            send(Event::Downloaded(result));
         });
     }
 
@@ -291,12 +371,24 @@ impl Installer {
     /// Closes the flow from any state. A running download stops and its result is dropped.
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        // Dropping the channel or a ready setup deletes the file.
         self.events = None;
+        self.ready = None;
         self.state = State::Idle;
     }
 
     /// Takes over what the thread reported.
     pub fn poll(&mut self) {
+        if let Some(mut ready) = self.ready.take() {
+            self.state = match self.backend.start(&ready) {
+                Ok(()) => {
+                    ready.keep = true;
+                    State::Started
+                }
+                Err(text) => State::Failed(text),
+            };
+            return;
+        }
         loop {
             let Some(events) = &self.events else { return };
             let event = match events.try_recv() {
@@ -313,18 +405,18 @@ impl Installer {
             };
             match event {
                 Event::Offer(Ok(offer)) => self.state = State::Confirm(offer),
-                Event::Offer(Err(e)) | Event::Downloaded(Err(e)) => self.state = State::Failed(e.to_string()),
+                Event::Offer(Err(e)) => self.state = State::Failed(e.to_string()),
+                Event::Downloaded(Err(text)) => self.state = State::Failed(text),
                 Event::Progress(now) => {
                     if let State::Downloading { done, .. } = &mut self.state {
                         *done = now;
                     }
                 }
-                Event::Downloaded(Ok(path)) => {
-                    let State::Downloading { offer, .. } = &self.state else { continue };
-                    self.state = match self.backend.start(&path, &offer.sha256) {
-                        Ok(()) => State::Started,
-                        Err(text) => State::Failed(text),
-                    };
+                Event::Downloaded(Ok(ready)) => {
+                    self.ready = Some(ready);
+                    self.events = None;
+                    self.state = State::Starting;
+                    return;
                 }
             }
         }
@@ -501,18 +593,63 @@ mod tests {
     }
 
     #[test]
-    fn the_setup_is_only_started_from_an_absolute_path_with_its_own_name() {
+    fn only_an_absolute_setup_with_its_own_name_and_checksum_is_accepted() {
         for path in ["FreeLLMAPI-Setup-1.0.0.exe", r"C:\x\other.exe", r"C:\x\FreeLLMAPI-Setup-1.0.0.bat"] {
-            assert!(RealBackend.start(Path::new(path), &sha(BODY)).is_err(), "{path}");
+            assert!(RealBackend.verify(Path::new(path), &sha(BODY)).is_err(), "{path}");
         }
-        // Changed on disk after the download: refused and removed, never started.
         let dir = temp("changed");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("FreeLLMAPI-Setup-1.0.0.exe");
+        assert_eq!(RealBackend.verify(&path, &sha(BODY)).err(), Some(tr("freellm.install.unreadable")));
+        // Changed on disk after the download: refused and removed.
         std::fs::write(&path, b"swapped").unwrap();
-        assert!(RealBackend.start(&path, &sha(BODY)).is_err());
+        assert_eq!(RealBackend.verify(&path, &sha(BODY)).err(), Some(UpdateError::ChecksumMismatch.to_string()));
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verified_setup_cannot_be_changed_and_can_still_be_started() {
+        let dir = temp("start");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A harmless Windows program standing in for the setup.
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let bytes = std::fs::read(Path::new(&system).join("System32").join("whoami.exe")).unwrap();
+        let path = dir.join("FreeLLMAPI-Setup-1.0.0.exe");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut ready = RealBackend.verify(&path, &sha(&bytes)).expect("verify");
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err(), "no writing while held");
+        assert!(std::fs::remove_file(&path).is_err(), "no replacing while held");
+        RealBackend.start(&ready).expect("start");
+        ready.keep = true;
+        drop(ready);
+        assert!(path.exists(), "a started setup stays");
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verified_setup_that_is_not_started_is_deleted() {
+        let dir = temp("unused");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("FreeLLMAPI-Setup-1.0.0.exe");
+        std::fs::write(&path, BODY).unwrap();
+        drop(RealBackend.verify(&path, &sha(BODY)).expect("verify"));
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_download_gets_a_folder_of_its_own_and_old_ones_are_cleared() {
+        let base = temp("folders");
+        let first = fresh_dir(&base);
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("FreeLLMAPI-Setup-1.0.0.exe"), BODY).unwrap();
+        let second = fresh_dir(&base);
+        assert_ne!(first, second);
+        assert_eq!(second.parent(), Some(base.as_path()));
+        assert!(!first.exists(), "the earlier download is cleared");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Against the real GitHub: run by hand with `--ignored`. Downloads about 120 MB into a temp
@@ -533,6 +670,8 @@ mod tests {
         lookup_fails: AtomicBool,
         /// Held by a test to keep the download running.
         gate: Mutex<()>,
+        /// The file the download "produced".
+        file: Mutex<Option<PathBuf>>,
         started: Mutex<Vec<PathBuf>>,
     }
 
@@ -543,14 +682,28 @@ mod tests {
             }
             Ok(offer())
         }
-        fn download(&self, _o: &Offer, progress: &dyn Fn(u64), _c: &AtomicBool) -> Result<PathBuf, UpdateError> {
+        fn download(&self, o: &Offer, progress: &dyn Fn(u64), _c: &AtomicBool) -> Result<PathBuf, UpdateError> {
             progress(3);
             drop(self.gate.lock().unwrap());
-            Ok(PathBuf::from(r"C:\x\FreeLLMAPI-Setup-0.16.84.exe"))
+            let dir = temp("fake");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(o.file_name());
+            std::fs::write(&path, BODY).unwrap();
+            *self.file.lock().unwrap() = Some(path.clone());
+            Ok(path)
         }
-        fn start(&self, path: &Path, _sha: &str) -> Result<(), String> {
-            self.started.lock().unwrap().push(path.to_path_buf());
+        fn verify(&self, path: &Path, _sha: &str) -> Result<Verified, String> {
+            Ok(Verified::new(path.to_path_buf(), None))
+        }
+        fn start(&self, ready: &Verified) -> Result<(), String> {
+            self.started.lock().unwrap().push(ready.path.clone());
             Ok(())
+        }
+    }
+
+    impl Fake {
+        fn file_exists(&self) -> bool {
+            self.file.lock().unwrap().as_ref().expect("nothing was downloaded").exists()
         }
     }
 
@@ -580,6 +733,7 @@ mod tests {
         installer.confirm(quiet());
         wait(&mut installer, |s| *s == State::Started);
         assert_eq!(fake.started.lock().unwrap().len(), 1);
+        assert!(fake.file_exists());
     }
 
     #[test]
@@ -598,6 +752,22 @@ mod tests {
         installer.poll();
         assert_eq!(installer.state(), &State::Idle);
         assert!(fake.started.lock().unwrap().is_empty());
+        assert!(!fake.file_exists(), "the thread cleans up after a cancel");
+    }
+
+    #[test]
+    fn the_start_waits_for_one_frame_and_can_still_be_cancelled() {
+        let fake = Arc::new(Fake::default());
+        let mut installer = Installer::new(fake.clone());
+        installer.ask(quiet());
+        wait(&mut installer, |s| matches!(s, State::Confirm(_)));
+        installer.confirm(quiet());
+        wait(&mut installer, |s| *s == State::Starting);
+        assert!(fake.started.lock().unwrap().is_empty(), "the poll that learns of the file does not start it");
+        installer.cancel();
+        installer.poll();
+        assert!(fake.started.lock().unwrap().is_empty());
+        assert!(!fake.file_exists(), "a setup that was not started is deleted");
     }
 
     #[test]

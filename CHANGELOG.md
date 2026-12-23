@@ -3,7 +3,7 @@
 ## [1.2.1] - unreleased
 
 - When FreeLLMAPI is not installed, the FreeLLM tile says "Install" ("Start with FreeLLM anyway" stays below it), and a FreeLLM start that finds nothing says so instead of "not running" or "no key". A server that answers at the configured address is used as before, wherever it is installed.
-- "Install" loads the setup of the latest release from github.com/tashfeenahmed/freellmapi, after showing version, size and origin and only after you agree. The file is kept only if size and the SHA-256 listed by GitHub match, and it is checked again right before it starts. The setup runs visibly. FreeLLMAPI is a third-party program; this check cannot tell you anything about what it does.
+- "Install" loads the setup of the latest release from github.com/tashfeenahmed/freellmapi, after showing version, size and origin and only after you agree. The file is kept only if size and the SHA-256 listed by GitHub match, and it is checked again right before it starts. FreeLLMAPI is a third-party program and its setup is currently not signed. It is a one-click setup: once started it installs without further questions and may start FreeLLMAPI. The checks cannot tell you anything about what it does.
 
 ## [1.2.0] - 2026-12-23
 
