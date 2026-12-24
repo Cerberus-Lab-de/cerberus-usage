@@ -4,7 +4,13 @@ A small Windows tray app. It launches Obsidian with your Claude Max subscription
 
 **[Download for Windows](https://github.com/Cerberus-Lab-de/cerberus-usage/releases/latest)** (run `CerberusUsage-Setup-<version>.exe`, per user, no admin rights; see [Install](#install) for the SmartScreen note)
 
-![Cerberus Usage](docs/screenshot.png)
+<p>
+  <img src="docs/screenshot.png" width="32%" align="top" alt="Cockpit: the detected billing route, Max limit bars for session and week, and estimated costs for today and this month">
+  <img src="docs/screenshot-today.png" width="32%" align="top" alt="Today's estimated costs by project">
+  <img src="docs/screenshot-max.png" width="32%" align="top" alt="Max limit details with their source and the last five hours">
+</p>
+
+Screenshots show sample data.
 
 **Website and full documentation (English and German):** [cerberus-lab.de/cerberus-usage](https://cerberus-lab.de/cerberus-usage)
 
