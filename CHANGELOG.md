@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-24
+
 - New: a "Claude Code" card with "Open terminal" and an update button that is only active when a newer version exists. The check asks `downloads.claude.ai` at start and every four hours; it can be switched off under "About".
 - The Visual C++ runtime is built into the app: it now also starts on a PC without `VCRUNTIME140.dll`.
 - Fixed: starting the app again while it is still loading now brings up its window, and says it is still starting if that takes longer.
