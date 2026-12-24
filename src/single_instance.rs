@@ -267,8 +267,14 @@ pub fn show_running_instance() -> Shown {
     while_loading(ask_to_show(APP_SHOW_EVENT, APP_SHOWN_EVENT, ANSWER_WAIT), APP_LOADING_EVENT)
 }
 
-/// Message box for the second instance; `key` names its text.
-pub fn show_already_running_notice(key: &str) {
+/// Why a start must not go on, as the key of the message. The app never needs administrator rights,
+/// and everything it opens (Obsidian, installers, folders, links) would inherit them.
+pub fn start_refusal(elevated: bool) -> Option<&'static str> {
+    elevated.then_some("single_instance.elevated")
+}
+
+/// Message box for a start that ends right away; `key` names its text.
+pub fn show_notice(key: &str) {
     let text = wide(&crate::i18n::tr(key));
     let title = wide("Cerberus Usage");
     // SAFETY: both strings are valid NUL-terminated UTF-16; no owner window.
@@ -416,6 +422,12 @@ mod tests {
         // Listening and done loading: silence now means it hangs.
         finished_loading(&loading);
         assert_eq!(ask(), Shown::Silent);
+    }
+
+    #[test]
+    fn a_start_as_administrator_is_refused_with_a_reason() {
+        assert_eq!(start_refusal(false), None);
+        assert_eq!(start_refusal(true), Some("single_instance.elevated"));
     }
 
     #[test]

@@ -169,6 +169,7 @@
   "cleanup.dir_failed": "The data folder could not be deleted: {error}",
   "single_instance.running": "Cerberus Usage is already running.",
   "single_instance.starting": "Cerberus Usage is still starting. Its window will appear shortly.",
+  "single_instance.elevated": "Cerberus Usage does not need administrator rights and does not start with them: everything it opens would inherit them. Please start it normally.",
   "crash.box.startup": "Cerberus Usage could not open the window.\n\n{error}\n\nAn entry was written to crash.log in the data folder.",
   "crash.box.panic": "Cerberus Usage ran into an error and will close.\n\nDetails are in crash.log in the data folder.",
   "format.time_short": "%H:%M",
