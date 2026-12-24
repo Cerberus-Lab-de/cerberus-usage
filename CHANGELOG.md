@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Fixed: starting the app again while it is still loading now brings up its window, and says it is still starting if that takes longer.
+- A second start lets only the running app take the foreground, no longer any process.
+
 ## [1.4.0] - 2026-12-24
 
 - Limit bars show the time left ("noch 2 h 14 min"); the clock time appears on hover.
