@@ -168,6 +168,8 @@
   "cleanup.dir_foreign": "The data folder was not removed completely: it holds files that do not come from Cerberus Usage, so it stays.",
   "cleanup.dir_failed": "The data folder could not be deleted: {error}",
   "single_instance.running": "Cerberus Usage is already running.",
+  "single_instance.starting": "Cerberus Usage is still starting. Its window will appear shortly.",
+  "single_instance.elevated": "Cerberus Usage does not need administrator rights and does not start with them: everything it opens would inherit them. Please start it normally.",
   "crash.box.startup": "Cerberus Usage could not open the window.\n\n{error}\n\nAn entry was written to crash.log in the data folder.",
   "crash.box.panic": "Cerberus Usage ran into an error and will close.\n\nDetails are in crash.log in the data folder.",
   "format.time_short": "%H:%M",
@@ -470,5 +472,17 @@
   "drawer.example": "e.g. {value}",
   "single_instance.hung": "Cerberus Usage is already running but does not respond. Wait a moment or end it in Task Manager.",
   "details.balance.title": "BALANCE · ESTIMATED",
-  "details.balance.set": "Enter a starting value"
+  "details.balance.set": "Enter a starting value",
+  "claude.title": "CLAUDE CODE",
+  "claude.terminal": "Open terminal",
+  "claude.update_available": "Update available: {from} → {to}",
+  "claude.current": "Up to date ({version})",
+  "claude.checking": "Checking …",
+  "claude.unknown": "Update state unknown",
+  "claude.off": "Update check off",
+  "claude.updating": "Updating …",
+  "claude.missing": "Claude Code is not installed.",
+  "claude.terminal_failed": "The terminal could not be opened.",
+  "claude.update_failed": "The Claude Code update failed.",
+  "toggle.check_claude_updates": "Check for Claude Code updates"
 }

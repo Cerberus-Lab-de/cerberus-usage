@@ -474,13 +474,37 @@ mod tests {
         std::fs::read_to_string(dir.join(name)).unwrap()
     }
 
+    /// An empty `SOME.NAME.tmp` that another program puts in place of a file just deleted, holds
+    /// locked and removes within 50 ms (seen with Kaspersky installed). The app writes no upper case
+    /// names, so it is never one of ours.
+    fn is_foreign_placeholder(entry: &std::fs::DirEntry) -> bool {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        name.strip_suffix(".tmp").is_some_and(|stem| !stem.chars().any(|c| c.is_ascii_lowercase()))
+            && entry.metadata().is_ok_and(|m| m.len() == 0)
+    }
+
+    /// The files in a folder, without foreign placeholders.
     fn names(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = match std::fs::read_dir(dir) {
-            Ok(rd) => rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(),
+            Ok(rd) => rd
+                .map(|e| e.unwrap())
+                .filter(|e| !is_foreign_placeholder(e))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect(),
             Err(_) => vec!["<no folder>".to_string()],
         };
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_foreign_placeholder_is_not_counted_as_a_file_of_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["SCAN_STATE.JSON.BAD.tmp", "CRASH.LOG.tmp", "settings.json.tmp", "crash.log.moving"] {
+            put(tmp.path(), name, "");
+        }
+        put(tmp.path(), "NOT_EMPTY.tmp", "x");
+        assert_eq!(names(tmp.path()), ["NOT_EMPTY.tmp", "crash.log.moving", "settings.json.tmp"]);
     }
 
     /// An old folder with every movable file; the settings hold a plain text key.

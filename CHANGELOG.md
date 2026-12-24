@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+- New: a "Claude Code" card with "Open terminal" and an update button that is only active when a newer version exists. The check asks `downloads.claude.ai` at start and every four hours; it can be switched off under "About".
+- The Visual C++ runtime is built into the app: it now also starts on a PC without `VCRUNTIME140.dll`.
+- Fixed: starting the app again while it is still loading now brings up its window, and says it is still starting if that takes longer.
+- The app no longer starts with administrator rights ("Run as administrator"): it does not need them, and Obsidian, installers, folders and links it opens would have inherited them.
+- `tasklist`, `taskkill` and Explorer are found through Windows itself instead of the `%SystemRoot%` variable, which another program of the user could change.
+- A second start lets only the running app take the foreground, no longer any process.
+
 ## [1.4.0] - 2026-12-24
 
 - Limit bars show the time left ("noch 2 h 14 min"); the clock time appears on hover.

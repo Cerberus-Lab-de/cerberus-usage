@@ -168,6 +168,8 @@
   "cleanup.dir_foreign": "Datenordner wurde nicht ganz gelöscht: Er enthält Dateien, die nicht von Cerberus Usage stammen, und bleibt deshalb stehen.",
   "cleanup.dir_failed": "Datenordner konnte nicht gelöscht werden: {error}",
   "single_instance.running": "Cerberus Usage läuft bereits.",
+  "single_instance.starting": "Cerberus Usage startet noch. Das Fenster erscheint gleich.",
+  "single_instance.elevated": "Cerberus Usage braucht keine Administratorrechte und startet nicht damit: Alles, was die App öffnet, würde sie erben. Bitte normal starten.",
   "crash.box.startup": "Cerberus Usage konnte das Fenster nicht öffnen.\n\n{error}\n\nEin Eintrag steht in crash.log im Datenordner.",
   "crash.box.panic": "Cerberus Usage ist auf einen Fehler gestoßen und wird beendet.\n\nDetails stehen in crash.log im Datenordner.",
   "format.time_short": "%H:%M",
@@ -470,5 +472,17 @@
   "drawer.example": "z. B. {value}",
   "single_instance.hung": "Cerberus Usage läuft bereits, antwortet aber nicht. Warte einen Moment oder beende die App im Task-Manager.",
   "details.balance.title": "GUTHABEN · GESCHÄTZT",
-  "details.balance.set": "Startwert eintragen"
+  "details.balance.set": "Startwert eintragen",
+  "claude.title": "CLAUDE CODE",
+  "claude.terminal": "Terminal öffnen",
+  "claude.update_available": "Update verfügbar: {from} → {to}",
+  "claude.current": "Aktuell ({version})",
+  "claude.checking": "Prüfe …",
+  "claude.unknown": "Update-Stand unbekannt",
+  "claude.off": "Update-Prüfung aus",
+  "claude.updating": "Update läuft …",
+  "claude.missing": "Claude Code ist nicht installiert.",
+  "claude.terminal_failed": "Das Terminal ließ sich nicht öffnen.",
+  "claude.update_failed": "Das Update von Claude Code ist fehlgeschlagen.",
+  "toggle.check_claude_updates": "Nach Claude-Code-Updates suchen"
 }

@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use cerberus_usage::{cleanup, crash, data_dir, i18n, paths, single_instance, statusline_setup, ui};
+use cerberus_usage::{cleanup, crash, data_dir, i18n, paths, proc_env, single_instance, statusline_setup, ui};
 
 fn main() -> eframe::Result {
     // The two flags are run by the uninstaller. No window, no single-instance lock.
@@ -19,18 +19,25 @@ fn main() -> eframe::Result {
     crash::install_panic_hook();
     // Before the first dialog (already running, crash box) can appear: the saved language, read only.
     i18n::apply_saved_language();
+    if let Some(reason) = single_instance::start_refusal(proc_env::elevated()) {
+        single_instance::show_notice(reason);
+        return Ok(());
+    }
     if !single_instance::acquire_app() {
         let notice = match single_instance::show_running_instance() {
             single_instance::Shown::Answered => return Ok(()),
             single_instance::Shown::Silent => "single_instance.hung",
+            single_instance::Shown::Starting => "single_instance.starting",
             single_instance::Shown::NotListening => "single_instance.running",
         };
         // It may have quit in the meantime: then this start is the app.
         if !single_instance::acquire_app() {
-            single_instance::show_already_running_notice(notice);
+            single_instance::show_notice(notice);
             return Ok(());
         }
     }
+    // Reachable from here on: loading and building the window can take a while.
+    single_instance::announce_app();
     // Move the data of 1.1.0 and older beside the app, then fix the data folder for this run. Only the
     // instance that holds the lock gets here, so two starts cannot move the same files.
     let moved = data_dir::prepare();
