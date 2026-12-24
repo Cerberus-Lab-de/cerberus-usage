@@ -91,6 +91,7 @@ In the `config` folder **next to the app**, by default `%LOCALAPPDATA%\Programs\
 
 - `settings.json`: starting value, top-ups, monthly budget, alert threshold (amounts in nano-USD), update switch, the switch for the Max limits request, which weekly limit banner you closed, the chosen language, the folder paths, the FreeLLM address and vault choices, and the API, admin and FreeLLM keys (encrypted unless you turned on plain text)
 - `scan_state.json`: read position in Claude's logs and the usage data read so far. If the file cannot be read, it is moved aside as `scan_state.json.bad` and the window says so once.
+- `app.log`: what the app did (start and version, recognised mode, whether the usage request runs, its result, launches). Only the app's own words, no keys, tokens, paths or server texts; only changes are written, and above 256 KB it starts over. Nothing is sent anywhere.
 - `limits-statusline.json`: Max limits as last reported by Claude Code's status line (percentages and times)
 - `limits-api.json`: Max limits from the last successful request to Anthropic (percentages, times, warning levels, model names)
 - `limits-api-wait.json`: time of the last request to Anthropic and the current wait, so a restart does not ask sooner

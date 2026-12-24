@@ -38,4 +38,5 @@ pub mod detector;
 pub mod proc_env;
 pub mod limits;
 pub mod limits_api;
+pub mod applog;
 pub mod statusline_setup;

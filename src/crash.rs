@@ -66,10 +66,15 @@ pub fn format_entry(time: DateTime<Local>, location: Option<(&str, u32)>, messag
 
 /// Appends an entry; the file is restarted when it is too big. Errors are returned, never raised.
 pub fn append_entry(path: &Path, entry: &str) -> std::io::Result<()> {
+    append_capped(path, entry, MAX_LOG_BYTES)
+}
+
+/// Appends to a log that is started afresh once it is larger than `max` bytes.
+pub(crate) fn append_capped(path: &Path, entry: &str, max: u64) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOG_BYTES);
+    let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > max);
     let mut file = std::fs::OpenOptions::new().create(true).append(!too_big).write(true).truncate(too_big).open(path)?;
     file.write_all(entry.as_bytes())
 }

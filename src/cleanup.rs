@@ -16,8 +16,8 @@ const APP_EXE: &str = "cerberus-usage.exe";
 
 /// Files in `config` that are not in [`DATA_FILES`] (they are never moved from an old data folder).
 /// Each can also be left behind as `.tmp` (a cut-short save) or `.bad` (moved aside as unreadable).
-const CLEANUP_EXTRA_FILES: [&str; 4] =
-    ["freellm-windows.json", "limits-statusline.json", "limits-api.json", "limits-api-wait.json"];
+const CLEANUP_EXTRA_FILES: [&str; 5] =
+    ["freellm-windows.json", "limits-statusline.json", "limits-api.json", "limits-api-wait.json", crate::applog::FILE];
 
 /// Deletes both legacy key slots and the data folders. Returns problem lines (they only go to
 /// `crash.log`); never panics. A folder that does not exist is not a problem.
@@ -183,6 +183,7 @@ mod tests {
         let legacy = tmp.path().join("CerberusUsage");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("crash.log"), b"x").unwrap();
+        std::fs::write(legacy.join(crate::applog::FILE), b"x").unwrap();
         let sibling = tmp.path().join("Other");
         std::fs::create_dir_all(&sibling).unwrap();
 

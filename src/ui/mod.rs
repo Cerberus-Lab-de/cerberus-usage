@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use eframe::egui::{self, RichText};
 
+use crate::applog::AppLog;
 use crate::settings::LimitsChoice;
 use crate::analytics::{DEFAULT_API_INTERVAL, Http, UreqHttp};
 use crate::update::UpdateHttp;
@@ -1177,6 +1178,7 @@ pub struct CerberusApp {
     /// The switch of the usage poller; `limits` follows it.
     limits_api: Arc<AtomicBool>,
     auto_limits: AutoLimits,
+    applog: AppLog,
     limits_rx: Option<Receiver<LimitsEvent>>,
 }
 
@@ -1286,6 +1288,7 @@ impl CerberusApp {
             limits,
             limits_api,
             auto_limits: AutoLimits::default(),
+            applog: AppLog::default(),
             limits_rx: None,
             state,
             snapshots,
@@ -1330,6 +1333,8 @@ impl CerberusApp {
 
     /// Starts the usage poller. Not part of `new`: this reaches into Claude's folder.
     fn start_limits(&mut self, ctx: egui::Context) {
+        self.applog = AppLog::new(data_dir().join(crate::applog::FILE));
+        self.applog.started(env!("CARGO_PKG_VERSION"));
         (self.limits_api, self.limits_rx) = start_limits_poller(
             claude_paths(&real_env),
             self.state.settings.limits_choice() == LimitsChoice::Always,
@@ -1345,6 +1350,8 @@ impl CerberusApp {
         let (ask, show) = self.auto_limits.decide(choice, self.state.settings_readable, self.state.mode);
         self.limits_api.store(ask, Ordering::SeqCst);
         self.limits.set_api_on(show);
+        let s = &self.state;
+        self.applog.status(s.mode, s.mode_detected, s.mode_mixed, ask, s.settings_readable);
     }
 
     /// Takes in new limit data and merges it again.
@@ -1354,6 +1361,8 @@ impl CerberusApp {
         self.limits.reload_if_changed(&data_dir());
         if let Some(rx) = &self.limits_rx {
             while let Ok(event) = rx.try_recv() {
+                let LimitsEvent::Api(state, _) = &event;
+                self.applog.usage(state);
                 self.limits.apply(event);
             }
         }
@@ -1437,6 +1446,7 @@ impl CerberusApp {
                 match msg {
                     LaunchMsg::Done(mode, outcome) => {
                         let started = outcome == LaunchOutcome::Started;
+                        self.applog.launch(mode, &outcome);
                         self.state.apply_outcome(mode, outcome, now);
                         // A start with another mode must not leave the request running until the next frame.
                         self.sync_limits_switch();
@@ -1449,6 +1459,7 @@ impl CerberusApp {
                         }
                     }
                     LaunchMsg::StoreError(e) => {
+                        self.applog.key_store_failed();
                         self.state.launching = None;
                         self.state.set_notice(Some(Notice { kind: NoticeKind::Error, text: e.to_string() }));
                     }
