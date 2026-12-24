@@ -10,16 +10,14 @@ use eframe::egui::text::{LayoutJob, TextWrapping};
 use super::chart::day_chart;
 use super::theme::palette::{AMBER, BG, CYAN, CYAN_DARK, LINE, MUTED, PANEL, PANEL2, TEXT};
 use super::cost_cell_text;
-use super::limit_bars::{big_limit_bar, card_bars, has_bars};
 use crate::analytics::ApiError;
 use crate::cards::{BalanceCard, api_error_text};
 use crate::format::{
-    cost_note, format_count, format_date_by, local_time, pause_text, requests_text, unpriced_text, when_text,
+    cost_note, format_count, format_date_by, local_time, money, requests_text, unpriced_text, when_text,
 };
 use crate::i18n::{tr, tr_args};
 use crate::limits::{LimitSource, LimitsView};
 use crate::limits_api::ApiState;
-use crate::pricing::format_usd;
 use crate::report::{Bucket, Report};
 use crate::view::{DetailKind, bar_fraction, day_bars, truncate_name};
 
@@ -69,7 +67,7 @@ pub fn figure_value(b: &Bucket) -> String {
     if b.cost_nano == 0 && b.requests > 0 && b.unpriced_requests >= b.requests {
         "–".to_string()
     } else {
-        format_usd(b.cost_nano)
+        money(b.cost_nano)
     }
 }
 
@@ -88,7 +86,7 @@ pub fn token_summary(b: &Bucket) -> String {
 /// guaranteed to have (`Bucket::add_free` never prices a request; see `Report::free_today`'s doc
 /// comment). Never summed into the cost total shown above it.
 pub fn free_row_texts(free: &Bucket) -> (String, String, String) {
-    (requests_text(free.requests), token_summary(free), format_usd(free.cost_nano))
+    (requests_text(free.requests), token_summary(free), money(free.cost_nano))
 }
 
 /// What the list of a Today/Month detail shows, with its title and the text for "nothing yet".
@@ -134,8 +132,6 @@ pub struct DetailData<'a> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DetailOutput {
     pub open_drawer: bool,
-    /// The content got taller (tab switch, more rows): the window may need to grow again.
-    pub layout_changed: bool,
 }
 
 /// UI state that survives frames and belongs to the area, not to the data.
@@ -280,45 +276,58 @@ fn figure_lines(ui: &mut egui::Ui, b: &Bucket) {
     }
 }
 
-fn history(ui: &mut egui::Ui, kind: DetailKind, data: &DetailData, view: &mut DetailView, out: &mut DetailOutput) {
+fn history(ui: &mut egui::Ui, kind: DetailKind, data: &DetailData, view: &mut DetailView) {
     let tabs = tabs_for(kind);
     view.tab = effective_tab(kind, view.tab);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tr("details.history.title")).small().color(MUTED));
+        let title = if kind == DetailKind::Today { "details.history.today" } else { "details.history.title" };
+        ui.label(RichText::new(tr(title)).small().color(MUTED));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if segmented(ui, &mut view.tab, tabs) {
                 view.rows_expanded = false;
-                out.layout_changed = true;
             }
         });
     });
-    let today = Local::now().date_naive();
-    day_chart(ui, &day_bars(&data.report.by_day, &data.report.free_by_day, today, DAYS));
-    explanation(ui, &tr("details.history.note"));
-    ui.add_space(2.0);
+    if kind == DetailKind::Today {
+        figure_lines(ui, &data.report.today);
+    } else {
+        let today = Local::now().date_naive();
+        day_chart(ui, &day_bars(&data.report.by_day, &data.report.free_by_day, today, DAYS));
+    }
     let free = if kind == DetailKind::Today { &data.report.free_today } else { &data.report.free_month };
-    free_row(ui, free);
+    if free.requests > 0 {
+        ui.add_space(2.0);
+        free_row(ui, free);
+    }
     ui.add_space(2.0);
     let (title, empty, rows) = rows_for(kind, view.tab, data.report);
     ui.label(RichText::new(title).strong());
     if bar_rows(ui, &rows, &empty, view.rows_expanded) {
         view.rows_expanded = !view.rows_expanded;
-        // Only taller content may need the window to grow.
-        out.layout_changed = view.rows_expanded;
     }
-    ui.label(RichText::new(tr_args("details.cost_line", &[("note", &cost_note())])).small().color(MUTED));
+    if kind == DetailKind::Today {
+        explanation(ui, &tr_args("details.cost_line", &[("note", &cost_note())]));
+    } else {
+        explanation(ui, &tr("details.history.note"));
+    }
 }
 
+/// How the estimate on the tile above comes about, and the way to change its starting value.
 fn balance(ui: &mut egui::Ui, data: &DetailData, out: &mut DetailOutput) {
+    ui.label(RichText::new(tr("details.balance.title")).small().color(MUTED));
+    let button = match data.balance {
+        BalanceCard::NoBaseline => "details.balance.set",
+        BalanceCard::Estimate { .. } => "details.balance.change",
+    };
     match data.balance {
         BalanceCard::NoBaseline => {
             ui.label(tr_args("details.balance.none", &[("settings", &tr("ui.settings"))]));
         }
         BalanceCard::Estimate { deducted, details, note, .. } => {
-            ui.label(tr(if *deducted { "details.balance.deducted" } else { "details.balance.not_deducted" }));
             for line in details {
-                ui.label(RichText::new(line).color(MUTED));
+                ui.label(line);
             }
+            explanation(ui, &tr(if *deducted { "details.balance.deducted" } else { "details.balance.not_deducted" }));
             if let Some(note) = note {
                 warn_line(ui, note);
             }
@@ -328,9 +337,10 @@ fn balance(ui: &mut egui::Ui, data: &DetailData, out: &mut DetailOutput) {
         }
     }
     if let Some(note) = data.api_note {
-        ui.label(RichText::new(note).color(MUTED));
+        explanation(ui, note);
     }
-    if ui.link(tr("details.balance.change")).clicked() {
+    ui.add_space(4.0);
+    if ui.button(tr(button)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         out.open_drawer = true;
     }
 }
@@ -383,17 +393,11 @@ pub(super) fn api_state_text(state: ApiState) -> String {
     })
 }
 
-/// Both limit bars with what only the details have room for, and why the usage request fails.
+/// What the card above has no room for: the model windows, the sources and why the request fails.
 fn limit_block(ui: &mut egui::Ui, data: &DetailData) {
     let now = chrono::Utc::now().timestamp();
     let has_data = |v: &&LimitsView| v.session.is_some() || v.week.is_some() || !v.scoped.is_empty();
     if let Some(view) = data.limits.filter(has_data) {
-        // With only per-model windows the two bars would be empty; their lines say it all.
-        if has_bars(view) {
-            for bar in card_bars(Some(view), data.report.pause.as_ref(), now) {
-                big_limit_bar(ui, &bar);
-            }
-        }
         for line in scoped_lines(view, now) {
             ui.label(line);
         }
@@ -413,13 +417,9 @@ fn max_status(ui: &mut egui::Ui, data: &DetailData) {
     ui.label(RichText::new(figure_value(&report.last_5h)).text_style(egui::TextStyle::Name(super::theme::BIG.into())).strong());
     figure_lines(ui, &report.last_5h);
     ui.add_space(2.0);
-    match &report.pause {
-        Some(pause) => {
-            warn_line(ui, &pause_text(pause.until.with_timezone(&Local), Local::now(), &pause.limit_type));
-        }
-        None => {
-            ui.label(RichText::new(tr("details.max.no_pause")).color(MUTED));
-        }
+    // A running pause is on the card above.
+    if report.pause.is_none() {
+        ui.label(RichText::new(tr("details.max.no_pause")).color(MUTED));
     }
 }
 
@@ -430,7 +430,7 @@ pub fn show(ui: &mut egui::Ui, kind: DetailKind, data: &DetailData, view: &mut D
         ui.set_width(ui.available_width());
         ui.style_mut().interaction.selectable_labels = false;
         match kind {
-            DetailKind::Today | DetailKind::Month => history(ui, kind, data, view, &mut out),
+            DetailKind::Today | DetailKind::Month => history(ui, kind, data, view),
             DetailKind::Balance => balance(ui, data, &mut out),
             DetailKind::Max => max_status(ui, data),
         }
@@ -472,9 +472,9 @@ mod tests {
     #[test]
     fn fully_unpriced_figures_show_a_dash_not_dollar_zero() {
         assert_eq!(figure_value(&bucket(0, 3, 3)), "–");
-        assert_eq!(figure_value(&bucket(0, 0, 0)), "$0.00");
-        assert_eq!(figure_value(&bucket(1_230_000_000, 5, 2)), "$1.23");
-        assert_eq!(figure_value(&bucket(0, 5, 0)), "$0.00");
+        assert_eq!(figure_value(&bucket(0, 0, 0)), "0,00 $");
+        assert_eq!(figure_value(&bucket(1_230_000_000, 5, 2)), "1,23 $");
+        assert_eq!(figure_value(&bucket(0, 5, 0)), "0,00 $");
     }
 
     #[test]
@@ -558,13 +558,13 @@ mod tests {
     fn details_free_row_reports_zero_cost() {
         let free = Bucket { requests: 3, input: 100, output: 50, ..Bucket::default() };
         let (requests, tokens, cost) = free_row_texts(&free);
-        assert_eq!(cost, "$0.00");
+        assert_eq!(cost, "0,00 $");
         assert_eq!(requests, "3 Anfragen");
         assert_eq!(tokens, "100 Ein · 0 Cache · 50 Aus");
         // A priced bucket would never reach this helper with a non-zero cost, but if it did the
         // helper must still report the bucket's own cost -- it never clamps to zero on its own.
         let priced = Bucket { requests: 1, cost_nano: 1_230_000_000, ..Bucket::default() };
-        assert_ne!(free_row_texts(&priced).2, "$0.00");
+        assert_ne!(free_row_texts(&priced).2, "0,00 $");
     }
 
     /// Draws every detail, the figure cards and the banners through a few frames, so a layout panic shows
@@ -626,7 +626,7 @@ mod tests {
                                 }],
                             );
                             let card = crate::view::mode_card(crate::view::ModeDisplay::Max);
-                            crate::ui::cockpit::mode_card_ui(ui, card, None, Some((crate::launcher::Mode::Max, false)), None, None, None);
+                            crate::ui::cockpit::mode_card_ui(ui, card, None, true, Some((crate::launcher::Mode::Max, false)), None, None, None);
                             let figs = crate::ui::cockpit::figures(&report, &balance, true, chrono::Local::now().date_naive());
                             crate::ui::cockpit::figure_cards(ui, &figs, Some(kind));
                             animated_area(ui, egui::Id::unique("t-area"), openness, |ui| show(ui, kind, &data, &mut view));
@@ -679,6 +679,7 @@ mod tests {
                         ui,
                         card.clone(),
                         None,
+                        count == 1,
                         None,
                         None,
                         Some(crate::ui::cockpit::VaultPick { list: &vaults, selected: &mut selected }),

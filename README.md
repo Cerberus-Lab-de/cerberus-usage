@@ -161,7 +161,7 @@ Local costs are calculated at list price. According to Anthropic, cost API value
 
 ## Window and quitting
 
-The X button hides the window to the tray. Clicking the tray icon brings it back. "Quit" in the tray menu waits until a launch in progress has finished.
+The X button hides the window to the tray. Clicking the tray icon or starting the app a second time brings it back; if the running app does not answer, the second start says so. While Obsidian runs, the window is only as high as its content, until you resize it yourself. "Quit" in the tray menu waits until a launch in progress has finished.
 
 ## Build from source
 

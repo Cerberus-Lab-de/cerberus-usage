@@ -9,7 +9,7 @@ use crate::analytics::{ApiError, ApiStatus};
 use crate::balance::{Alert, BalanceStatus};
 use crate::format::format_time_by;
 use crate::i18n::{tr, tr_args};
-use crate::pricing::format_usd;
+use crate::format::money;
 use crate::settings::{self, Baseline, Settings, TopUp};
 
 const NANO_PER_USD: u64 = 1_000_000_000;
@@ -23,7 +23,7 @@ pub fn api_error_text(error: &ApiError) -> String {
 /// `-$1.23` for a negative estimate, otherwise like [`format_usd`].
 pub fn format_usd_signed(nano: i128) -> String {
     let magnitude = u64::try_from(nano.unsigned_abs()).unwrap_or(u64::MAX);
-    if nano < 0 { format!("-{}", format_usd(magnitude)) } else { format_usd(magnitude) }
+    if nano < 0 { format!("-{}", money(magnitude)) } else { money(magnitude) }
 }
 
 fn date_text(t: DateTime<Utc>) -> String {
@@ -106,8 +106,8 @@ pub fn api_card(admin_key_stored: Option<bool>, undecryptable: bool, api: Option
     let error = api.error.as_ref().map(api_error_text);
     if api.has_data {
         ApiCard::Data {
-            today: format_usd(api.today_nano),
-            month: format_usd(api.month_nano),
+            today: money(api.today_nano),
+            month: money(api.month_nano),
             updated: datetime_text(api.updated),
             error,
         }
@@ -140,7 +140,7 @@ pub fn balance_card(balance: Option<&BalanceStatus>, settings: &Settings) -> Bal
     if let Some(base) = base {
         details.push(tr_args(
             "cards.balance.baseline",
-            &[("amount", &format_usd(base.amount_nano)), ("date", &date_text(base.at))],
+            &[("amount", &money(base.amount_nano)), ("date", &date_text(base.at))],
         ));
         let added: u64 = settings
             .topups
@@ -149,11 +149,11 @@ pub fn balance_card(balance: Option<&BalanceStatus>, settings: &Settings) -> Bal
             .fold(0u64, |acc, t| acc.saturating_add(t.amount_nano));
         total = base.amount_nano.saturating_add(added);
         if added > 0 {
-            details.push(tr_args("cards.balance.topups", &[("amount", &format_usd(added))]));
+            details.push(tr_args("cards.balance.topups", &[("amount", &money(added))]));
         }
     }
     if let Some(cost) = balance.cost_since_nano {
-        details.push(tr_args("cards.balance.cost", &[("amount", &format_usd(cost))]));
+        details.push(tr_args("cards.balance.cost", &[("amount", &money(cost))]));
     }
     let note = (!balance.cost_deducted).then(|| {
         let date = base.map_or_else(
@@ -174,7 +174,7 @@ pub fn balance_card(balance: Option<&BalanceStatus>, settings: &Settings) -> Bal
         note,
         share: (balance.cost_deducted && total > 0).then(|| {
             let left = balance.estimate_nano.clamp(0, i128::from(total));
-            ((left * 100 / i128::from(total)) as u8, format_usd(total))
+            ((left * 100 / i128::from(total)) as u8, money(total))
         }),
     }
 }
@@ -408,7 +408,7 @@ mod tests {
 
         match api_card(Some(true), false, Some(&status(true, None))) {
             ApiCard::Data { today, month, error, .. } => {
-                assert_eq!((today.as_str(), month.as_str()), ("$1.23", "$45.00"));
+                assert_eq!((today.as_str(), month.as_str()), ("1,23 $", "45,00 $"));
                 assert!(error.is_none());
             }
             other => panic!("{other:?}"),
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn balance_share_of_baseline_and_topups() {
-        assert_eq!(share_of(50_000_000_000, true, &with_base()), Some((66, "$75.00".to_string())));
+        assert_eq!(share_of(50_000_000_000, true, &with_base()), Some((66, "75,00 $".to_string())));
     }
 
     #[test]
@@ -499,11 +499,11 @@ mod tests {
         else {
             panic!("estimate expected")
         };
-        assert_eq!(value, "$63.00");
+        assert_eq!(value, "63,00 $");
         assert!(deducted && note.is_none());
         let joined = details.join(" | ");
-        assert!(joined.contains("$65.00") && joined.contains("01.11.2026"), "{joined}");
-        assert!(joined.contains("$10.00") && joined.contains("$12.00"), "{joined}");
+        assert!(joined.contains("65,00 $") && joined.contains("01.11.2026"), "{joined}");
+        assert!(joined.contains("10,00 $") && joined.contains("12,00 $"), "{joined}");
 
         let BalanceCard::Estimate { deducted, note, .. } =
             balance_card(Some(&bal(75_000_000_000, false)), &with_base())
@@ -545,9 +545,9 @@ mod tests {
 
     #[test]
     fn negative_estimate_is_shown_with_sign() {
-        assert_eq!(format_usd_signed(-1_230_000_000), "-$1.23");
-        assert_eq!(format_usd_signed(0), "$0.00");
-        assert_eq!(format_usd_signed(i128::MIN), format!("-{}", crate::pricing::format_usd(u64::MAX)));
+        assert_eq!(format_usd_signed(-1_230_000_000), "-1,23 $");
+        assert_eq!(format_usd_signed(0), "0,00 $");
+        assert_eq!(format_usd_signed(i128::MIN), format!("-{}", crate::format::money(u64::MAX)));
     }
 
     #[test]

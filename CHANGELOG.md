@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.0] - 2026-12-24
+
+- Limit bars show the time left ("noch 2 h 14 min"); the clock time appears on hover.
+- While Obsidian runs, the start buttons are a small restart row, and the window is as high as its content (until you resize it yourself).
+- The small histories are labelled; hovering "Heute" lists the last seven days.
+- Details: the Max details open right under their card without repeating the bars, "Heute" shows today only, and the FreeLLM line appears only when there is something in it.
+- Settings are collapsible cards, with the path shortened at the bottom.
+- Amounts are written the way the language does it ("0,65 $" in German).
+- Starting the app a second time brings the running window forward; if the running app does not answer, it says so.
+- A height you chose yourself is given up again when the window returns to its old height or is opened again from the tray.
+- The balance details are laid out more clearly, with a button to enter or change the starting value.
+- Fixed: after a start the FreeLLM key was shown as "store not readable".
+- Fixed: with the settings open, Tab could reach and press buttons hidden behind them.
+
 ## [1.3.1] - 2026-12-24
 
 - **Changed default:** while the app recognises Max, it now asks Anthropic for the Max limits by itself, so the limit bars appear without switching anything on. For this it reads Claude Code's login token and sends it to `api.anthropic.com/api/oauth/usage`, an interface that is not officially documented. The setting now has three choices: automatically with Max (default), always, and off.

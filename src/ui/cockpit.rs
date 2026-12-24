@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Margin, RichText, Sense, Shadow, Stroke, StrokeKind, vec2,
 };
 
-use super::chart::sparkline;
+use super::chart::{bar_tooltip, sparkline};
 use super::details::figure_value;
 use super::limit_bars::{CardBar, is_card_note, limit_bar};
 use super::theme::palette::*;
@@ -82,17 +82,26 @@ fn focus_ring(marked: bool) -> (Stroke, f32) {
     if marked { (Stroke::new(2.0, TEXT), 3.0) } else { (Stroke::new(1.5, CYAN), 0.0) }
 }
 
+/// Height of a start tile: two lines while nothing runs, one line once Obsidian is open.
+fn tile_height(compact: bool) -> f32 {
+    if compact { 30.0 } else { 54.0 }
+}
+
 /// The FreeLLM tile while FreeLLMAPI is not installed: it offers the installation instead of a start.
-fn install_tile(ui: &mut egui::Ui, width: f32, enabled: bool, blocked: Option<&str>) -> bool {
-    let button = egui::Button::new("").fill(PANEL2).stroke(Stroke::new(1.0, CYAN)).min_size(vec2(width, 54.0));
+fn install_tile(ui: &mut egui::Ui, width: f32, compact: bool, enabled: bool, blocked: Option<&str>) -> bool {
+    let button = egui::Button::new("").fill(PANEL2).stroke(Stroke::new(1.0, CYAN)).min_size(vec2(width, tile_height(compact)));
     let response = ui.add_enabled(enabled, button);
     let name = tr("button.freellm_install");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name.clone()));
     let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.5) };
     let center = response.rect.center();
     let font = |size: f32| egui::FontId::proportional(size);
-    ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, tr("tile.free.title"), font(14.0), dim(CYAN));
-    ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, tr("tile.free.install"), font(11.0), dim(TEXT));
+    if compact {
+        ui.painter().text(center, egui::Align2::CENTER_CENTER, tr("button.freellm_install"), font(13.0), dim(CYAN));
+    } else {
+        ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, tr("tile.free.title"), font(14.0), dim(CYAN));
+        ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, tr("tile.free.install"), font(11.0), dim(TEXT));
+    }
     if response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(response.rect, CornerRadius::same(8), Stroke::new(1.5, CYAN), StrokeKind::Inside);
     }
@@ -103,8 +112,8 @@ fn install_tile(ui: &mut egui::Ui, width: f32, enabled: bool, blocked: Option<&s
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-/// One two-line start button. Returns true when clicked.
-fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, marked: bool, enabled: bool, blocked: Option<&str>) -> bool {
+/// One start button. `compact` drops the second line to a hover text. Returns true when clicked.
+fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, compact: bool, marked: bool, enabled: bool, blocked: Option<&str>) -> bool {
     let (title, sub, color, edge) = match mode {
         Mode::Max => ("tile.max.title", "tile.max.sub", TEXT, LINE),
         Mode::ApiKey => ("tile.api.title", "tile.api.sub", AMBER, AMBER.gamma_multiply(0.5)),
@@ -115,15 +124,19 @@ fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, marked: bool, enabled: 
     } else {
         (PANEL2, Stroke::new(1.0, edge))
     };
-    let button = egui::Button::new("").fill(fill).stroke(stroke).min_size(vec2(width, 54.0));
+    let button = egui::Button::new("").fill(fill).stroke(stroke).min_size(vec2(width, tile_height(compact)));
     let response = ui.add_enabled(enabled, button);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, start_tile_name(mode)));
     // The texts are painted, so a disabled tile has to be dimmed by hand.
     let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.5) };
     let center = response.rect.center();
     let font = |size: f32| egui::FontId::proportional(size);
-    ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, tr(title), font(14.0), dim(color));
-    ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, tr(sub), font(11.0), dim(MUTED));
+    if compact {
+        ui.painter().text(center, egui::Align2::CENTER_CENTER, tr(title), font(13.0), dim(color));
+    } else {
+        ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, tr(title), font(14.0), dim(color));
+        ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, tr(sub), font(11.0), dim(MUTED));
+    }
     if response.hovered() || response.has_focus() {
         let (ring, inset) = focus_ring(marked);
         let radius = CornerRadius::same(8 - inset as u8);
@@ -131,6 +144,7 @@ fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, marked: bool, enabled: 
     }
     let response = match blocked {
         Some(text) => response.on_disabled_hover_text(text),
+        None if compact => response.on_hover_text(tr(sub)),
         None => response,
     };
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
@@ -162,14 +176,17 @@ pub struct FreeLlmMissing {
     pub install: bool,
 }
 
-/// The big mode card with the three start buttons and, above them, the vault picker. Returns the
+/// The mode card with the three start buttons and, above them, the vault picker. `compact`: Obsidian
+/// is running, so the buttons are a small switch row. Returns the
 /// mode whose button was clicked. While a launch runs every button is off and a spinner shows what
 /// happens. `blocked`: why no button may be used now (an update is running). `vaults`: the vault
 /// list for the picker row; `None` or an empty list hides the row entirely.
+#[allow(clippy::too_many_arguments)]
 pub fn mode_card_ui(
     ui: &mut egui::Ui,
     card: ModeCard,
     highlight: Option<Mode>,
+    compact: bool,
     launching: Option<(Mode, bool)>,
     blocked: Option<&str>,
     vaults: Option<VaultPick>,
@@ -181,7 +198,7 @@ pub fn mode_card_ui(
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(if compact { 12 } else { 14 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -227,7 +244,8 @@ pub fn mode_card_ui(
                 }
                 ui.add_space(4.0);
             }
-            ui.label(RichText::new(tr("cockpit.start_heading")).small().color(MUTED));
+            let heading = if compact { "cockpit.restart_heading" } else { "cockpit.start_heading" };
+            ui.label(RichText::new(tr(heading)).small().color(MUTED));
             let idle = launching.is_none() && blocked.is_none();
             let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
             ui.horizontal(|ui| {
@@ -235,8 +253,8 @@ pub fn mode_card_ui(
                     if mode == Mode::FreeLlm
                         && let Some(missing) = freellm_missing.as_deref_mut()
                     {
-                        missing.install |= install_tile(ui, width, idle, blocked);
-                    } else if start_tile(ui, mode, width, highlight == Some(mode), idle, blocked) {
+                        missing.install |= install_tile(ui, width, compact, idle, blocked);
+                    } else if start_tile(ui, mode, width, compact, highlight == Some(mode), idle, blocked) {
                         start = Some(mode);
                     }
                 }
@@ -358,7 +376,12 @@ pub fn limits_card(ui: &mut egui::Ui, bars: &[CardBar; 2], pause_text: Option<&s
             wrapped(ui, RichText::new(text).small().color(AMBER));
         }
     });
-    card_click(ui, inner.response.rect, DetailKind::Max, open)
+    // The texts count down, so draw again even when nothing else happens.
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+    let response = card_click(ui, inner.response.rect, DetailKind::Max, open);
+    let clock: Vec<String> =
+        bars.iter().filter(|b| !b.hover.is_empty()).map(|b| format!("{}: {}", b.label, b.hover)).collect();
+    if clock.is_empty() { response } else { response.on_hover_text(clock.join("\n")) }
 }
 
 /// Font size of a tile's amount: the big size, smaller only if it would not fit.
@@ -400,7 +423,7 @@ fn figure_card(ui: &mut egui::Ui, width: f32, figure: &Figure, open: bool) -> eg
             frame.show(ui, |ui| {
                 ui.set_width(inner_width);
                 ui.set_max_width(inner_width);
-                ui.set_min_height(104.0);
+                ui.set_min_height(118.0);
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(egui::Label::new(
@@ -412,6 +435,8 @@ fn figure_card(ui: &mut egui::Ui, width: f32, figure: &Figure, open: bool) -> eg
                 ui.add(egui::Label::new(RichText::new(&figure.value).size(size).strong().color(TEXT)));
                 if !figure.spark.is_empty() {
                     sparkline(ui, &figure.spark, SPARK_HEIGHT);
+                    let span = if figure.kind == DetailKind::Today { "cockpit.spark.week" } else { "cockpit.spark.month" };
+                    ui.label(RichText::new(tr(span)).size(10.0).color(MUTED));
                 } else if let Some(percent) = figure.share {
                     share_bar(ui, percent);
                 }
@@ -421,7 +446,16 @@ fn figure_card(ui: &mut egui::Ui, width: f32, figure: &Figure, open: bool) -> eg
             })
         })
         .inner;
-    card_click(ui, inner.response.rect, figure.kind, open)
+    let response = card_click(ui, inner.response.rect, figure.kind, open);
+    // Seven days fit a hover text; a whole month is what the details are for.
+    if figure.kind == DetailKind::Today && !figure.spark.is_empty() {
+        return response.on_hover_ui(|ui| {
+            for bar in &figure.spark {
+                ui.label(bar_tooltip(bar));
+            }
+        });
+    }
+    response
 }
 
 /// Panel look of a clickable card; an open one has a dark cyan stroke and a glow.
@@ -565,7 +599,7 @@ mod tests {
 
     fn estimate(deducted: bool) -> BalanceCard {
         let share = deducted.then(|| (87, "$75.00".to_string()));
-        BalanceCard::Estimate { value: "$65.03".into(), deducted, details: vec![], note: None, share }
+        BalanceCard::Estimate { value: "65,03 $".into(), deducted, details: vec![], note: None, share }
     }
 
     fn day(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -581,9 +615,9 @@ mod tests {
         let f = cards(&estimate(true), false);
         let kinds: Vec<_> = f.iter().map(|x| x.kind).collect();
         assert_eq!(kinds, [DetailKind::Today, DetailKind::Month, DetailKind::Balance]);
-        assert_eq!(f[0].value, "$25.97");
-        assert_eq!(f[1].value, "$358.39");
-        assert_eq!(f[2].value, "$65.03");
+        assert_eq!(f[0].value, "25,97 $");
+        assert_eq!(f[1].value, "358,39 $");
+        assert_eq!(f[2].value, "65,03 $");
     }
 
     #[test]

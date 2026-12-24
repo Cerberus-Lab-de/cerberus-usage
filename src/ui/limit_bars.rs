@@ -3,7 +3,7 @@
 use eframe::egui::{self, CornerRadius, FontFamily, FontId, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 
 use super::theme::{BOLD, palette::{AMBER, CYAN, LINE, MUTED, PANEL2, TEXT}};
-use crate::format::{limit_percent, local_time as local, reset_text, when_text};
+use crate::format::{limit_percent, local_time as local, reset_text, time_left, when_text};
 use crate::i18n::{tr, tr_args};
 use crate::limits::{BarKind, BarTone, LimitsView};
 use crate::report::Pause;
@@ -15,6 +15,8 @@ pub struct CardBar {
     /// `None`: no usable number, the bar is greyed.
     pub percent: Option<u8>,
     pub text: String,
+    /// The clock time behind a "time left" text, shown on hover; empty otherwise.
+    pub hover: String,
     pub tone: BarTone,
     pub dim: bool,
 }
@@ -28,7 +30,13 @@ pub(super) fn pause_bar(limit_type: &str) -> Option<BarKind> {
     }
 }
 
+/// The time left until the reset; nothing without a reset time.
 fn until_text(resets_at: Option<i64>, now: i64) -> String {
+    resets_at.filter(|at| local(*at).is_some()).map(|at| time_left(at - now)).unwrap_or_default()
+}
+
+/// `bis Do 01:16`, for the hover text.
+fn clock_text(resets_at: Option<i64>, now: i64) -> String {
     match (resets_at.and_then(local), local(now)) {
         (Some(at), Some(now)) => reset_text(at, now),
         _ => String::new(),
@@ -62,19 +70,21 @@ fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now
                 label,
                 percent: Some(100),
                 text: until_text(Some(p.until.timestamp()), now),
+                hover: clock_text(Some(p.until.timestamp()), now),
                 tone: BarTone::Amber,
                 dim: false,
             },
             None => {
                 let only_scoped = view.is_some_and(|v| !has_bars(v) && !v.scoped.is_empty());
                 let key = if only_scoped { "limits.only_scoped" } else { "limits.no_data" };
-                CardBar { label, percent: None, text: tr(key), tone: BarTone::Cyan, dim: true }
+                CardBar { label, percent: None, text: tr(key), hover: String::new(), tone: BarTone::Cyan, dim: true }
             }
         };
     };
     // A pause wins over a passed reset: the merge keeps both flags on an old snapshot.
     let new_window = data.reset_passed && !data.paused;
     let percent = limit_percent(&data);
+    let mut hover = String::new();
     let text = if new_window {
         tr("limits.new_window")
     } else if data.stale && !data.paused {
@@ -84,9 +94,10 @@ fn card_bar(kind: BarKind, view: Option<&LimitsView>, pause: Option<&Pause>, now
     } else {
         // The log knows when a pause ends; the snapshot's window may be an older one.
         let paused_until = pause.filter(|_| data.paused).map(|p| p.until.timestamp());
+        hover = clock_text(paused_until.or(data.resets_at), now);
         until_text(paused_until.or(data.resets_at), now)
     };
-    CardBar { label, percent, text, tone: data.tone, dim: data.stale && !data.paused }
+    CardBar { label, percent, text, hover, tone: data.tone, dim: data.stale && !data.paused }
 }
 
 /// Session and week bar, in that order.
@@ -124,14 +135,6 @@ pub fn limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
     paint_bar(ui, bar, percent_font(bar.tone), 8.0);
 }
 
-/// [`limit_bar`] with a big figure and a thicker bar, for the details.
-pub fn big_limit_bar(ui: &mut egui::Ui, bar: &CardBar) {
-    let mut font = egui::TextStyle::Name(super::theme::BIG.into()).resolve(ui.style());
-    if bar.tone == BarTone::AmberStrong {
-        font.family = percent_font(bar.tone).family;
-    }
-    paint_bar(ui, bar, font, 14.0);
-}
 
 fn paint_bar(ui: &mut egui::Ui, bar: &CardBar, font: FontId, height: f32) {
     // A row is as high as its largest text from the start. Otherwise the label is centred in a
@@ -227,7 +230,8 @@ mod tests {
         let bar = CardBar {
             label: "Sitzung".into(),
             percent: Some(40),
-            text: "bis 12:10".into(),
+            text: "noch 2 h 14 min".into(),
+            hover: String::new(),
             tone: BarTone::Cyan,
             dim: false,
         };
@@ -244,7 +248,7 @@ mod tests {
 
     #[test]
     fn label_figure_and_note_share_one_centre_line() {
-        for draw in [limit_bar as fn(&mut egui::Ui, &CardBar), big_limit_bar] {
+        for draw in [limit_bar as fn(&mut egui::Ui, &CardBar)] {
             let centres = row_centres(draw);
             assert_eq!(centres.len(), 3);
             for c in &centres {

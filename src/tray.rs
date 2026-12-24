@@ -395,7 +395,7 @@ mod tests {
     fn tray_tooltip_shows_mode_and_today_cost() {
         let s = snapshot(1_230_000_000);
         let tip = tooltip(&tip_input(&s, ModeDisplay::Max, false));
-        assert!(tip.contains("Max") && tip.contains("$1.23"), "{tip}");
+        assert!(tip.contains("Max") && tip.contains("1,23 $"), "{tip}");
         assert!(tip.len() < 128, "Windows truncates tooltips at 127 characters: {tip}");
         // Without a report yet there is still a valid tooltip.
         let mut s = snapshot(0);
@@ -415,14 +415,14 @@ mod tests {
             s.report.as_mut().unwrap().today = today;
             s
         };
-        // Nothing could be priced: a dash and the incomplete hint, never "$0.00".
+        // Nothing could be priced: a dash and the incomplete hint, never "0,00 $".
         let all = with_today(Bucket { requests: 4, unpriced_requests: 4, ..Default::default() });
         let tip = tooltip(&tip_input(&all, ModeDisplay::Max, false));
-        assert!(tip.contains("heute –") && tip.contains("unvollständig") && !tip.contains("$0.00"), "{tip}");
+        assert!(tip.contains("heute –") && tip.contains("unvollständig") && !tip.contains("0,00 $"), "{tip}");
         // Partly unpriced: the (too low) number is shown with the hint.
         let part = with_today(Bucket { requests: 4, unpriced_requests: 1, cost_nano: 2_000_000_000, ..Default::default() });
         let tip = tooltip(&tip_input(&part, ModeDisplay::Max, false));
-        assert!(tip.contains("$2.00") && tip.contains("unvollständig"), "{tip}");
+        assert!(tip.contains("2,00 $") && tip.contains("unvollständig"), "{tip}");
         // Fully priced: no hint.
         let ok = with_today(Bucket { requests: 4, cost_nano: 2_000_000_000, ..Default::default() });
         assert!(!tooltip(&tip_input(&ok, ModeDisplay::Max, false)).contains("unvollständig"));
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(tip, "Cerberus Usage · Max (redirect active) · today $1.23 (estimated) · warning");
         // The same snapshot reads German under German, so a switch changes the next tooltip at once.
         let de = with_language("de", || tooltip(&tip_input(&s, ModeDisplay::Max, true)));
-        assert_eq!(de, "Cerberus Usage · Max (Umleitung aktiv) · heute $1.23 (geschätzt) · Warnung");
+        assert_eq!(de, "Cerberus Usage · Max (Umleitung aktiv) · heute 1,23 $ (geschätzt) · Warnung");
         let incomplete = Bucket { requests: 4, unpriced_requests: 1, cost_nano: 2_000_000_000, ..Default::default() };
         let mut part = snapshot(0);
         part.report.as_mut().unwrap().today = incomplete;

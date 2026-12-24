@@ -3,9 +3,8 @@
 use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 
 use super::theme::palette::{AMBER, CYAN, LINE, MUTED, NEUTRAL};
-use crate::format::format_date_by;
+use crate::format::{format_date_by, money};
 use crate::i18n::{tr, tr_args};
-use crate::pricing::format_usd;
 use crate::view::{DayBar, bar_fraction};
 
 const HEIGHT: f32 = 80.0;
@@ -29,7 +28,7 @@ pub fn bar_tooltip(bar: &DayBar) -> String {
     let mut text = if bar.unpriced_only {
         tr_args("chart.unpriced_day", &[("date", &date)])
     } else {
-        format!("{date} · {}", format_usd(bar.cost_nano))
+        format!("{date} · {}", money(bar.cost_nano))
     };
     if bar.free_requests > 0 {
         text.push_str(" · ");
@@ -159,8 +158,8 @@ mod tests {
 
     #[test]
     fn tooltip_has_date_and_cost() {
-        assert_eq!(bar_tooltip(&bar(25_970_000_000, false)), "05.11.2026 · $25.97");
-        assert_eq!(bar_tooltip(&bar(0, false)), "05.11.2026 · $0.00");
+        assert_eq!(bar_tooltip(&bar(25_970_000_000, false)), "05.11.2026 · 25,97 $");
+        assert_eq!(bar_tooltip(&bar(0, false)), "05.11.2026 · 0,00 $");
     }
 
     #[test]
@@ -201,10 +200,10 @@ mod tests {
     fn bar_tooltip_mentions_free_requests_only_when_present() {
         let mut b = bar(25_970_000_000, false);
         let without = bar_tooltip(&b);
-        assert_eq!(without, "05.11.2026 · $25.97");
+        assert_eq!(without, "05.11.2026 · 25,97 $");
         b.free_requests = 4;
         let with = bar_tooltip(&b);
-        assert_eq!(with, "05.11.2026 · $25.97 · 4 gratis");
+        assert_eq!(with, "05.11.2026 · 25,97 $ · 4 gratis");
         assert_ne!(with, without);
     }
 }

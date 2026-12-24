@@ -207,36 +207,8 @@ pub fn drawer_width(window_width: f32) -> f32 {
     if window_width >= 560.0 { 360.0 } else { window_width }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Growth {
-    pub target_height: f32,
-    pub added: f32,
-}
-
-/// Height to grow to when content needs more room; never beyond the work area, never when the
-/// user resized the window.
-pub fn grow_for_content(current: f32, needed: f32, work_area: f32, user_resized: bool) -> Option<Growth> {
-    if user_resized || needed <= current {
-        return None;
-    }
-    let target_height = needed.min(work_area);
-    let added = target_height - current;
-    if added <= 0.0 {
-        return None;
-    }
-    Some(Growth { target_height, added })
-}
-
-/// Returns only the height the app added; nothing when the user resized.
-pub fn shrink_after_collapse(current: f32, added: f32, user_resized: bool) -> Option<f32> {
-    if user_resized || added <= 0.0 {
-        return None;
-    }
-    Some(current - added)
-}
-
 /// Smallest window height the app ever sets (matches `with_min_inner_size`).
-pub const MIN_HEIGHT: f32 = 480.0;
+pub const MIN_HEIGHT: f32 = 420.0;
 /// Height reserved for the taskbar when the work area is derived from the monitor size.
 pub const TASKBAR_RESERVE: f32 = 48.0;
 /// How far the actual window size may differ from the requested one before it counts as a user resize.
@@ -264,78 +236,53 @@ pub fn grow_cap(monitor_height: Option<f32>, chrome: f32, window_top: Option<f32
     Some(cap.max(0.0))
 }
 
-/// What the window should do this frame.
+/// The height the window should get for content that needs `needed`; `None` when it stays. `cap`
+/// (see `grow_cap`) only limits growing: a window moved down the screen keeps its height.
+pub fn fit_height(current: f32, needed: f32, cap: Option<f32>) -> Option<f32> {
+    let target = if needed > current { needed.min(cap?).max(current) } else { needed.max(MIN_HEIGHT) };
+    ((target - current).abs() > RESIZE_TOLERANCE).then_some(target)
+}
+
+/// The user undid their resize (un-snapped the window, say): it has the app's last height again.
+pub fn resumes_auto(auto: Option<f32>, actual: f32) -> bool {
+    auto.is_some_and(|auto| (actual - auto).abs() <= RESIZE_TOLERANCE)
+}
+
+/// What a window height other than the requested one means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GrowAction {
-    None,
-    /// Measure the settled content and grow if it does not fit.
-    Grow,
-    /// Give back the height the app added.
-    Shrink,
+pub enum Resize {
+    /// Nothing to do.
+    Keep,
+    /// Take it as the new baseline.
+    Adopt,
+    /// The user chose a height: the app leaves it alone from now on.
+    User,
 }
 
-/// Decides when to measure. A content change is requested while the frame is already laid out, so the
-/// measurement waits one frame (`armed`) and, for opening, until the animation has finished.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GrowState {
-    want_grow: bool,
-    armed: bool,
-    want_shrink: bool,
-}
-
-impl GrowState {
-    /// Content got taller (opened, switched, rows expanded).
-    pub fn content_grew(&mut self) {
-        self.want_grow = true;
-        self.armed = false;
-        self.want_shrink = false;
+/// `before`: the height when the last request was made; `young`: that was a moment ago;
+/// `scale_changed`: the zoom or the monitor's scaling changed, which changes the height in points.
+pub fn judge_resize(
+    actual: f32,
+    requested: f32,
+    before: Option<f32>,
+    young: bool,
+    maximized: bool,
+    scale_changed: bool,
+) -> Resize {
+    let near = |a: f32, b: f32| (a - b).abs() <= RESIZE_TOLERANCE;
+    if maximized || near(actual, requested) {
+        return Resize::Keep;
     }
-
-    /// The detail is closing.
-    pub fn content_closing(&mut self) {
-        self.want_shrink = true;
-        self.want_grow = false;
-        self.armed = false;
+    if scale_changed {
+        return Resize::Adopt;
     }
-
-    /// Call once at the end of every frame with the detail openness (0..=1).
-    pub fn on_frame(&mut self, openness: f32) -> GrowAction {
-        if self.want_grow {
-            if !self.armed {
-                self.armed = true;
-                return GrowAction::None;
-            }
-            if openness >= 1.0 {
-                self.want_grow = false;
-                self.armed = false;
-                return GrowAction::Grow;
-            }
-        }
-        if self.want_shrink && openness <= 0.0 {
-            self.want_shrink = false;
-            return GrowAction::Shrink;
-        }
-        GrowAction::None
+    let Some(before) = before.filter(|_| young) else { return Resize::User };
+    if near(actual, before) {
+        return Resize::Keep;
     }
-
-    /// A grow or shrink is waiting for a later frame.
-    pub fn pending(&self) -> bool {
-        self.want_grow || self.want_shrink
-    }
-}
-
-/// `grow_for_content` with the work area possibly unknown and a result never below the current height.
-pub fn growth_for(current: f32, needed: f32, work_area: Option<f32>, user_resized: bool) -> Option<Growth> {
-    let work_area = work_area?;
-    let g = grow_for_content(current, needed, work_area, user_resized)?;
-    let target_height = g.target_height.max(current);
-    Some(Growth { target_height, added: target_height - current })
-}
-
-/// `shrink_after_collapse` clamped to the minimum height; `None` when nothing would change.
-pub fn shrink_to(current: f32, added: f32, user_resized: bool) -> Option<f32> {
-    let h = shrink_after_collapse(current, added, user_resized)?.max(MIN_HEIGHT);
-    (h < current).then_some(h)
+    // The system may give less than asked for, but not something else entirely.
+    let clamped = actual >= before.min(requested) && actual <= before.max(requested);
+    if clamped { Resize::Adopt } else { Resize::User }
 }
 
 #[cfg(test)]
@@ -382,7 +329,7 @@ mod tests {
         assert_eq!(mode_card(ModeDisplay::ApiKey).title, "API-Key");
         assert_eq!(mode_card(ModeDisplay::Unknown).title, "Modus unbekannt");
         assert_eq!(mode_card(ModeDisplay::Closed).title, "Obsidian geschlossen");
-        assert_eq!(mode_card(ModeDisplay::Closed).hint, "Starte Obsidian mit Max oder API-Key.");
+        assert_eq!(mode_card(ModeDisplay::Closed).hint, "Starte Obsidian mit Max, API-Key oder FreeLLM.");
     }
 
     #[test]
@@ -498,33 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn window_growth_never_exceeds_work_area() {
-        let g = grow_for_content(640.0, 900.0, 800.0, false).unwrap();
-        assert_eq!(g.target_height, 800.0);
-        assert_eq!(g.added, 160.0);
-        let g = grow_for_content(640.0, 700.0, 800.0, false).unwrap();
-        assert_eq!((g.target_height, g.added), (700.0, 60.0));
-        assert!(grow_for_content(640.0, 600.0, 800.0, false).is_none());
-        assert!(grow_for_content(640.0, 640.0, 800.0, false).is_none());
-        // Already at or above the work area: nothing to add.
-        assert!(grow_for_content(800.0, 900.0, 800.0, false).is_none());
-        assert!(grow_for_content(820.0, 900.0, 800.0, false).is_none());
-    }
-
-    #[test]
-    fn window_growth_respects_user_resize() {
-        assert!(grow_for_content(640.0, 900.0, 800.0, true).is_none());
-        assert!(shrink_after_collapse(800.0, 160.0, true).is_none());
-    }
-
-    #[test]
-    fn window_shrinks_only_by_what_it_added() {
-        assert_eq!(shrink_after_collapse(800.0, 160.0, false), Some(640.0));
-        assert_eq!(shrink_after_collapse(800.0, 0.0, false), None);
-        assert_eq!(shrink_after_collapse(800.0, -5.0, false), None);
-    }
-
-    #[test]
     fn work_area_is_monitor_minus_taskbar_or_unknown() {
         assert_eq!(work_area_height(Some(1080.0)), Some(1032.0));
         assert_eq!(work_area_height(None), None);
@@ -537,24 +457,6 @@ mod tests {
         assert!(!differs_from_request((481.5, 638.5), (480.0, 640.0)));
         assert!(differs_from_request((480.0, 643.0), (480.0, 640.0)));
         assert!(differs_from_request((500.0, 640.0), (480.0, 640.0)));
-    }
-
-    #[test]
-    fn growth_needs_a_known_work_area_and_never_goes_below_current() {
-        assert!(growth_for(640.0, 900.0, None, false).is_none());
-        let g = growth_for(640.0, 900.0, Some(800.0), false).unwrap();
-        assert_eq!((g.target_height, g.added), (800.0, 160.0));
-        assert!(growth_for(640.0, 900.0, Some(500.0), false).is_none());
-        assert!(growth_for(640.0, 900.0, Some(800.0), true).is_none());
-    }
-
-    #[test]
-    fn shrink_is_clamped_to_the_minimum_height() {
-        assert_eq!(shrink_to(800.0, 160.0, false), Some(640.0));
-        assert_eq!(shrink_to(560.0, 200.0, false), Some(MIN_HEIGHT));
-        assert_eq!(shrink_to(480.0, 200.0, false), None);
-        assert_eq!(shrink_to(800.0, 160.0, true), None);
-        assert_eq!(shrink_to(800.0, 0.0, false), None);
     }
 
     #[test]
@@ -588,54 +490,6 @@ mod tests {
         // Nonsensical top: plain cap.
         assert_eq!(grow_cap(Some(1080.0), 31.0, Some(-5000.0)), Some(1001.0));
         assert_eq!(grow_cap(Some(1080.0), 31.0, Some(5000.0)), Some(1001.0));
-    }
-
-    fn frames(g: &mut GrowState, openness: &[f32]) -> Vec<GrowAction> {
-        openness.iter().map(|o| g.on_frame(*o)).collect()
-    }
-
-    #[test]
-    fn grow_waits_a_frame_and_for_the_open_animation() {
-        use GrowAction::*;
-        let mut g = GrowState::default();
-        g.content_grew(); // clicked while closed
-        assert_eq!(frames(&mut g, &[0.0, 0.4, 1.0]), [None, None, Grow]);
-        assert_eq!(g.on_frame(1.0), None, "only once");
-        assert!(!g.pending());
-    }
-
-    #[test]
-    fn switching_the_detail_measures_the_frame_after_the_change() {
-        use GrowAction::*;
-        let mut g = GrowState::default();
-        g.content_grew(); // switched Guthaben -> Heute, still fully open
-        assert_eq!(g.on_frame(1.0), None, "same frame: old content");
-        assert_eq!(g.on_frame(1.0), Grow);
-    }
-
-    #[test]
-    fn expanding_rows_measures_the_frame_after_the_change() {
-        use GrowAction::*;
-        let mut g = GrowState::default();
-        assert_eq!(g.on_frame(1.0), None);
-        g.content_grew();
-        assert_eq!(frames(&mut g, &[1.0, 1.0, 1.0]), [None, Grow, None]);
-    }
-
-    #[test]
-    fn closing_shrinks_only_when_fully_closed_and_cancels_a_grow() {
-        use GrowAction::*;
-        let mut g = GrowState::default();
-        g.content_closing();
-        assert_eq!(frames(&mut g, &[0.7, 0.2, 0.0, 0.0]), [None, None, Shrink, None]);
-        let mut g = GrowState::default();
-        g.content_grew();
-        g.content_closing();
-        assert_eq!(frames(&mut g, &[0.5, 0.0]), [None, Shrink]);
-        let mut g = GrowState::default();
-        g.content_closing();
-        g.content_grew();
-        assert_eq!(frames(&mut g, &[0.0, 0.5, 1.0]), [None, None, Grow], "reopen cancels the shrink");
     }
 
     #[test]
@@ -676,5 +530,47 @@ mod tests {
         for marker in ["ANTHROPIC_AUTH_TOKEN", "obsidian.json", "freellm-windows.json"] {
             assert!(README.contains(marker), "README.md should mention {marker}");
         }
+    }
+
+    #[test]
+    fn the_window_follows_its_content() {
+        // Smaller content gives height back, taller content gets it, both within the limits.
+        assert_eq!(fit_height(640.0, 520.0, Some(900.0)), Some(520.0));
+        assert_eq!(fit_height(640.0, 800.0, Some(900.0)), Some(800.0));
+        assert_eq!(fit_height(640.0, 1200.0, Some(900.0)), Some(900.0));
+        assert_eq!(fit_height(640.0, 100.0, Some(900.0)), Some(MIN_HEIGHT));
+        assert_eq!(fit_height(640.0, 641.0, Some(900.0)), None, "within the tolerance");
+        // A window low on the screen is never made smaller because content got taller.
+        assert_eq!(fit_height(640.0, 800.0, Some(500.0)), None);
+        assert_eq!(fit_height(640.0, 800.0, None), None, "monitor unknown");
+    }
+
+    #[test]
+    fn a_window_that_is_tall_enough_is_not_shrunk_by_a_small_cap() {
+        // Dragged down the screen: the cap falls, the content has not changed.
+        assert_eq!(fit_height(800.0, 800.0, Some(500.0)), None);
+        assert_eq!(fit_height(800.0, 700.0, Some(500.0)), Some(700.0));
+    }
+
+    #[test]
+    fn only_a_resize_by_the_user_ends_the_auto_height() {
+        use Resize::{Adopt, Keep, User};
+        let judge = |actual, young, maximized, scaled| judge_resize(actual, 800.0, Some(600.0), young, maximized, scaled);
+        assert_eq!(judge(801.0, false, false, false), Keep);
+        assert_eq!(judge(1032.0, false, true, false), Keep, "maximized");
+        assert_eq!(judge(1032.0, true, true, false), Keep, "maximized right after a request");
+        assert_eq!(judge(727.0, false, false, true), Adopt, "zoom or another monitor");
+        assert_eq!(judge(600.0, true, false, false), Keep, "request not arrived yet");
+        assert_eq!(judge(750.0, true, false, false), Adopt, "clamped by the system");
+        assert_eq!(judge(950.0, true, false, false), User, "dragged right after a request");
+        assert_eq!(judge(500.0, true, false, false), User);
+        assert_eq!(judge(700.0, false, false, false), User);
+    }
+
+    #[test]
+    fn going_back_to_the_app_height_hands_it_back_to_the_app() {
+        assert!(resumes_auto(Some(640.0), 641.0));
+        assert!(!resumes_auto(Some(640.0), 900.0));
+        assert!(!resumes_auto(None, 640.0));
     }
 }

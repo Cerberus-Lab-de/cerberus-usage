@@ -26,7 +26,7 @@ use crate::analytics::{DEFAULT_API_INTERVAL, Http, UreqHttp};
 use crate::update::UpdateHttp;
 use crate::update_worker::spawn_update_checker;
 use crate::cards::{BalanceCard, api_card, balance_card, update_settings};
-use crate::format::{limits_tooltip, outcome_message, pause_text, unpriced_text};
+use crate::format::{limits_tooltip, money, outcome_message, pause_text, unpriced_text};
 use crate::i18n::{tr, tr_args};
 use crate::limits::{BarKind, LimitsState};
 use crate::limits_api::{LimitsEvent, PollTiming, spawn_poller};
@@ -45,8 +45,8 @@ use crate::config_store::{ConfigStore, KeyStore, MigrationResult, migrate_keys};
 use crate::secrets::{KeyringStore, SecretError, SecretStore, Slot, validate_key};
 use crate::tray::{CloseAction, Tray, TooltipInput, WindowControl, icon_state, tooltip};
 use crate::view::{
-    DetailKind, EscTarget, GrowAction, GrowState, differs_from_request, esc_may_close, esc_target, grow_cap, growth_for,
-    mode_card_for, shrink_to, toggle_detail,
+    DetailKind, EscTarget, esc_may_close, esc_target, fit_height, grow_cap, judge_resize, resumes_auto, Resize,
+    mode_card_for, toggle_detail,
 };
 use banners::{BannerAction, BannerEvent, BannerInput, BannerItem, banner_items, banner_strip, week_banner};
 use details::{DetailData, DetailView, animated_area, effective_tab};
@@ -276,6 +276,13 @@ impl AppState {
             settings_readable: false,
             settings_file_seen: false,
         }
+    }
+
+    /// A new state with all key flags already read.
+    pub fn with_keys(store: &dyn SecretStore) -> Self {
+        let mut state = Self::new();
+        state.refresh_keys(store);
+        state
     }
 
     /// Reads the key states again when the settings problem reported by the worker has changed (the
@@ -586,7 +593,9 @@ fn key_label(slot: Slot) -> String {
 
 /// An optional limit as it is typed into its field (`65.03`, empty for none).
 fn amount_input(nano: Option<u64>) -> String {
-    nano.map(|n| format_usd(n).trim_start_matches('$').to_string()).unwrap_or_default()
+    // The language's decimal mark, without grouping: `parse_usd_nano` takes "65,03" and "65.03".
+    let mark = if money(0).contains(',') { "," } else { "." };
+    nano.map(|n| format_usd(n).trim_start_matches('$').replace('.', mark)).unwrap_or_default()
 }
 
 /// Status line of a key slot. An unreadable store must not look like "no key".
@@ -609,7 +618,7 @@ pub fn key_status_line(stored: Option<bool>, undecryptable: bool) -> String {
 
 /// Cost cell of a table row. A row where no request had a price shows only the note, not "$0.00".
 pub fn cost_cell_text(b: &Bucket) -> String {
-    let usd = format_usd(b.cost_nano);
+    let usd = money(b.cost_nano);
     match unpriced_text(b.unpriced_requests) {
         Some(note) if b.cost_nano == 0 && b.unpriced_requests >= b.requests => note,
         Some(note) => format!("{usd} · {note}"),
@@ -1140,17 +1149,20 @@ pub struct CerberusApp {
     text_focused_last_frame: bool,
     /// Result messages shown directly under the settings field they belong to.
     notes: Notes,
-    /// Height the app added to the window for an open detail.
-    grown_by: f32,
-    /// The window size differs from what the app last asked for: the user resized it.
+    /// The user chose a window height of their own.
     user_resized: bool,
+    /// The height the app had asked for before the user chose one.
+    auto_height: Option<f32>,
+    /// Set by a second start; `logic` answers it.
+    show_asked: Arc<AtomicBool>,
+    was_visible: bool,
+    /// Pixels per point and when it last changed.
+    scale: Option<(f32, Option<Instant>)>,
     /// Inner size the app last asked for (or saw first).
     last_requested: Option<egui::Vec2>,
     /// The window size before the last request, to tell "not arrived yet" from "arrived differently".
     size_before_request: Option<egui::Vec2>,
     requested_at: Option<Instant>,
-    /// When to grow or give back height.
-    grow: GrowState,
     /// Last state of the update checker and its dialogs.
     update: updates::UpdateUi,
     /// The warning before keys are stored as plain text is open.
@@ -1184,6 +1196,11 @@ pub struct CerberusApp {
 
 /// A request younger than this may not have reached the window yet.
 const RESIZE_SETTLE: Duration = Duration::from_millis(500);
+const START_HEIGHT: f32 = 640.0;
+
+fn is_maximized(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false))
+}
 
 impl CerberusApp {
     fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> Self {
@@ -1252,9 +1269,7 @@ impl CerberusApp {
 
         // Read once here; the per-frame code only looks at the cached flags.
         let store = key_store(settings_path.as_deref());
-        let mut state = AppState::new();
-        (state.key_stored, state.key_undecryptable) = key_check(&*store, Slot::ApiKey);
-        (state.admin_key_stored, state.admin_key_undecryptable) = key_check(&*store, Slot::AdminKey);
+        let mut state = AppState::with_keys(&*store);
         state.settings_path = settings_path.clone();
         let data_move = crate::data_dir::take_startup_move().as_ref().and_then(data_move_notice_text);
         let notice_text = [data_move, move_notice_text(&failed_moves)].into_iter().flatten().collect::<Vec<_>>().join(" ");
@@ -1312,12 +1327,14 @@ impl CerberusApp {
             drawer_scroll: None,
             text_focused_last_frame: false,
             notes: Notes::new(),
-            grown_by: 0.0,
             user_resized: false,
+            auto_height: None,
+            show_asked: Arc::default(),
+            was_visible: true,
+            scale: None,
             last_requested: None,
             size_before_request: None,
             requested_at: None,
-            grow: GrowState::default(),
             update: updates::UpdateUi::new(update_tx, update_rx, launch_flag),
             plaintext_confirm_open: false,
             installer: crate::freellm_install::Installer::new(Arc::new(crate::freellm_install::RealBackend)),
@@ -1527,6 +1544,16 @@ impl CerberusApp {
 impl eframe::App for CerberusApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        // Answered from here, so a second start learns whether this thread is alive.
+        if self.show_asked.swap(false, Ordering::SeqCst) {
+            crate::single_instance::signal(crate::single_instance::APP_SHOWN_EVENT);
+        }
+        // Opened again from the tray: the height follows the content again.
+        let visible = self.control.is_visible();
+        if visible && !self.was_visible {
+            self.user_resized = false;
+        }
+        self.was_visible = visible;
         // Close handling lives here, not in `ui`: eframe skips `ui` while the window is minimized or
         // hidden, and a close request then must still hide the window instead of ending the app.
         self.control.set_minimized(ctx.input(|i| i.viewport().minimized.unwrap_or(false)));
@@ -1584,6 +1611,10 @@ impl eframe::App for CerberusApp {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(12))).show(
             ui,
             |ui| {
+                // The drawer covers this: nothing behind it may take the focus or a click.
+                if self.drawer_open {
+                    ui.disable();
+                }
                 let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     self.draw(ui, &ctx);
                 });
@@ -1640,12 +1671,8 @@ impl CerberusApp {
         }
         self.detail = new;
         self.detail_view.rows_expanded = false;
-        match new {
-            Some(kind) => {
-                self.detail_view.tab = effective_tab(kind, self.detail_view.tab);
-                self.grow.content_grew();
-            }
-            None => self.grow.content_closing(),
+        if let Some(kind) = new {
+            self.detail_view.tab = effective_tab(kind, self.detail_view.tab);
         }
     }
 
@@ -1691,37 +1718,37 @@ impl CerberusApp {
         }
     }
 
-    /// Compares the window with what the app asked for. A size that differs long after a request is a
-    /// user resize: the app re-baselines on it (nothing to give back, grows are relative to the user's
-    /// size from then on). A size that arrives differently right after a request is an OS clamp or DPI
-    /// rounding: adopted without counting as a user resize.
+    /// Notices when the user chose a window height (see `judge_resize`).
     fn track_window_size(&mut self, ctx: &egui::Context) {
-        self.user_resized = false;
+        note_scale(&mut self.scale, ctx);
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            return;
+        }
         let Some(rect) = ctx.input(|i| i.viewport().inner_rect) else { return };
         let actual = rect.size();
         let Some(requested) = self.last_requested else {
             self.last_requested = Some(actual);
             return;
         };
-        if !differs_from_request((actual.x, actual.y), (requested.x, requested.y)) {
+        let young = self.requested_at.is_some_and(|at| at.elapsed() < RESIZE_SETTLE);
+        let scaled = self.scale.and_then(|(_, at)| at).is_some_and(|at| at.elapsed() < RESIZE_SETTLE);
+        if self.user_resized && !young && resumes_auto(self.auto_height, actual.y) {
+            self.user_resized = false;
+            self.last_requested = Some(actual);
             return;
         }
-        let young = self.requested_at.is_some_and(|at| at.elapsed() < RESIZE_SETTLE);
-        if young {
-            let waiting = self
-                .size_before_request
-                .is_some_and(|before| !differs_from_request((actual.x, actual.y), (before.x, before.y)));
-            if !waiting {
-                // Arrived, but smaller or larger than asked: the OS clamped it.
-                let lost = (requested.y - actual.y).max(0.0);
-                self.grown_by = (self.grown_by - lost).max(0.0);
+        let before = self.size_before_request.map(|s| s.y);
+        match judge_resize(actual.y, requested.y, before, young, is_maximized(ctx), scaled) {
+            Resize::Keep => {}
+            Resize::Adopt => self.last_requested = Some(actual),
+            Resize::User => {
+                if !self.user_resized {
+                    self.auto_height = Some(requested.y);
+                }
+                self.user_resized = true;
                 self.last_requested = Some(actual);
             }
-            return;
         }
-        self.user_resized = true;
-        self.last_requested = Some(actual);
-        self.grown_by = 0.0;
     }
 
     fn request_height(&mut self, ctx: &egui::Context, current: egui::Vec2, height: f32) {
@@ -1732,39 +1759,32 @@ impl CerberusApp {
         self.requested_at = Some(Instant::now());
     }
 
-    /// After the content settled (a frame after a change, the animation finished) the window grows to fit
-    /// it, never past the work area and never when the user is resizing; after the detail has fully
-    /// closed the window gives back what it added.
+    /// Makes the window as high as its content, within the work area. Not while the user has set a
+    /// height of their own, not before the figures are there and not while a detail is animating.
     fn fit_window(&mut self, ctx: &egui::Context, content_height: f32, scroll_height: f32) {
-        let action = self.grow.on_frame(self.detail_openness);
-        let still = self.detail_openness >= 1.0 || self.detail_openness <= 0.0;
-        if self.grow.pending() && still {
-            // Not animating, so egui would not draw the frame that does the measuring.
-            ctx.request_repaint();
+        let animating = self.detail_openness > 0.0 && self.detail_openness < 1.0;
+        let ready = self.state.snapshot.as_ref().is_some_and(|s| s.report.is_some());
+        if self.user_resized || animating || !ready || is_maximized(ctx) {
+            return;
+        }
+        if let Some(left) = self.requested_at.and_then(|at| RESIZE_SETTLE.checked_sub(at.elapsed())) {
+            ctx.request_repaint_after(left);
+            return;
         }
         let Some(rect) = ctx.input(|i| i.viewport().inner_rect) else { return };
         let (size, current) = (rect.size(), rect.height());
-        match action {
-            GrowAction::None => {}
-            GrowAction::Grow => {
-                let needed = current - scroll_height + content_height;
-                let (monitor, top, chrome) = ctx.input(|i| {
-                    let v = i.viewport();
-                    let chrome = v.outer_rect.map(|o| (o.height() - current).max(0.0));
-                    (v.monitor_size.map(|m| m.y), v.outer_rect.map(|o| o.min.y), chrome)
-                });
-                let cap = grow_cap(monitor, chrome.unwrap_or(0.0), top);
-                if let Some(growth) = growth_for(current, needed, cap, self.user_resized) {
-                    self.grown_by += growth.added;
-                    self.request_height(ctx, size, growth.target_height);
-                }
-            }
-            GrowAction::Shrink => {
-                if let Some(height) = shrink_to(current, self.grown_by, self.user_resized) {
-                    self.request_height(ctx, size, height);
-                }
-                self.grown_by = 0.0;
-            }
+        let (monitor, top, chrome) = ctx.input(|i| {
+            let v = i.viewport();
+            let chrome = v.outer_rect.map(|o| (o.height() - current).max(0.0));
+            (v.monitor_size.map(|m| m.y), v.outer_rect.map(|o| o.min.y), chrome)
+        });
+        let mut needed = current - scroll_height + content_height;
+        // The settings drawer is a long list: give it at least the start height.
+        if self.drawer_open {
+            needed = needed.max(START_HEIGHT);
+        }
+        if let Some(height) = fit_height(current, needed, grow_cap(monitor, chrome.unwrap_or(0.0), top)) {
+            self.request_height(ctx, size, height);
         }
     }
 
@@ -1781,6 +1801,7 @@ impl CerberusApp {
                         self.state.mode_mixed,
                     ),
             cockpit::highlighted(self.state.mode, paused),
+            self.state.mode != ModeDisplay::Closed,
             self.state.launching,
             self.update.start_block_reason().as_deref(),
             Some(cockpit::VaultPick { list: &self.state.vaults, selected: &mut self.state.selected_vault }),
@@ -1826,17 +1847,24 @@ impl CerberusApp {
                     if cockpit::limits_card(ui, &bars, pause.as_deref(), self.detail == Some(DetailKind::Max)).clicked() {
                         clicked = Some(DetailKind::Max);
                     }
+                    let data = DetailData {
+                        report,
+                        balance: &balance_view,
+                        balance_error,
+                        api_note: api_note.as_deref(),
+                        limits: self.limits.view(),
+                        limits_api: self.limits.api_state(),
+                    };
+                    // The Max details belong to the card above, the others to the tiles below.
+                    if self.detail_shown == Some(DetailKind::Max) {
+                        let view = &mut self.detail_view;
+                        area_out = animated_area(ui, egui::Id::unique("detail-area"), t, |ui| {
+                            details::show(ui, DetailKind::Max, &data, view)
+                        });
+                    }
                     let figures = cockpit::figures(report, &balance_view, issue, Local::now().date_naive());
                     clicked = cockpit::figure_cards(ui, &figures, self.detail).or(clicked);
-                    if let Some(kind) = self.detail_shown {
-                        let data = DetailData {
-                            report,
-                            balance: &balance_view,
-                            balance_error,
-                            api_note: api_note.as_deref(),
-                            limits: self.limits.view(),
-                            limits_api: self.limits.api_state(),
-                        };
+                    if let Some(kind) = self.detail_shown.filter(|k| *k != DetailKind::Max) {
                         let view = &mut self.detail_view;
                         area_out = animated_area(ui, egui::Id::unique("detail-area"), t, |ui| {
                             details::show(ui, kind, &data, view)
@@ -1848,13 +1876,8 @@ impl CerberusApp {
         if let Some(kind) = clicked {
             self.set_detail(toggle_detail(self.detail, kind));
         }
-        if let Some(out) = area_out {
-            if out.open_drawer {
-                self.open_drawer(ctx, Some(Section::Balance));
-            }
-            if out.layout_changed && self.detail.is_some() {
-                self.grow.content_grew();
-            }
+        if area_out.is_some_and(|out| out.open_drawer) {
+            self.open_drawer(ctx, Some(Section::Balance));
         }
 
         cockpit::api_line(ui, &api);
@@ -1914,6 +1937,23 @@ impl CerberusApp {
 
 // ---- startup -------------------------------------------------------------------------------------
 
+/// The smallest window, in points.
+const MIN_SIZE: egui::Vec2 = egui::vec2(420.0, crate::view::MIN_HEIGHT);
+
+/// Keeps the scale of the last change. The system holds the minimum size in pixels, so it is sent
+/// again then; otherwise it would clamp a smaller request, which reads like a resize by the user.
+fn note_scale(seen: &mut Option<(f32, Option<Instant>)>, ctx: &egui::Context) {
+    let scale = ctx.pixels_per_point();
+    match *seen {
+        None => *seen = Some((scale, None)),
+        Some((old, _)) if old != scale => {
+            *seen = Some((scale, Some(Instant::now())));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MIN_SIZE));
+        }
+        Some(_) => {}
+    }
+}
+
 fn data_dir() -> PathBuf {
     crate::data_dir::data_dir_or_temp()
 }
@@ -1925,8 +1965,8 @@ pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cerberus Usage")
-            .with_inner_size([480.0, 640.0])
-            .with_min_inner_size([420.0, 480.0])
+            .with_inner_size([480.0, START_HEIGHT])
+            .with_min_inner_size(MIN_SIZE)
             .with_icon(icon.clone()),
         ..Default::default()
     };
@@ -1936,6 +1976,14 @@ pub fn run() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = CerberusApp::new(cc, &icon);
             app.start_limits(cc.egui_ctx.clone());
+            let (control, ctx) = (app.control.clone(), cc.egui_ctx.clone());
+            let asked = app.show_asked.clone();
+            // Before listening, so the first question already finds it.
+            crate::single_instance::hold_answer(crate::single_instance::APP_SHOWN_EVENT);
+            crate::single_instance::listen(crate::single_instance::APP_SHOW_EVENT, move || {
+                asked.store(true, Ordering::SeqCst);
+                control.show(&ctx);
+            });
             Ok(Box::new(app))
         }),
     )
@@ -2540,9 +2588,9 @@ mod tests {
         let row = |cost_nano, requests, unpriced_requests| Bucket { cost_nano, requests, unpriced_requests, ..Bucket::default() };
         assert_eq!(cost_cell_text(&row(0, 3, 3)), "3 Anfragen nicht bewertet");
         assert_eq!(cost_cell_text(&row(0, 1, 1)), "1 Anfrage nicht bewertet");
-        assert_eq!(cost_cell_text(&row(1_230_000_000, 5, 2)), "$1.23 · 2 Anfragen nicht bewertet");
-        assert_eq!(cost_cell_text(&row(1_230_000_000, 5, 0)), "$1.23");
-        assert_eq!(cost_cell_text(&row(0, 5, 0)), "$0.00", "all priced but free stays a number");
+        assert_eq!(cost_cell_text(&row(1_230_000_000, 5, 2)), "1,23 $ · 2 Anfragen nicht bewertet");
+        assert_eq!(cost_cell_text(&row(1_230_000_000, 5, 0)), "1,23 $");
+        assert_eq!(cost_cell_text(&row(0, 5, 0)), "0,00 $", "all priced but free stays a number");
     }
 
     #[test]
@@ -2665,7 +2713,7 @@ mod tests {
         // The file gets repaired outside; untouched fields follow it.
         std::fs::write(&path, r#"{"monthly_budget_nano": 20000000000, "low_balance_nano": 5000000000}"#).unwrap();
         st.reload_settings();
-        assert_eq!((st.budget_input.as_str(), st.low_balance_input.as_str()), ("20.00", "5.00"));
+        assert_eq!((st.budget_input.as_str(), st.low_balance_input.as_str()), ("20,00", "5,00"));
 
         // Saving only the budget field leaves the other limit as in the file.
         st.budget_input = "30".into();
@@ -2687,8 +2735,28 @@ mod tests {
     fn amount_field_text_round_trips_through_the_parser() {
         assert_eq!(amount_input(None), "");
         let typed = amount_input(Some(20_500_000_000));
-        assert_eq!(typed, "20.50");
-        assert_eq!(crate::cards::parse_usd_nano(&typed), Ok(20_500_000_000));
+        assert_eq!(typed, "20,50");
+        for nano in [0, 10_000_000, 20_500_000_000, 1_234_500_000_000, 1_234_567_890_000_000] {
+            assert_eq!(crate::cards::parse_usd_nano(&amount_input(Some(nano))), Ok(nano), "{nano}");
+        }
+    }
+
+    #[test]
+    fn a_scale_change_sends_the_minimum_size_again() {
+        let ctx = egui::Context::default();
+        let mut seen = None;
+        let mut frame = |zoom: f32| {
+            ctx.set_zoom_factor(zoom);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| note_scale(&mut seen, ui.ctx()));
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|c| *c == egui::ViewportCommand::MinInnerSize(MIN_SIZE))
+        };
+        assert!(!frame(1.0), "the window was created with it");
+        assert!(!frame(1.0));
+        assert!(frame(0.8), "stored in pixels, so it has to follow the scale");
     }
 
     // ---- Task 10: shared poller state -----------------------------------------------------------
@@ -2955,7 +3023,7 @@ mod tests {
         theme::apply(&ctx);
         let card = crate::view::mode_card(crate::view::ModeDisplay::Closed);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            cockpit::mode_card_ui(ui, card.clone(), None, None, None, Some(cockpit::VaultPick { list: &vaults, selected: &mut selected }), None);
+            cockpit::mode_card_ui(ui, card.clone(), None, false, None, None, Some(cockpit::VaultPick { list: &vaults, selected: &mut selected }), None);
         });
         out.textures_delta.clear();
         assert_eq!(selected.as_deref(), Some(vault_path));
@@ -3101,5 +3169,36 @@ mod tests {
         let paths = || Some(ClaudePaths { settings: dir.path().join("settings.json"), credentials: dir.path().join("none.json") });
         let (flag, rx) = start(paths(), false);
         assert!(!flag.load(Ordering::SeqCst) && rx.is_some(), "spawned, but idle while off");
+    }
+
+    #[derive(Default)]
+    struct CountingStore(std::cell::Cell<u32>);
+
+    impl SecretStore for CountingStore {
+        fn get(&self, _s: Slot) -> Result<Option<String>, SecretError> {
+            self.0.set(self.0.get() + 1);
+            Ok(None)
+        }
+        fn set(&self, _s: Slot, _v: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+        fn delete(&self, _s: Slot) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn all_three_keys_are_read_at_start() {
+        let store = CountingStore::default();
+        let s = AppState::with_keys(&store);
+        assert_eq!(store.0.get(), 3);
+        assert!(s.freellm_key_stored.is_some(), "FreeLLM was left unread: {:?}", s.freellm_key_stored);
+    }
+
+    #[test]
+    fn an_amount_field_uses_the_decimal_mark_of_the_language() {
+        assert_eq!(amount_input(Some(65_030_000_000)), "65,03");
+        assert_eq!(amount_input(Some(1_234_500_000_000)), "1234,50", "no grouping: the parser rejects it");
+        assert_eq!(amount_input(None), "");
     }
 }

@@ -28,6 +28,29 @@ pub fn format_count(n: u64) -> String {
     out
 }
 
+/// An amount of nano-USD the way the language writes money: `0,65 $` or `$0.65`.
+pub fn money(nano: u64) -> String {
+    let plain = crate::pricing::format_usd(nano);
+    let (whole, cents) = plain.trim_start_matches('$').split_once('.').unwrap_or(("0", "00"));
+    let whole = format_count(whole.parse().unwrap_or(0));
+    tr_args("format.money", &[("whole", &whole), ("cents", cents)])
+}
+
+/// The time until a reset, in the two largest units: `noch 2 h 14 min`.
+pub fn time_left(secs: i64) -> String {
+    let minutes = (secs.max(0) + 59) / 60;
+    let minutes = minutes.max(1);
+    let (days, hours, rest) = (minutes / 1440, minutes % 1440 / 60, minutes % 60);
+    let n = |v: i64| v.to_string();
+    if days > 0 {
+        tr_args("limits.left.days", &[("d", &n(days)), ("h", &n(hours))])
+    } else if hours > 0 {
+        tr_args("limits.left.hours", &[("h", &n(hours)), ("m", &n(rest))])
+    } else {
+        tr_args("limits.left.minutes", &[("m", &n(rest))])
+    }
+}
+
 /// Formats `t` with the pattern stored under `key`. A pattern from a language file can be invalid
 /// (chrono then fails while formatting) or missing, so `fallback` is used instead of panicking.
 pub fn format_time_by<Tz: TimeZone>(t: &DateTime<Tz>, key: &str, fallback: &str) -> String
@@ -496,5 +519,20 @@ mod tests {
             assert_eq!(format_time_by(&t, "format.no_such_pattern", "%m-%d"), "11-12");
             assert_eq!(format_count(1234), "1'234");
         });
+    }
+
+    #[test]
+    fn money_is_written_the_way_the_language_does() {
+        assert_eq!(money(650_000_000), "0,65 $");
+        assert_eq!(money(12_345_670_000_000), "12.345,67 $");
+        assert_eq!(money(0), "0,00 $");
+    }
+
+    #[test]
+    fn a_reset_is_named_as_the_time_left() {
+        assert_eq!(time_left(30), "noch 1 min");
+        assert_eq!(time_left(59 * 60), "noch 59 min");
+        assert_eq!(time_left(2 * 3600 + 14 * 60), "noch 2 h 14 min");
+        assert_eq!(time_left(3 * 86_400 + 4 * 3600 + 59 * 60), "noch 3 T 4 h");
     }
 }

@@ -12,14 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Local, Utc};
 use eframe::egui::{
-    self, Align, Layout, Margin, Order, RichText, Sense, Shadow, Stroke, vec2,
+    self, Align, CornerRadius, Layout, Margin, Order, RichText, Sense, Shadow, Stroke, StrokeKind, vec2,
 };
 
-use super::theme::palette::{AMBER, BG, CYAN, MUTED, TEXT};
+use super::theme::palette::{AMBER, BG, CYAN, LINE, MUTED, PANEL, TEXT};
 use super::details::api_state_text;
 use super::{CerberusApp, Notice, NoticeKind, amount_input, data_dir, key_field_id, key_status_line, wipe_key_field};
 use crate::settings::LimitsChoice;
-use crate::format::format_time_by;
+use crate::format::{format_time_by, money};
 use crate::freellm;
 use crate::i18n::{tr, tr_args};
 use crate::limits_api::ApiState;
@@ -29,7 +29,6 @@ use crate::cards::{
 };
 use crate::paths::{self, real_env};
 use crate::paths_ui::{PathsAction, RowNote};
-use crate::pricing::format_usd;
 use crate::secrets::Slot;
 use crate::settings::{Settings, TopUp};
 use crate::statusline_setup::{self, BRIDGE_EXE, InstallOutcome, RemoveOutcome, SetupError, StatusLineState};
@@ -376,9 +375,48 @@ fn freellm_url_field_id() -> egui::Id {
     egui::Id::unique("drawer-freellm-url")
 }
 
-fn section_title(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add_space(8.0);
-    ui.add(egui::Label::new(RichText::new(text.to_uppercase()).size(11.0).strong().color(CYAN)))
+/// One collapsible card of the drawer. `force_open` opens it for this frame. Returns the card and how
+/// far it is open (0 to 1).
+fn section(
+    ui: &mut egui::Ui,
+    key: &str,
+    title: &str,
+    force_open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) -> (egui::Response, f32) {
+    let mut openness = 0.0;
+    let card = egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let response = egui::CollapsingHeader::new(RichText::new(title.to_uppercase()).size(11.0).strong().color(CYAN))
+                .id_salt(("drawer-section", key))
+                .open(force_open.then_some(true))
+                .show_unindented(ui, |ui| {
+                    ui.add_space(2.0);
+                    body(ui);
+                });
+            openness = response.openness;
+            let header = response.header_response;
+            if header.hovered() || header.has_focus() {
+                let ring = header.rect.expand2(vec2(4.0, 2.0));
+                ui.painter().rect_stroke(ring, CornerRadius::same(6), Stroke::new(1.5, CYAN), StrokeKind::Inside);
+            }
+        })
+        .response;
+    (card, openness)
+}
+
+/// The end of a long path: its folder and file name.
+fn short_path(path: &Path) -> PathBuf {
+    let parts: Vec<_> = path.components().collect();
+    match parts.len() {
+        0..=3 => path.to_path_buf(),
+        n => std::iter::once(std::ffi::OsStr::new("…")).chain(parts[n - 2..].iter().map(|c| c.as_os_str())).collect(),
+    }
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
@@ -829,7 +867,11 @@ impl CerberusApp {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         // Footer first (bottom-up), so the scroll area takes the rest.
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add(egui::Label::new(RichText::new(footer_text(self.state.settings_path.as_deref(), self.state.settings.keys_plaintext)).size(11.0).color(MUTED)));
+            let full = self.state.settings_path.as_deref();
+            let plain = self.state.settings.keys_plaintext;
+            let shown = footer_text(full.map(short_path).as_deref(), plain);
+            ui.add(egui::Label::new(RichText::new(shown).size(11.0).color(MUTED)))
+                .on_hover_text(footer_text(full, plain));
             ui.add(egui::Separator::default().spacing(4.0));
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.horizontal(|ui| {
@@ -864,79 +906,77 @@ impl CerberusApp {
             warn(ui, &tr("drawer.no_localappdata"));
         }
 
-        // -- Language
-        section_title(ui, &tr("drawer.section.language"));
-        self.draw_language_section(ui);
+        section(ui, "language", &tr("drawer.section.language"), false, |ui| self.draw_language_section(ui));
 
-        // -- Keys
-        section_title(ui, &tr("drawer.section.keys"));
-        ui.label(tr("drawer.api_key"));
-        self.draw_key_row(ui, Slot::ApiKey, "sk-ant-…");
-        hint(ui, &tr_args("drawer.api_key.hint", &[("button", &tr("tile.api.title"))]));
-        ui.add_space(6.0);
-        ui.label(tr("drawer.admin_key"));
-        self.draw_key_row(ui, Slot::AdminKey, "sk-ant-admin01-…");
-        hint(ui, &tr("drawer.admin_key.hint"));
-        ui.add_space(6.0);
-        ui.add_enabled_ui(can_save, |ui| {
-            let mut on = self.state.settings.keys_plaintext;
-            if ui.checkbox(&mut on, tr("drawer.plaintext.checkbox")).changed() {
-                if on {
-                    self.plaintext_confirm_open = true;
-                } else {
-                    self.apply_plaintext(false);
+        section(ui, "keys", &tr("drawer.section.keys"), false, |ui| {
+            ui.label(tr("drawer.api_key"));
+            self.draw_key_row(ui, Slot::ApiKey, "sk-ant-…");
+            hint(ui, &tr_args("drawer.api_key.hint", &[("button", &tr("tile.api.title"))]));
+            ui.add_space(6.0);
+            ui.label(tr("drawer.admin_key"));
+            self.draw_key_row(ui, Slot::AdminKey, "sk-ant-admin01-…");
+            hint(ui, &tr("drawer.admin_key.hint"));
+            ui.add_space(6.0);
+            ui.add_enabled_ui(can_save, |ui| {
+                let mut on = self.state.settings.keys_plaintext;
+                if ui.checkbox(&mut on, tr("drawer.plaintext.checkbox")).changed() {
+                    if on {
+                        self.plaintext_confirm_open = true;
+                    } else {
+                        self.apply_plaintext(false);
+                    }
                 }
+            });
+            hint(ui, &plaintext_hint());
+            field_note(ui, self.note(NoteKey::Plaintext));
+        });
+
+        section(ui, "freellm", &tr("drawer.section.freellm"), false, |ui| self.draw_freellm_section(ui, can_save));
+
+        section(ui, "vaults", &tr("drawer.section.vaults"), false, |ui| self.draw_vaults_section(ui, can_save));
+
+        let to_balance = self.drawer_scroll == Some(Section::Balance);
+        let (balance, openness) = section(ui, "balance", &tr("drawer.section.balance"), to_balance, |ui| {
+            ui.add_enabled_ui(can_save, |ui| self.draw_balance_section(ui));
+        });
+        if to_balance {
+            // Scroll along while the card opens: before that there is little to scroll.
+            balance.scroll_to_me(Some(Align::TOP));
+            if openness >= 1.0 {
+                self.drawer_scroll = None;
+            }
+        }
+
+        section(ui, "limits", &tr("drawer.section.limits"), false, |ui| {
+            ui.add_enabled_ui(can_save, |ui| self.draw_limits_section(ui));
+            let api = self.state.snapshot.as_ref().and_then(|s| s.api.as_ref());
+            if let Some(text) = inert_limits_hint(api) {
+                warn(ui, &text);
             }
         });
-        hint(ui, &plaintext_hint());
-        field_note(ui, self.note(NoteKey::Plaintext));
 
-        // -- FreeLLM
-        section_title(ui, &tr("drawer.section.freellm"));
-        self.draw_freellm_section(ui, can_save);
+        section(ui, "max-limits", &tr("drawer.section.max_limits"), false, |ui| {
+            self.draw_max_limits_section(ui, can_save)
+        });
 
-        // -- Vaults
-        section_title(ui, &tr("drawer.section.vaults"));
-        self.draw_vaults_section(ui, can_save);
+        section(ui, "paths", &tr("ui.paths"), false, |ui| {
+            let notes = [self.notes.get(&NoteKey::Obsidian), self.notes.get(&NoteKey::Logs)]
+                .map(|n| n.map(|n| RowNote { error: n.kind == NoticeKind::Error, text: n.text.as_str() }));
+            // `notes` borrows `self.notes`; the action is applied after the borrow ends.
+            let action = self.paths.draw(ui, can_save, notes);
+            if let Some(action) = action {
+                self.apply_paths_action(ui.ctx(), action);
+            }
+        });
 
-        // -- Balance
-        let title = section_title(ui, &tr("drawer.section.balance"));
-        if self.drawer_scroll == Some(Section::Balance) {
-            self.drawer_scroll = None;
-            title.scroll_to_me(Some(Align::TOP));
-        }
-        ui.add_enabled_ui(can_save, |ui| self.draw_balance_section(ui));
-
-        // -- Limits
-        section_title(ui, &tr("drawer.section.limits"));
-        ui.add_enabled_ui(can_save, |ui| self.draw_limits_section(ui));
-        let api = self.state.snapshot.as_ref().and_then(|s| s.api.as_ref());
-        if let Some(text) = inert_limits_hint(api) {
-            warn(ui, &text);
-        }
-
-        // -- Max limits
-        section_title(ui, &tr("drawer.section.max_limits"));
-        self.draw_max_limits_section(ui, can_save);
-
-        // -- Paths
-        section_title(ui, &tr("ui.paths"));
-        let notes = [self.notes.get(&NoteKey::Obsidian), self.notes.get(&NoteKey::Logs)]
-            .map(|n| n.map(|n| RowNote { error: n.kind == NoticeKind::Error, text: n.text.as_str() }));
-        // `notes` borrows `self.notes`; the action is applied after the borrow ends.
-        let action = self.paths.draw(ui, can_save, notes);
-        if let Some(action) = action {
-            self.apply_paths_action(ui.ctx(), action);
-        }
-
-        // -- About
-        section_title(ui, &tr("drawer.section.about"));
-        let launch_running = self.launch_running();
-        let check_updates = self.state.settings.check_updates;
-        if let Some(on) = self.update.draw_about(ui, check_updates, can_save, !broken, launch_running) {
-            self.apply_check_updates(on);
-        }
-        field_note(ui, self.note(NoteKey::Updates));
+        section(ui, "about", &tr("drawer.section.about"), false, |ui| {
+            let launch_running = self.launch_running();
+            let check_updates = self.state.settings.check_updates;
+            if let Some(on) = self.update.draw_about(ui, check_updates, can_save, !broken, launch_running) {
+                self.apply_check_updates(on);
+            }
+            field_note(ui, self.note(NoteKey::Updates));
+        });
         ui.add_space(8.0);
     }
 
@@ -1134,7 +1174,7 @@ impl CerberusApp {
         for topup in &topups {
             ui.horizontal_wrapped(|ui| {
                 let date = format_time_by(&topup.at.with_timezone(&Local), "format.date", "%Y-%m-%d");
-                ui.label(format!("{date} · {}", format_usd(topup.amount_nano)));
+                ui.label(format!("{date} · {}", money(topup.amount_nano)));
                 if ui.small_button(tr("button.remove")).clicked() {
                     action = Some(SettingsAction::Remove(topup.clone()));
                 }
@@ -1142,7 +1182,7 @@ impl CerberusApp {
         }
         field_note(ui, self.note(NoteKey::TopUps));
         ui.horizontal_wrapped(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.state.topup_input).hint_text("10").desired_width(120.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.state.topup_input).hint_text(tr_args("drawer.example", &[("value", "10")])).desired_width(120.0));
             // A top-up is added on Enter or the button, never on blur: half-typed text must not become money.
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let add = ui.button(tr("button.add")).clicked();
@@ -1164,7 +1204,7 @@ impl CerberusApp {
 
         ui.label(tr("drawer.budget.label"));
         let st = &mut self.state;
-        if amount_field(ui, &mut st.budget_input, &mut st.budget_edited, &budget_now, "20") {
+        if amount_field(ui, &mut st.budget_input, &mut st.budget_edited, &budget_now, &tr_args("drawer.example", &[("value", "20")])) {
             action = Some(SettingsAction::Budget);
         }
         field_note(ui, self.notes.get(&NoteKey::Budget));
@@ -1172,7 +1212,7 @@ impl CerberusApp {
         ui.add_space(4.0);
         ui.label(tr("drawer.low_balance.label"));
         let st = &mut self.state;
-        if amount_field(ui, &mut st.low_balance_input, &mut st.low_balance_edited, &low_now, "10") {
+        if amount_field(ui, &mut st.low_balance_input, &mut st.low_balance_edited, &low_now, &tr_args("drawer.example", &[("value", "10")])) {
             action = Some(SettingsAction::LowBalance);
         }
         field_note(ui, self.notes.get(&NoteKey::LowBalance));
@@ -1314,6 +1354,13 @@ mod tests {
         assert!(dir.is_dir());
         assert_eq!(cmd.get_args().count(), 1);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_long_path_is_shown_by_its_end() {
+        let long = Path::new(r"C:\Users\x\AppData\Local\App\config\settings.json");
+        assert_eq!(short_path(long), PathBuf::from("…").join("config").join("settings.json"));
+        assert_eq!(short_path(Path::new(r"D:\s.json")), PathBuf::from(r"D:\s.json"));
     }
 
     #[test]
