@@ -4,7 +4,7 @@
 //! The environment of a process can hold keys. Each variable is handed to a callback and the
 //! buffers are wiped afterwards; nothing here stores, prints or logs a value.
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::io::{self, Read};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
@@ -16,11 +16,16 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcessToken,
     GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
@@ -222,6 +227,41 @@ fn has_settings_flag(cmd: &[u16]) -> bool {
     [" --settings ", " --settings=", " --managed-settings ", " --managed-settings="].iter().any(|flag| {
         cmd.windows(flag.len()).any(|w| w.iter().copied().eq(flag.encode_utf16()))
     })
+}
+
+/// Whether this process runs "as administrator" while the user's other programs do not. With user
+/// account control off there is no such split and `false` is returned. An unanswered question
+/// counts as elevated.
+pub fn elevated() -> bool {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the pseudo handle of this process is always valid; `token` receives a handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return true;
+    }
+    let mut kind: TOKEN_ELEVATION_TYPE = 0;
+    let mut length = 0;
+    // SAFETY: `kind` is as large as the size passed; the token is closed once.
+    let answered = unsafe {
+        let answered = GetTokenInformation(
+            token,
+            TokenElevationType,
+            (&raw mut kind).cast(),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut length,
+        ) != 0;
+        CloseHandle(token);
+        answered
+    };
+    !answered || kind == TokenElevationTypeFull
+}
+
+/// The Windows folder as the system knows it, never from the environment: a program of the same
+/// user can change `%SystemRoot%` for an app that is later run as administrator.
+pub fn windows_dir() -> Option<PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer is as long as the size passed.
+    let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (length > 0 && length < buffer.len()).then(|| PathBuf::from(OsString::from_wide(&buffer[..length])))
 }
 
 /// The answer of `<exe> auth status`. The CLI sees none of this app's `ANTHROPIC_*` or

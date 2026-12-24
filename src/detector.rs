@@ -33,6 +33,8 @@ pub trait Source {
     fn read(&self, pid: u32, var: &mut dyn FnMut(&str, &str)) -> Option<Started>;
     fn exe(&self, pid: u32) -> Option<PathBuf>;
     fn auth_status(&self, exe: &Path, config_dir: Option<&Path>) -> Option<String>;
+    /// This process holds administrator rights that the user's own programs do not have.
+    fn elevated(&self) -> bool;
     /// `Ok(None)`: no such file.
     fn file(&self, path: &Path) -> Result<Option<String>, Unreadable>;
     fn modified(&self, path: &Path) -> Option<SystemTime>;
@@ -142,6 +144,10 @@ impl Detector {
         config_dir: Option<&Path>,
         now: Instant,
     ) -> Detected {
+        // The CLI lies where the user can write: running it would hand it our administrator rights.
+        if src.elevated() {
+            return Detected::Unverified;
+        }
         let signed_in = config_dir.and_then(|d| src.modified(&d.join(".credentials.json")));
         let key: AccountKey = (exe, config_env, signed_in);
         if let Some((at, account)) = self.accounts.get(&key)
@@ -298,6 +304,10 @@ impl Source for WindowsSource {
         crate::proc_env::auth_status(exe, config_dir)
     }
 
+    fn elevated(&self) -> bool {
+        crate::proc_env::elevated()
+    }
+
     fn file(&self, path: &Path) -> Result<Option<String>, Unreadable> {
         use std::io::Read as _;
         let file = match std::fs::File::open(path) {
@@ -341,6 +351,7 @@ mod tests {
         cwds: HashMap<u32, &'static str>,
         born: HashMap<u32, u64>,
         answer: Option<&'static str>,
+        elevated: bool,
     }
 
     impl Source for Fake {
@@ -362,6 +373,9 @@ mod tests {
         }
         fn exe(&self, pid: u32) -> Option<PathBuf> {
             Some(PathBuf::from(self.exes.get(&pid).copied().unwrap_or(r"C:\u\.local\bin\claude.exe")))
+        }
+        fn elevated(&self) -> bool {
+            self.elevated
         }
         fn auth_status(&self, _: &Path, _: Option<&Path>) -> Option<String> {
             self.asked.set(self.asked.get() + 1);
@@ -422,6 +436,17 @@ mod tests {
     #[test]
     fn a_clean_cli_below_obsidian_is_max_and_foreign_claude_exes_are_ignored() {
         assert_eq!(run(&obsidian_with_cli()), Some((Detected::Max, false)));
+    }
+
+    #[test]
+    fn an_app_run_as_administrator_never_runs_the_cli() {
+        let fake = Fake { elevated: true, ..obsidian_with_cli() };
+        assert_eq!(run(&fake), Some((Detected::Unverified, false)));
+        assert_eq!(fake.asked.get(), 0, "a user-writable exe would run with administrator rights");
+        // What can be told without running it is still told.
+        let mut fake = Fake { elevated: true, ..obsidian_with_cli() };
+        fake.env.insert(20, vec![("ANTHROPIC_API_KEY", "x")]);
+        assert_eq!(run(&fake), Some((Detected::ApiKey, false)));
     }
 
     #[test]

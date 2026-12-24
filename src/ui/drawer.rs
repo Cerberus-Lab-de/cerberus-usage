@@ -318,7 +318,7 @@ fn api_state_line(choice: LimitsChoice, on: bool, last: Option<ApiState>) -> Str
 
 fn open_lang_folder() -> Result<(), String> {
     let dir = crate::i18n::app_lang_dir().ok_or_else(|| tr("drawer.err.lang_dir_unknown"))?;
-    let root = std::env::var_os("SystemRoot").map(PathBuf::from);
+    let root = crate::proc_env::windows_dir();
     open_folder_command(root.as_deref(), &dir)?
         .spawn()
         .map(drop)

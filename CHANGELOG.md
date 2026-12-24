@@ -4,6 +4,8 @@
 
 - Fixed: starting the app again while it is still loading now brings up its window, and says it is still starting if that takes longer.
 - Fixed: while the app ran as administrator, a normal start opened a second instance.
+- While run as administrator, the app no longer starts `claude.exe` to check the sign-in; the payment type then stays unchecked unless it can be read without it.
+- `tasklist`, `taskkill` and Explorer are found through Windows itself instead of the `%SystemRoot%` variable, which another program of the user could change.
 - A second start lets only the running app take the foreground, no longer any process.
 
 ## [1.4.0] - 2026-12-24

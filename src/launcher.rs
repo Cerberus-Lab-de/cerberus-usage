@@ -390,9 +390,7 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 impl WindowsSystem {
     fn system32_tool(name: &str) -> PathBuf {
-        let root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let root = crate::proc_env::windows_dir().unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         root.join("System32").join(name)
     }
 
@@ -516,6 +514,24 @@ impl System for WindowsSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_tools_do_not_follow_the_environment() {
+        // Changing variables in this process would race the other tests, so a child gets them.
+        if std::env::var_os("CU_SPOOFED").is_some() {
+            let tool = WindowsSystem::system32_tool("tasklist.exe");
+            assert!(tool.is_file() && !tool.starts_with(r"C:\spoofed"), "{tool:?}");
+            return;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "launcher::tests::system_tools_do_not_follow_the_environment"])
+            .env("CU_SPOOFED", "1")
+            .env("SystemRoot", r"C:\spoofed")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
     use std::cell::{Cell, RefCell};
 
     /// Owned copy of a `LaunchSpec` as received by `FakeSystem::spawn`, kept past the call's
