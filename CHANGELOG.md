@@ -4,6 +4,9 @@
 
 - The app now tells how a running Obsidian is billed even when it did not start it: subscription (Max), API key or FreeLLM, marked "Detected". Until now it showed "Unknown mode". It also speaks up when a start by the app says one thing and the running Claude processes show something more expensive. If the sessions differ, the most expensive case is shown.
 - To do this, the app reads the environment of the Claude processes running below Obsidian, looks at Claude's settings files and asks Claude Code itself (`claude auth status`). No key or token is stored or shown; the privacy section of the README has the details and the limits. Anything unclear stays "unknown".
+
+## [1.2.1] - 2026-12-24
+
 - When FreeLLMAPI is not installed, the FreeLLM tile says "Install" ("Start with FreeLLM anyway" stays below it), and a FreeLLM start that finds nothing says so instead of "not running" or "no key". A server that answers at the configured address is used as before, wherever it is installed.
 - "Install" loads the setup of the latest release from github.com/tashfeenahmed/freellmapi, after showing version, size and origin and only after you agree. The file is kept only if size and the SHA-256 listed by GitHub match, and it is checked again right before it starts. FreeLLMAPI is a third-party program and its setup is currently not signed. It is a one-click setup: once started it installs without further questions and may start FreeLLMAPI. The checks cannot tell you anything about what it does.
 
