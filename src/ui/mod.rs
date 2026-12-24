@@ -1441,14 +1441,17 @@ impl CerberusApp {
         self.state.tick_notice(now);
         self.poll_limits(ctx);
         if let (Some(tray), Some(snapshot)) = (self.tray.as_mut(), &self.state.snapshot) {
+            let update = self.update.available_version();
+            let update_available = update.is_some();
             let tip = tooltip(&TooltipInput {
                 snapshot,
                 mode: self.state.mode,
                 routing_active: !self.routing_names.is_empty(),
                 locked_vault_open: self.state.locked_vault_open,
                 limits: self.limits.view().and_then(|v| limits_tooltip(v, chrono::Utc::now().timestamp())),
+                update,
             });
-            tray.update(tip, icon_state(&snapshot.alerts));
+            tray.update(tip, icon_state(&snapshot.alerts, update_available));
         }
 
         self.update.set_launch_running(self.launch_running());

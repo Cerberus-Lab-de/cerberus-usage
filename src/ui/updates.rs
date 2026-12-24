@@ -145,6 +145,11 @@ impl UpdateUi {
         self.explicit_error = None;
     }
 
+    /// Version of the newer release the last successful check found, if any.
+    pub fn available_version(&self) -> Option<String> {
+        self.available.as_ref().map(|release| release.version.to_string())
+    }
+
     /// Checking or downloading: the only times anything may animate.
     pub fn busy(&self) -> bool {
         matches!(self.state, UpdateState::Checking | UpdateState::Downloading)
@@ -501,6 +506,24 @@ mod tests {
         assert!(!ui.poll());
         assert!(matches!(ui.state, UpdateState::Failed(_)));
         assert_eq!(ui.explicit_error, None);
+    }
+
+    #[test]
+    fn available_version_follows_the_checker() {
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut ui = UpdateUi::new(cmd_tx, rx, Arc::new(AtomicBool::new(false)));
+        assert_eq!(ui.available_version(), None);
+        tx.send(UpdateState::Available(release("1.5.1"))).unwrap();
+        ui.poll();
+        assert_eq!(ui.available_version().as_deref(), Some("1.5.1"));
+        // A later failed check keeps the hint, "up to date" removes it.
+        tx.send(UpdateState::Failed("x".to_string())).unwrap();
+        ui.poll();
+        assert_eq!(ui.available_version().as_deref(), Some("1.5.1"));
+        tx.send(UpdateState::UpToDate { checked: Local::now() }).unwrap();
+        ui.poll();
+        assert_eq!(ui.available_version(), None);
     }
 
     #[test]

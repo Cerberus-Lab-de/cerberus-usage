@@ -407,6 +407,7 @@
   "tray.open": "Open",
   "tray.tip.mode": "Cerberus Usage · {mode}",
   "tray.tip.mode_routing": "Cerberus Usage · {mode} (redirect active)",
+  "tray.tip.update": "update {version} available",
   "tray.tip.today": "today {amount} ({note})",
   "tray.tip.estimated": "estimated",
   "tray.tip.incomplete": "estimated, incomplete",

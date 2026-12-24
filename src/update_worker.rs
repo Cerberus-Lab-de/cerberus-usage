@@ -25,7 +25,7 @@ use crate::update::{
 /// Delay before the first automatic check, so startup stays quick.
 pub const START_DELAY: Duration = Duration::from_secs(5);
 /// Pause between automatic checks.
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 /// While automatic checks are off, the setting is looked at this often (a tiny file read).
 const DISABLED_RECHECK: Duration = Duration::from_secs(60 * 60);
 /// After a failed check (often: no network yet right after logon) the next one comes sooner.
@@ -288,8 +288,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
-    fn a_failed_check_retries_after_an_hour_and_a_good_one_waits_a_day() {
-        assert_eq!(next_check_delay(CHECK_INTERVAL, false), Duration::from_secs(24 * 3600));
+    fn a_failed_check_retries_after_an_hour_and_a_good_one_waits_four_hours() {
+        assert_eq!(next_check_delay(CHECK_INTERVAL, false), Duration::from_secs(4 * 3600));
         assert_eq!(next_check_delay(CHECK_INTERVAL, true), Duration::from_secs(3600));
         // A test interval shorter than the retry time is never stretched.
         assert_eq!(next_check_delay(Duration::from_millis(50), true), Duration::from_millis(50));

@@ -41,7 +41,7 @@ Windows 10/11 x86-64 only, MIT licensed, no telemetry. The interface comes in En
 
 ## Updates and signature
 
-The app looks for a new version (this repo's releases) at startup and once a day after that. If there is one, a subtle notice appears in the cockpit. It installs only after you click "Update now", never in the background.
+The app looks for a new version (this repo's releases) at startup and every four hours after that (after a failure every hour). If there is one, a subtle notice appears in the cockpit, and the notification-area icon gets a blue dot and names the version in its tooltip (a warning badge takes precedence over the dot). It installs only after you click "Update now", never in the background.
 
 Every release contains a manifest file (`…exe.manifest.json`) next to the installer, with the version, file name, SHA-256 and an **Ed25519 signature**. The public key is built into the app. The private key is in the developer's Windows Credential Manager under the service name `cerberus-usage-release` (with a backup in the developer's password manager), never in the repo or on GitHub. The app installs nothing if the signature is wrong or missing, the checksum does not match, or the version is not newer than the running one. A hijacked GitHub account therefore cannot push an update. It could, however, replace the setup file for new installs (the app does not check the signature of those) and withhold updates.
 

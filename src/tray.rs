@@ -151,15 +151,18 @@ impl WindowControl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconState {
     Normal,
+    /// A newer version of the app is available (blue badge).
+    Update,
     /// Max is paused (orange badge).
     Warning,
     /// Budget exceeded or balance low (red badge).
     Alert,
 }
 
-/// The most severe state among the alerts.
-pub fn icon_state(alerts: &[Alert]) -> IconState {
-    alerts.iter().fold(IconState::Normal, |state, alert| {
+/// The most severe state among the alerts; without any, an available update marks the icon.
+pub fn icon_state(alerts: &[Alert], update_available: bool) -> IconState {
+    let start = if update_available { IconState::Update } else { IconState::Normal };
+    alerts.iter().fold(start, |state, alert| {
         let this = match alert {
             Alert::BudgetExceeded | Alert::LowBalance => IconState::Alert,
             Alert::MaxPaused(_) => IconState::Warning,
@@ -172,6 +175,7 @@ pub fn icon_state(alerts: &[Alert]) -> IconState {
 pub fn icon_with_badge(rgba: &[u8], width: u32, height: u32, state: IconState) -> Vec<u8> {
     let color = match state {
         IconState::Normal => return rgba.to_vec(),
+        IconState::Update => [40u8, 150, 235, 255],
         IconState::Warning => [230u8, 150, 30, 255],
         IconState::Alert => [200u8, 40, 40, 255],
     };
@@ -198,14 +202,17 @@ pub struct TooltipInput<'a> {
     pub routing_active: bool,
     pub locked_vault_open: bool,
     pub limits: Option<String>,
+    /// Version of a newer release, when one is available.
+    pub update: Option<String>,
 }
 
 /// One tooltip part. Priority order (lowest dropped first) and display order differ: priority is
-/// `Today < Warning < LockedVault < Limits < Mode` (mode is never dropped), display order is
-/// mode, limits, today, locked-vault, warning.
+/// `Today < Warning < Update < LockedVault < Limits < Mode` (mode is never dropped), display order is
+/// mode, update, limits, today, locked-vault, warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TooltipPart {
     Mode,
+    Update,
     Limits,
     Today,
     LockedVault,
@@ -213,13 +220,18 @@ enum TooltipPart {
 }
 
 /// Lowest priority first: dropped first when the tooltip is too long. `Mode` never appears here.
-const DROP_ORDER: [TooltipPart; 4] =
-    [TooltipPart::Today, TooltipPart::Warning, TooltipPart::LockedVault, TooltipPart::Limits];
+const DROP_ORDER: [TooltipPart; 5] = [
+    TooltipPart::Today,
+    TooltipPart::Warning,
+    TooltipPart::Update,
+    TooltipPart::LockedVault,
+    TooltipPart::Limits,
+];
 
 /// Windows cuts tooltips at 127 UTF-16 code units.
 const MAX_UTF16_UNITS: usize = 127;
 
-/// Tooltip text: mode, limits, today's estimated cost, a locked-vault notice, a warning hint — in
+/// Tooltip text: mode, an available update, limits, today's estimated cost, a locked-vault notice, a warning hint — in
 /// that display order. When the joined text would exceed Windows' 127 UTF-16 code units, whole parts
 /// are dropped lowest priority first (see `DROP_ORDER`); the mode part is never dropped.
 pub fn tooltip(input: &TooltipInput) -> String {
@@ -235,9 +247,12 @@ pub fn tooltip(input: &TooltipInput) -> String {
     let warning_text = (!input.snapshot.alerts.is_empty()).then(|| tr("tray.tip.warning"));
     let locked_vault_text = input.locked_vault_open.then(|| tr("tray.tip.locked_vault"));
 
-    // Display order: mode, limits, today, locked-vault, warning.
+    let update_text = input.update.as_ref().map(|version| tr_args("tray.tip.update", &[("version", version)]));
+
+    // Display order: mode, update, limits, today, locked-vault, warning.
     let mut parts = [
         (TooltipPart::Mode, Some(mode_text)),
+        (TooltipPart::Update, update_text),
         (TooltipPart::Limits, input.limits.clone()),
         (TooltipPart::Today, today_text),
         (TooltipPart::LockedVault, locked_vault_text),
@@ -380,7 +395,7 @@ mod tests {
 
     /// Same defaults as the old 3-argument `tooltip`: no limits, no locked vault.
     fn tip_input(snapshot: &Snapshot, mode: ModeDisplay, routing_active: bool) -> TooltipInput<'_> {
-        TooltipInput { snapshot, mode, routing_active, locked_vault_open: false, limits: None }
+        TooltipInput { snapshot, mode, routing_active, locked_vault_open: false, limits: None, update: None }
     }
 
     #[test]
@@ -446,6 +461,33 @@ mod tests {
     }
 
     #[test]
+    fn tooltip_names_an_available_update() {
+        use crate::i18n::with_language;
+        let s = snapshot(0);
+        let with_update = || TooltipInput { update: Some("1.5.1".to_string()), ..tip_input(&s, ModeDisplay::Max, false) };
+        let tip = tooltip(&with_update());
+        assert!(tip.starts_with("Cerberus Usage · Max · Update 1.5.1 verfügbar"), "{tip}");
+        let en = with_language("en", || tooltip(&with_update()));
+        assert!(en.contains("update 1.5.1 available"), "{en}");
+        assert!(!tooltip(&tip_input(&s, ModeDisplay::Max, false)).contains("Update"));
+    }
+
+    #[test]
+    fn update_survives_a_full_tooltip_longer_than_today_and_warning() {
+        let mut s = snapshot(0);
+        s.report.as_mut().unwrap().today = Bucket { requests: 1, cost_nano: 5_000_000_000, ..Default::default() };
+        s.alerts = vec![Alert::LowBalance];
+        let input = TooltipInput {
+            limits: Some("x".repeat(60)),
+            update: Some("1.5.1".to_string()),
+            ..tip_input(&s, ModeDisplay::Closed, false)
+        };
+        let tip = tooltip(&input);
+        assert!(tip.encode_utf16().count() <= 127, "{tip}");
+        assert!(tip.contains("1.5.1") && !tip.contains("heute"), "{tip}");
+    }
+
+    #[test]
     fn longest_variant_fits_127_utf16_units() {
         // Every optional part present at once: limits, locked-vault notice, a warning, and an
         // unpriced-but-huge today's cost. The truncation logic must still bring this under the limit.
@@ -456,6 +498,7 @@ mod tests {
         let input = TooltipInput {
             locked_vault_open: true,
             limits: Some("Wochenlimit fast erreicht, Reset Mo 17:00".to_string()),
+            update: Some("10.10.10".to_string()),
             ..tip_input(&s, ModeDisplay::Unknown, true)
         };
         let tip = tooltip(&input);
@@ -546,11 +589,24 @@ mod tests {
 
     #[test]
     fn tray_icon_state_prefers_alert() {
-        assert_eq!(icon_state(&[]), IconState::Normal);
+        assert_eq!(icon_state(&[], false), IconState::Normal);
         let paused = Alert::MaxPaused(Utc::now());
-        assert_eq!(icon_state(std::slice::from_ref(&paused)), IconState::Warning);
-        assert_eq!(icon_state(&[paused, Alert::BudgetExceeded]), IconState::Alert);
-        assert_eq!(icon_state(&[Alert::LowBalance]), IconState::Alert);
+        assert_eq!(icon_state(std::slice::from_ref(&paused), false), IconState::Warning);
+        assert_eq!(icon_state(&[paused.clone(), Alert::BudgetExceeded], false), IconState::Alert);
+        assert_eq!(icon_state(&[Alert::LowBalance], false), IconState::Alert);
+        // An update marks the icon only when no warning needs the place.
+        assert_eq!(icon_state(&[], true), IconState::Update);
+        assert_eq!(icon_state(std::slice::from_ref(&paused), true), IconState::Warning);
+        assert_eq!(icon_state(&[Alert::LowBalance], true), IconState::Alert);
+    }
+
+    #[test]
+    fn the_update_badge_differs_from_the_warning_badges() {
+        let base = vec![10u8; 32 * 32 * 4];
+        let update = icon_with_badge(&base, 32, 32, IconState::Update);
+        assert_ne!(update, base);
+        assert_ne!(update, icon_with_badge(&base, 32, 32, IconState::Warning));
+        assert_ne!(update, icon_with_badge(&base, 32, 32, IconState::Alert));
     }
 
     #[test]

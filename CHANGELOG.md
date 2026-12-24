@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-24
+
+- A newer version now also shows while the window is closed: a blue dot on the notification-area icon and the version in its tooltip.
+- The app looks for a new version every four hours instead of once a day.
+
 ## [1.5.0] - 2026-12-24
 
 - New: a "Claude Code" card with "Open terminal" and an update button that is only active when a newer version exists. The check asks `downloads.claude.ai` at start and every four hours; it can be switched off under "About".
