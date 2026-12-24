@@ -427,7 +427,7 @@
   "lang.reason.value_too_large": "der Text von \"{key}\" ist länger als 4 KB",
   "drawer.section.max_limits": "Max-Limits",
   "limits.drawer.api_switch": "Max-Limits bei Anthropic abfragen",
-  "limits.drawer.api_explain": "Liest das Anmelde-Token aus Claudes .credentials.json und fragt damit nur api.anthropic.com/api/oauth/usage. Das Token wird nirgends gespeichert. Diese Schnittstelle ist nicht offiziell dokumentiert. Nach dem Einschalten kann es dauern, bis der erste Wert erscheint.",
+  "limits.drawer.api_explain": "Liest das Anmelde-Token aus Claudes .credentials.json und fragt damit nur api.anthropic.com/api/oauth/usage. Das Token wird nirgends gespeichert. Diese Schnittstelle ist nicht offiziell dokumentiert. Wird Max erkannt, läuft die Abfrage von selbst, außer du hast sie hier ausgeschaltet. Sie wiederholt sich alle zwei Minuten.",
   "limits.drawer.api_state": "Stand: {state}",
   "limits.drawer.no_claude": "Claude-Ordner nicht gefunden.",
   "limits.drawer.sl_explain": "Alternativ liefert die Statuszeile von Claude Code die Werte. Einrichten trägt sie in Claudes settings.json ein und legt vorher eine Sicherung an. Sie braucht Git Bash. Vor einem Umzug des App-Ordners die Statuszeile entfernen und danach neu einrichten.",

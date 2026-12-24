@@ -1008,6 +1008,32 @@ fn spawn_detector(ctx: egui::Context) -> Arc<Found> {
     found
 }
 
+/// Whether the usage request runs: by its switch, or by itself while "Max" is recognised, unless it
+/// was switched off by hand.
+#[derive(Default)]
+pub struct AutoLimits {
+    /// "Max" was recognised in this run: the last values stay on screen after Obsidian is closed.
+    seen_max: bool,
+    /// Switched off in this run. Counts even when the choice could not be saved.
+    off_now: bool,
+}
+
+impl AutoLimits {
+    /// The switch was clicked.
+    pub fn switched(&mut self, on: bool) {
+        self.off_now = !on;
+    }
+
+    /// (ask Anthropic now, keep showing what was asked). `choice_readable` is false while the
+    /// settings cannot be read: then a "switched off" could be hidden in them.
+    pub fn decide(&mut self, enabled: bool, off: bool, choice_readable: bool, mode: ModeDisplay) -> (bool, bool) {
+        let allowed = choice_readable && !off && !self.off_now;
+        let auto = allowed && mode == ModeDisplay::Max;
+        self.seen_max |= auto;
+        (enabled || auto, enabled || (allowed && self.seen_max))
+    }
+}
+
 /// The switch of the usage poller and its events. Without Claude's folder no thread is started;
 /// with it the thread runs and stays idle while the switch is off.
 fn start_limits_poller(
@@ -1122,6 +1148,7 @@ pub struct CerberusApp {
     limits: LimitsState,
     /// The switch of the usage poller; `limits` follows it.
     limits_api: Arc<AtomicBool>,
+    auto_limits: AutoLimits,
     limits_rx: Option<Receiver<LimitsEvent>>,
 }
 
@@ -1230,6 +1257,7 @@ impl CerberusApp {
         Self {
             limits,
             limits_api,
+            auto_limits: AutoLimits::default(),
             limits_rx: None,
             state,
             snapshots,
@@ -1286,7 +1314,14 @@ impl CerberusApp {
     /// Takes in new limit data and merges it again.
     fn poll_limits(&mut self, ctx: &egui::Context) {
         let now = chrono::Utc::now();
-        self.limits.set_api_on(self.limits_api.load(Ordering::SeqCst));
+        // Until the worker has read the settings once, nothing is asked by itself.
+        let readable = self.state.settings_path.is_some()
+            && self.state.snapshot.as_ref().is_some_and(|s| s.settings_error.is_none());
+        let settings = &self.state.settings;
+        let (ask, show) =
+            self.auto_limits.decide(settings.limits_api_enabled, settings.limits_api_off, readable, self.state.mode);
+        self.limits_api.store(ask, Ordering::SeqCst);
+        self.limits.set_api_on(show);
         self.limits.reload_if_changed(&data_dir());
         if let Some(rx) = &self.limits_rx {
             while let Ok(event) = rx.try_recv() {
@@ -1885,6 +1920,25 @@ mod tests {
         assert_eq!(with(M::ApiKey, Some(Detected::Max)), (M::ApiKey, false));
         assert_eq!(with(M::FreeLlm, Some(Detected::Max)), (M::FreeLlm, false));
         assert_eq!(with(M::Closed, Some(Detected::ApiKey)), (M::Closed, false));
+    }
+
+    #[test]
+    fn max_asks_for_the_limits_by_itself_unless_switched_off() {
+        let mut auto = AutoLimits::default();
+        // (switch, switched off, choice readable, mode) -> (ask, keep showing)
+        assert_eq!(auto.decide(false, false, true, ModeDisplay::ApiKey), (false, false));
+        assert_eq!(auto.decide(false, false, false, ModeDisplay::Max), (false, false), "unreadable settings");
+        assert_eq!(auto.decide(false, true, true, ModeDisplay::Max), (false, false), "switched off");
+        assert_eq!(auto.decide(false, false, true, ModeDisplay::Max), (true, true));
+        for mode in [ModeDisplay::Closed, ModeDisplay::ApiKey, ModeDisplay::FreeLlm, ModeDisplay::Unknown] {
+            assert_eq!(auto.decide(false, false, true, mode), (false, true), "{mode:?}");
+        }
+        assert_eq!(auto.decide(true, false, true, ModeDisplay::ApiKey), (true, true), "switched on by hand");
+        // Off counts at once, also while it could not be saved.
+        auto.switched(false);
+        assert_eq!(auto.decide(false, false, true, ModeDisplay::Max), (false, false));
+        auto.switched(true);
+        assert_eq!(auto.decide(false, false, true, ModeDisplay::Max), (true, true));
     }
 
     #[test]

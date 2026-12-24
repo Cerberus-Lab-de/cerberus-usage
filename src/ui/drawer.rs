@@ -291,7 +291,7 @@ fn apply_api_switch(settings_path: Option<&Path>, flag: &AtomicBool, on: bool) -
     let Some(path) = settings_path else {
         return Err(tr("drawer.settings_unavailable"));
     };
-    let saved = update_settings(path, |s| Ok(Settings { limits_api_enabled: on, ..s.clone() }))?;
+    let saved = update_settings(path, |s| Ok(Settings { limits_api_enabled: on, limits_api_off: !on, ..s.clone() }))?;
     flag.store(on, Ordering::SeqCst);
     Ok(saved)
 }
@@ -504,6 +504,7 @@ impl CerberusApp {
     }
 
     fn switch_limits_api(&mut self, ctx: &egui::Context, on: bool) {
+        self.auto_limits.switched(on);
         match apply_api_switch(self.state.settings_path.as_deref(), &self.limits_api, on) {
             Ok(settings) => {
                 self.state.settings = settings;
@@ -1408,7 +1409,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         let flag = AtomicBool::new(false);
         let saved = apply_api_switch(Some(&path), &flag, true).unwrap();
-        assert!(saved.limits_api_enabled && flag.load(Ordering::SeqCst));
+        assert!(saved.limits_api_enabled && !saved.limits_api_off && flag.load(Ordering::SeqCst));
         assert!(crate::settings::load(&path).0.limits_api_enabled);
 
         // Without a saved choice the token is not read.
@@ -1428,6 +1429,8 @@ mod tests {
         let saved = apply_api_switch(Some(&path), &flag, false).unwrap();
         assert!(!saved.limits_api_enabled && !flag.load(Ordering::SeqCst));
         assert!(!crate::settings::load(&path).0.limits_api_enabled);
+        // Switched off by hand is remembered, so that "Max" does not switch it on again.
+        assert!(crate::settings::load(&path).0.limits_api_off);
 
         // Off takes effect even when it cannot be saved.
         std::fs::write(&path, "{ broken").unwrap();

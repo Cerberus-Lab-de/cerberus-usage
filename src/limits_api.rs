@@ -43,7 +43,7 @@ pub const API_FILE: &str = "limits-api.json";
 pub const WAIT_FILE: &str = "limits-api-wait.json";
 
 const MAX_BODY: usize = 1024 * 1024;
-const BASE_INTERVAL_S: u64 = 300;
+const BASE_INTERVAL_S: u64 = 120;
 const MAX_INTERVAL_S: u64 = 3600;
 
 /// The login Claude Code stored. `Debug` never shows anything of it.
@@ -174,7 +174,7 @@ pub fn fetch_once(
     }
 }
 
-/// Seconds between two requests: doubled by every HTTP 429 up to an hour, back to five minutes
+/// Seconds between two requests: doubled by every HTTP 429 up to an hour, back to two minutes
 /// after a success.
 pub struct Backoff {
     interval_s: u64,
@@ -296,7 +296,7 @@ fn remaining(wait: Duration, attempt_ms: i64, now_ms: i64) -> Duration {
     wait.saturating_sub(Duration::from_millis(elapsed))
 }
 
-/// Waiting times of the poller. `base` is the wait that stands for [`Backoff`]'s five minutes,
+/// Waiting times of the poller. `base` is the wait that stands for [`Backoff`]'s two minutes,
 /// `min` the shortest wait, `tick` how often the switch is looked at.
 #[derive(Debug, Clone, Copy)]
 pub struct PollTiming {
@@ -638,13 +638,13 @@ mod tests {
     #[test]
     fn backoff() {
         let mut b = Backoff::new();
-        assert_eq!(b.interval_s(), 300);
+        assert_eq!(b.interval_s(), 120);
         b.on_result(&ApiState::RateLimited);
         b.on_result(&ApiState::RateLimited);
-        assert_eq!(b.interval_s(), 1200);
+        assert_eq!(b.interval_s(), 480);
         for state in [ApiState::Offline, ApiState::Expired, ApiState::FormatUnknown, ApiState::NoCredentials] {
             b.on_result(&state);
-            assert_eq!(b.interval_s(), 1200, "{state:?}");
+            assert_eq!(b.interval_s(), 480, "{state:?}");
         }
         for _ in 0..100 {
             b.on_result(&ApiState::RateLimited);
@@ -652,7 +652,7 @@ mod tests {
         }
         assert_eq!(b.interval_s(), 3600);
         b.on_result(&ApiState::Ok);
-        assert_eq!(b.interval_s(), 300);
+        assert_eq!(b.interval_s(), 120);
     }
 
     #[test]
@@ -660,7 +660,7 @@ mod tests {
         let t = PollTiming::default();
         assert_eq!(
             (t.base, t.min, t.tick),
-            (Duration::from_secs(300), Duration::from_secs(120), Duration::from_secs(2))
+            (Duration::from_secs(120), Duration::from_secs(120), Duration::from_secs(2))
         );
     }
 
@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(http.calls().len(), 1);
         // The backoff is kept too, and nothing but the two numbers is written.
         let (_, interval_s) = load_wait(dir.path()).unwrap();
-        assert_eq!(interval_s, 600);
+        assert_eq!(interval_s, 240);
         let raw = std::fs::read_to_string(dir.path().join(WAIT_FILE)).unwrap();
         assert!(!raw.contains("MARKER") && !raw.contains("Bearer"), "{raw}");
     }
@@ -933,7 +933,7 @@ mod tests {
     fn a_stored_wait_never_blocks_longer_than_an_hour() {
         let hour = Duration::from_secs(3600);
         assert_eq!(Backoff::restored(u64::MAX).interval_s(), 3600);
-        assert_eq!(Backoff::restored(0).interval_s(), 300);
+        assert_eq!(Backoff::restored(0).interval_s(), 120);
         assert_eq!(remaining(hour, NOW_MS, NOW_MS), hour);
         assert_eq!(remaining(hour, NOW_MS - 1_000, NOW_MS), Duration::from_secs(3599));
         assert_eq!(remaining(hour, NOW_MS - 3_600_000, NOW_MS), Duration::ZERO);

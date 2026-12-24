@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.1] - 2026-12-24
+
+- **Changed default:** while the app recognises Max, it now asks Anthropic for the Max limits by itself, so the limit bars appear without switching anything on. For this it reads Claude Code's login token and sends it to `api.anthropic.com/api/oauth/usage`, an interface that is not officially documented. Switch "Ask Anthropic for the Max limits" off and it stays off.
+- If you had switched the request off in 1.2 or 1.3, switch it off once more: those versions did not record the difference between "never touched" and "switched off".
+- The limits are refreshed every two minutes instead of every five.
+
 ## [1.3.0] - 2026-12-24
 
 - The app now tells how a running Obsidian is billed even when it did not start it: subscription (Max), API key or FreeLLM, marked "Detected". Until now it showed "Unknown mode". It also speaks up when a start by the app says one thing and the running Claude processes show something more expensive. If the sessions differ, the most expensive case is shown.

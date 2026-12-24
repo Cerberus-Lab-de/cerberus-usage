@@ -83,6 +83,8 @@ pub struct Settings {
     pub last_started_vault: Option<String>,
     /// Ask Anthropic for the Max limits with the Claude login token (`limits_api`). Default false.
     pub limits_api_enabled: bool,
+    /// The request was switched off by hand: recognising "Max" then does not start it either.
+    pub limits_api_off: bool,
     /// `limits::window_key` of the week window whose 90 % banner was closed.
     pub limits_banner_dismissed: Option<i64>,
 }
@@ -111,6 +113,7 @@ impl Default for Settings {
             vaults_without_customer_data: Vec::new(),
             last_started_vault: None,
             limits_api_enabled: false,
+            limits_api_off: false,
             limits_banner_dismissed: None,
         }
     }
@@ -233,6 +236,7 @@ mod tests {
             vaults_without_customer_data: Vec::new(),
             last_started_vault: None,
             limits_api_enabled: true,
+            limits_api_off: true,
             limits_banner_dismissed: Some(497_223),
         };
         save(&path, &s).unwrap();
@@ -279,6 +283,7 @@ mod tests {
         assert!(!Settings::default().limits_api_enabled, "the usage endpoint is opt-in");
         let old: Settings = serde_json::from_str(r#"{"monthly_budget_nano": 5}"#).unwrap();
         assert!(!old.limits_api_enabled);
+        assert!(!old.limits_api_off, "nobody switched it off yet");
         assert_eq!(old.limits_banner_dismissed, None);
     }
 
