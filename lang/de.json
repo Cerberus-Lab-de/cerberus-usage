@@ -168,6 +168,7 @@
   "cleanup.dir_foreign": "Datenordner wurde nicht ganz gelöscht: Er enthält Dateien, die nicht von Cerberus Usage stammen, und bleibt deshalb stehen.",
   "cleanup.dir_failed": "Datenordner konnte nicht gelöscht werden: {error}",
   "single_instance.running": "Cerberus Usage läuft bereits.",
+  "single_instance.starting": "Cerberus Usage startet noch. Das Fenster erscheint gleich.",
   "crash.box.startup": "Cerberus Usage konnte das Fenster nicht öffnen.\n\n{error}\n\nEin Eintrag steht in crash.log im Datenordner.",
   "crash.box.panic": "Cerberus Usage ist auf einen Fehler gestoßen und wird beendet.\n\nDetails stehen in crash.log im Datenordner.",
   "format.time_short": "%H:%M",

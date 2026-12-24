@@ -23,6 +23,7 @@ fn main() -> eframe::Result {
         let notice = match single_instance::show_running_instance() {
             single_instance::Shown::Answered => return Ok(()),
             single_instance::Shown::Silent => "single_instance.hung",
+            single_instance::Shown::Starting => "single_instance.starting",
             single_instance::Shown::NotListening => "single_instance.running",
         };
         // It may have quit in the meantime: then this start is the app.
@@ -31,6 +32,8 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     }
+    // Reachable from here on: loading and building the window can take a while.
+    single_instance::announce_app();
     // Move the data of 1.1.0 and older beside the app, then fix the data folder for this run. Only the
     // instance that holds the lock gets here, so two starts cannot move the same files.
     let moved = data_dir::prepare();

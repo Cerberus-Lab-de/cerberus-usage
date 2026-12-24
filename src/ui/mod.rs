@@ -1978,12 +1978,11 @@ pub fn run() -> eframe::Result {
             app.start_limits(cc.egui_ctx.clone());
             let (control, ctx) = (app.control.clone(), cc.egui_ctx.clone());
             let asked = app.show_asked.clone();
-            // Before listening, so the first question already finds it.
-            crate::single_instance::hold_answer(crate::single_instance::APP_SHOWN_EVENT);
             crate::single_instance::listen(crate::single_instance::APP_SHOW_EVENT, move || {
                 asked.store(true, Ordering::SeqCst);
                 control.show(&ctx);
             });
+            crate::single_instance::finished_loading(crate::single_instance::APP_LOADING_EVENT);
             Ok(Box::new(app))
         }),
     )

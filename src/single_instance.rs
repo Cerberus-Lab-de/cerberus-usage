@@ -6,13 +6,19 @@
 use std::os::windows::ffi::OsStrExt;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE,
+    UnmapViewOfFile,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, ResetEvent, SetEvent,
-    WaitForSingleObject,
+    SYNCHRONIZATION_SYNCHRONIZE as SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+    AllowSetForegroundWindow, MB_ICONINFORMATION, MB_OK, MessageBoxW,
 };
 
 /// Mutex name of the real app (per logon session).
@@ -52,12 +58,117 @@ pub fn acquire_app() -> bool {
 /// Event a second start sets so the running app shows its window.
 pub const APP_SHOW_EVENT: &str = "Local\\CerberusUsage.Show";
 
+/// Where the running app leaves its process id for a second start.
+pub const APP_PID_NAME: &str = "Local\\CerberusUsage.Pid";
+
+/// Set while the app holds the lock but does not listen yet.
+pub const APP_LOADING_EVENT: &str = "Local\\CerberusUsage.Loading";
+
+/// Creates and sets the loading mark; the handle lives as long as the process.
+fn mark_loading(name: &str) {
+    let name = wide(name);
+    // SAFETY: valid NUL-terminated name; default security, manual reset. A null handle is not used.
+    unsafe {
+        let handle = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+        if !handle.is_null() {
+            SetEvent(handle);
+        }
+    }
+}
+
+/// Opens an existing event with `access`, runs `use_it` and closes it again.
+fn with_event<T>(name: &str, access: u32, use_it: impl FnOnce(HANDLE) -> T) -> Option<T> {
+    let name = wide(name);
+    // SAFETY: valid NUL-terminated name; the handle is checked for null and closed once.
+    unsafe {
+        let handle = OpenEventW(access, 0, name.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        let result = use_it(handle);
+        CloseHandle(handle);
+        Some(result)
+    }
+}
+
+/// The app listens now: from here on an unanswered request means it hangs.
+pub fn finished_loading(name: &str) {
+    // SAFETY: the handle is valid while the closure runs.
+    with_event(name, EVENT_MODIFY_STATE, |h| unsafe { ResetEvent(h) });
+}
+
+/// An unanswered request to an app that is still loading is no sign of a hang.
+pub fn while_loading(result: Shown, name: &str) -> Shown {
+    // SAFETY: the handle is valid while the closure runs; a zero timeout only reads the state.
+    let loading = || with_event(name, SYNCHRONIZE, |h| unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0);
+    if result == Shown::Silent && loading() == Some(true) { Shown::Starting } else { result }
+}
+
+/// The show request: auto-reset, so a request nobody waits for yet stays set until someone does.
+fn show_event(name: &str) -> HANDLE {
+    let name = wide(name);
+    // SAFETY: valid NUL-terminated name; default security, auto-reset, not signalled.
+    unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) }
+}
+
+/// Makes the app reachable right after it got the lock, long before its window exists: a second
+/// start's request waits for `listen`, and it learns which process to let to the front.
+/// Both handles are never closed: they live as long as the process.
+pub fn announce(show: &str, shown: &str, pid: &str, loading: &str) {
+    mark_loading(loading);
+    publish_pid(pid);
+    hold_answer(shown);
+    let _held_until_exit = show_event(show);
+}
+
+/// `announce` with the names of the real app.
+pub fn announce_app() {
+    announce(APP_SHOW_EVENT, APP_SHOWN_EVENT, APP_PID_NAME, APP_LOADING_EVENT);
+}
+
+fn publish_pid(name: &str) {
+    let name = wide(name);
+    // SAFETY: a mapping of 4 bytes without a file behind it, under a valid NUL-terminated name. The
+    // view is checked for null, written within its size and unmapped. The handle stays open.
+    unsafe {
+        let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, 4, name.as_ptr());
+        if mapping.is_null() {
+            return;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 4);
+        if !view.Value.is_null() {
+            view.Value.cast::<u32>().write_volatile(std::process::id());
+            UnmapViewOfFile(view);
+        }
+    }
+}
+
+/// The process id the running app left under `name`.
+pub fn published_pid(name: &str) -> Option<u32> {
+    let name = wide(name);
+    // SAFETY: valid NUL-terminated name; the view is checked for null, read within its size and
+    // unmapped, the handle closed once.
+    unsafe {
+        let mapping = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+        if mapping.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 4);
+        let pid = (!view.Value.is_null()).then(|| view.Value.cast::<u32>().read_volatile());
+        if !view.Value.is_null() {
+            UnmapViewOfFile(view);
+        }
+        CloseHandle(mapping);
+        // 0: not written yet. u32::MAX is ASFW_ANY, which would open the foreground to everyone.
+        pid.filter(|&p| p != 0 && p != u32::MAX)
+    }
+}
+
 /// Runs `on_signal` on its own thread each time `name` is signalled. `false` if the event cannot be
 /// created; a second start then shows the message box.
 pub fn listen(name: &str, on_signal: impl Fn() + Send + 'static) -> bool {
-    let name = wide(name);
-    // SAFETY: valid NUL-terminated name; default security, auto-reset, not signalled.
-    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    // Opens the event `announce` created, with a request that may already be waiting.
+    let handle = show_event(name);
     if handle.is_null() {
         return false;
     }
@@ -113,6 +224,8 @@ pub enum Shown {
     Silent,
     /// Nobody listens (an older version).
     NotListening,
+    /// The app is still starting; its window appears by itself.
+    Starting,
 }
 
 /// Signals `show` and waits up to `wait` for `shown`.
@@ -144,9 +257,12 @@ pub fn ask_to_show(show: &str, shown: &str, wait: Duration) -> Shown {
 
 /// Asks the running app to come to the front.
 pub fn show_running_instance() -> Shown {
-    // SAFETY: no pointers; lets the running app take the foreground this start was given.
-    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    ask_to_show(APP_SHOW_EVENT, APP_SHOWN_EVENT, ANSWER_WAIT)
+    // Lets the running app, and no other process, take the foreground this start was given.
+    if let Some(pid) = published_pid(APP_PID_NAME) {
+        // SAFETY: no pointers.
+        unsafe { AllowSetForegroundWindow(pid) };
+    }
+    while_loading(ask_to_show(APP_SHOW_EVENT, APP_SHOWN_EVENT, ANSWER_WAIT), APP_LOADING_EVENT)
 }
 
 /// Message box for the second instance; `key` names its text.
@@ -238,5 +354,44 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(ask_to_show(&show, &shown, Duration::from_secs(5)), Shown::Answered);
         }
+    }
+
+    #[test]
+    fn a_start_during_the_first_load_is_answered_once_the_app_listens() {
+        use std::time::Duration;
+        let pid = std::process::id();
+        let name = |what: &str| format!("Local\\CerberusUsage.Test.{what}.{pid}");
+        let (show, shown) = (name("LoadShow"), name("LoadShown"));
+        announce(&show, &shown, &name("LoadPid"), &name("LoadLoading"));
+
+        // The second start comes while the app is still loading and listens a moment later.
+        let (s, a) = (show.clone(), shown.clone());
+        let second = std::thread::spawn(move || ask_to_show(&s, &a, Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(listen(&show, move || { signal(&shown); }));
+        assert_eq!(second.join().unwrap(), Shown::Answered);
+    }
+
+    #[test]
+    fn an_app_that_is_still_loading_is_not_reported_as_hung() {
+        use std::time::Duration;
+        let pid = std::process::id();
+        let name = |what: &str| format!("Local\\CerberusUsage.Test.{what}.{pid}");
+        let (show, shown, loading) = (name("SlowShow"), name("SlowShown"), name("SlowLoading"));
+        announce(&show, &shown, &name("SlowPid"), &loading);
+        let ask = || while_loading(ask_to_show(&show, &shown, Duration::from_millis(100)), &loading);
+        assert_eq!(ask(), Shown::Starting);
+        // Listening and done loading: silence now means it hangs.
+        finished_loading(&loading);
+        assert_eq!(ask(), Shown::Silent);
+    }
+
+    #[test]
+    fn only_the_running_app_is_named_for_the_foreground() {
+        let pid = std::process::id();
+        let name = |what: &str| format!("Local\\CerberusUsage.Test.{what}.{pid}");
+        assert_eq!(published_pid(&name("NoPid")), None, "nobody published");
+        announce(&name("PidShow"), &name("PidShown"), &name("Pid"), &name("PidLoading"));
+        assert_eq!(published_pid(&name("Pid")), Some(pid));
     }
 }
