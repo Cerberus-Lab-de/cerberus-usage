@@ -210,10 +210,17 @@ pub fn read_process(pid: u32, var: &mut dyn FnMut(&str, &str)) -> io::Result<Sta
     if !looks_like_environment {
         return Err(io::Error::other("environment cannot be read"));
     }
-    let cmd = Zeroizing::new(String::from_utf16_lossy(&cmd));
     Ok(Started {
-        settings_flag: cmd.contains(" --settings ") || cmd.contains(" --settings="),
+        settings_flag: has_settings_flag(&cmd),
         cwd: Some(cwd),
+    })
+}
+
+/// Whether the command line brings settings of its own. Searched in place: it may hold a key, so no
+/// further copy of it is made.
+fn has_settings_flag(cmd: &[u16]) -> bool {
+    [" --settings ", " --settings=", " --managed-settings ", " --managed-settings="].iter().any(|flag| {
+        cmd.windows(flag.len()).any(|w| w.iter().copied().eq(flag.encode_utf16()))
     })
 }
 
@@ -277,6 +284,16 @@ fn await_answer(answer: &Receiver<Option<String>>, budget: Duration) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_that_bring_their_own_settings_are_found() {
+        let found = |cmd: &str| has_settings_flag(&cmd.encode_utf16().collect::<Vec<_>>());
+        for cmd in ["claude --settings x.json", "claude --settings={}", "claude --managed-settings {}"] {
+            assert!(found(cmd), "{cmd}");
+        }
+        assert!(!found("claude --setting-sources user,project,local"));
+        assert!(!found(""));
+    }
 
     #[test]
     fn reads_the_environment_and_parent_of_an_own_child() {

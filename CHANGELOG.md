@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.3.0] - unreleased
+## [1.3.0] - 2026-12-24
 
 - The app now tells how a running Obsidian is billed even when it did not start it: subscription (Max), API key or FreeLLM, marked "Detected". Until now it showed "Unknown mode". It also speaks up when a start by the app says one thing and the running Claude processes show something more expensive. If the sessions differ, the most expensive case is shown.
 - To do this, the app reads the environment of the Claude processes running below Obsidian, looks at Claude's settings files and asks Claude Code itself (`claude auth status`). No key or token is stored or shown; the privacy section of the README has the details and the limits. Anything unclear stays "unknown".

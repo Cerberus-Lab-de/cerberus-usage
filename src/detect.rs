@@ -79,7 +79,12 @@ impl Traits {
             | "ANTHROPIC_UNIX_SOCKET"
             | "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"
             | "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
-            | "CLAUDE_CODE_HOST_CREDS_FILE" => self.other = true,
+            | "CLAUDE_CODE_HOST_CREDS_FILE"
+            | "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+            | "ANTHROPIC_CONFIG_DIR"
+            | "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR"
+            | "CLAUDE_CODE_MANAGED_SETTINGS_PATH"
+            | "CLAUDE_CODE_REMOTE_SETTINGS_PATH" => self.other = true,
             // Every `CLAUDE_CODE_USE_*` switches the provider, except the two that only switch a tool.
             n if n.starts_with("CLAUDE_CODE_USE_")
                 && !matches!(n, "CLAUDE_CODE_USE_POWERSHELL_TOOL" | "CLAUDE_CODE_USE_COWORK_PLUGINS") =>
@@ -253,6 +258,11 @@ mod tests {
             "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
             "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
             "CLAUDE_CODE_HOST_CREDS_FILE",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "ANTHROPIC_CONFIG_DIR",
+            "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            "CLAUDE_CODE_REMOTE_SETTINGS_PATH",
         ] {
             assert_eq!(route(&[(name, "1")]), Some(Detected::Unknown), "{name}");
         }
