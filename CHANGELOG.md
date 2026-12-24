@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- The Visual C++ runtime is built into the app: it now also starts on a PC without `VCRUNTIME140.dll`.
 - Fixed: starting the app again while it is still loading now brings up its window, and says it is still starting if that takes longer.
 - The app no longer starts with administrator rights ("Run as administrator"): it does not need them, and Obsidian, installers, folders and links it opens would have inherited them.
 - `tasklist`, `taskkill` and Explorer are found through Windows itself instead of the `%SystemRoot%` variable, which another program of the user could change.

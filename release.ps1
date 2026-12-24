@@ -173,7 +173,8 @@ $remap = @(
 $baseFlags = @()
 if ($env:CARGO_ENCODED_RUSTFLAGS) { $baseFlags += ($env:CARGO_ENCODED_RUSTFLAGS -split [char]0x1f) }
 elseif ($env:RUSTFLAGS) { $baseFlags += ($env:RUSTFLAGS -split ' ' | Where-Object { $_ }) }
-$remappedFlags = ($baseFlags + $remap) -join [string][char]0x1f
+# These variables replace the rustflags of .cargo\config.toml, so its static C++ runtime is repeated.
+$remappedFlags = ($baseFlags + '-Ctarget-feature=+crt-static' + $remap) -join [string][char]0x1f
 # Runs cargo with the remap flags and restores the environment afterwards.
 function Invoke-RemappedCargo([string[]]$cargoArgs) {
     $saved = $env:CARGO_ENCODED_RUSTFLAGS
@@ -211,6 +212,8 @@ $totalHits = 0
 foreach ($exe in $exes) {
     Write-Host (Split-Path -Leaf $exe)
     $exeText = $latin1.GetString([System.IO.File]::ReadAllBytes($exe))
+    # The installer does not bring the Visual C++ runtime along (see .cargo\config.toml).
+    if ((Count-Hits $exeText 'vcruntime140') -gt 0) { throw "$exe braucht VCRUNTIME140.dll: die Laufzeit ist nicht statisch gelinkt." }
     foreach ($label in $needles.Keys) {
         $ascii = $needles[$label]
         $wide = $latin1.GetString([System.Text.Encoding]::Unicode.GetBytes($ascii))

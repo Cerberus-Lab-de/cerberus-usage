@@ -1,0 +1,4 @@
+# Link the Visual C++ runtime into the exes: the installer does not bring VCRUNTIME140.dll along.
+# release.ps1 sets CARGO_ENCODED_RUSTFLAGS, which replaces these flags, and repeats this one.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
