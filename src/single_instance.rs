@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE,
@@ -31,14 +31,16 @@ fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Returns `true` if this call created the mutex (first instance), `false` if it already existed.
+/// Returns `true` if this call created the mutex (first instance), `false` if it already existed,
+/// also when it may not be opened: the running app was then started as administrator.
 /// If the mutex cannot be created at all, the app still starts (returns `true`).
 pub fn acquire(name: &str) -> bool {
     let name = wide(name);
     // SAFETY: `name` is a valid NUL-terminated UTF-16 string; no security attributes needed.
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
-        return true;
+        // SAFETY: reads the thread's last error right after the call above.
+        return unsafe { GetLastError() } != ERROR_ACCESS_DENIED;
     }
     // SAFETY: reads the thread's last error right after the call above.
     if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
@@ -289,6 +291,36 @@ mod tests {
         let name = format!("Local\\CerberusUsage.Test.{}", std::process::id());
         assert!(acquire(&name));
         assert!(!acquire(&name));
+    }
+
+    /// A lock this process may not open, like the one of an app run as administrator.
+    #[test]
+    fn a_lock_that_may_not_be_opened_means_the_app_already_runs() {
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        };
+        let name = format!("Local\\CerberusUsage.Test.Denied.{}", std::process::id());
+        // SAFETY: all structures live until the mutex is created; an empty access list grants nobody.
+        let running = unsafe {
+            let mut acl: ACL = std::mem::zeroed();
+            assert_ne!(InitializeAcl(&mut acl, size_of::<ACL>() as u32, ACL_REVISION), 0);
+            let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let pointer = (&raw mut descriptor).cast();
+            assert_ne!(InitializeSecurityDescriptor(pointer, 1), 0);
+            assert_ne!(SetSecurityDescriptorDacl(pointer, 1, &acl, 0), 0);
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: pointer,
+                bInheritHandle: 0,
+            };
+            CreateMutexW(&attributes, 0, wide(&name).as_ptr())
+        };
+        assert!(!running.is_null());
+        assert!(!acquire(&name), "a second instance would open");
+        // SAFETY: the handle created above.
+        unsafe { CloseHandle(running) };
+        assert!(acquire(&name));
     }
 
     #[test]

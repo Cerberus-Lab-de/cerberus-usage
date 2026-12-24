@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Fixed: starting the app again while it is still loading now brings up its window, and says it is still starting if that takes longer.
+- Fixed: while the app ran as administrator, a normal start opened a second instance.
 - A second start lets only the running app take the foreground, no longer any process.
 
 ## [1.4.0] - 2026-12-24
