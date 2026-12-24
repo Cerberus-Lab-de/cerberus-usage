@@ -2,6 +2,8 @@
 
 A small Windows tray app. It launches Obsidian with your Claude Max subscription, an API key or a local FreeLLM API, and shows your Max limits and what Claude costs. The display makes it clear who is paying right now.
 
+**[Download for Windows](https://github.com/Cerberus-Lab-de/cerberus-usage/releases/latest)** (run `CerberusUsage-Setup-<version>.exe`, per user, no admin rights; see [Install](#install) for the SmartScreen note)
+
 ![Cerberus Usage](docs/screenshot.png)
 
 **Website and full documentation (English and German):** [cerberus-lab.de/cerberus-usage](https://cerberus-lab.de/cerberus-usage)
