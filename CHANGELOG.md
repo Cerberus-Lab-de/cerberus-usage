@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- New: a "Claude Code" card with "Open terminal" and an update button that is only active when a newer version exists. The check asks `downloads.claude.ai` at start and every four hours; it can be switched off under "About".
 - The Visual C++ runtime is built into the app: it now also starts on a PC without `VCRUNTIME140.dll`.
 - Fixed: starting the app again while it is still loading now brings up its window, and says it is still starting if that takes longer.
 - The app no longer starts with administrator rights ("Run as administrator"): it does not need them, and Obsidian, installers, folders and links it opens would have inherited them.

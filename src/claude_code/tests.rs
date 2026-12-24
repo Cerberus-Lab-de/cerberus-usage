@@ -215,3 +215,21 @@ fn one_update_at_a_time_and_a_new_check_afterwards() {
     assert_eq!((got.check, got.updating), (Check::Current, false));
     assert_eq!(s.http.urls.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn a_byte_order_mark_does_not_change_the_channel() {
+    assert_eq!(channel(Some("\u{feff}{\"autoUpdatesChannel\":\"stable\"}")), Channel::Stable);
+}
+
+#[test]
+fn an_unread_version_after_a_change_is_tried_again_after_an_hour() {
+    let mut s = setup(vec![ok("2.1.358")]);
+    let start = Instant::now();
+    tick(&mut s, start);
+    *s.cli.version.lock().unwrap() = None;
+    *s.cli.stamp.lock().unwrap() = Some(2);
+    assert_eq!(state(&tick(&mut s, start)).check, Check::Unknown(Fail::Version));
+    *s.cli.version.lock().unwrap() = Some("2.1.358");
+    assert!(tick(&mut s, start + RETRY_AFTER_FAILURE - Duration::from_secs(1)).is_empty());
+    assert_eq!(state(&tick(&mut s, start + RETRY_AFTER_FAILURE)).check, Check::Current);
+}

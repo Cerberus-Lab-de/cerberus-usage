@@ -103,7 +103,13 @@ impl ClaudeUi {
         while let Ok(event) = events.try_recv() {
             log.claude(&event);
             match event {
-                ClaudeEvent::State(state) => self.state = state,
+                ClaudeEvent::State(state) => {
+                    // Updated after all, by hand or by itself: the note about the failure is outdated.
+                    if state.installed != self.state.installed {
+                        self.problem = None;
+                    }
+                    self.state = state;
+                }
                 ClaudeEvent::UpdateStarted => self.problem = None,
                 ClaudeEvent::UpdateDone { exit, .. } => {
                     self.problem = (exit != Some(0)).then(|| tr("claude.update_failed"));
@@ -177,5 +183,22 @@ mod tests {
         assert!(!v.update_enabled && !v.terminal_enabled);
         assert_eq!(v.update_label, "Update-Stand unbekannt");
         assert_eq!(v.note.as_deref(), Some("Claude Code ist nicht installiert."));
+    }
+
+    #[test]
+    fn the_failure_note_goes_when_the_version_moves_on() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut ui = ClaudeUi { events: Some(rx), ..ClaudeUi::default() };
+        let mut log = AppLog::default();
+        let done = ClaudeEvent::UpdateDone { exit: Some(1), installed: Some(Version::new(2, 1, 356)) };
+        tx.send(ClaudeEvent::State(state(Check::Current))).unwrap();
+        tx.send(done).unwrap();
+        tx.send(ClaudeEvent::State(state(Check::Current))).unwrap();
+        ui.poll(&mut log);
+        assert!(ui.problem.is_some(), "the same version: the note stays");
+        let newer = ClaudeState { installed: Some(Version::new(2, 1, 358)), ..state(Check::Current) };
+        tx.send(ClaudeEvent::State(newer)).unwrap();
+        ui.poll(&mut log);
+        assert_eq!(ui.problem, None);
     }
 }

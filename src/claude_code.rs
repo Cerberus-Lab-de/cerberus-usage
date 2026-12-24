@@ -129,7 +129,7 @@ pub fn parse_installed(answer: &str) -> Option<Version> {
 
 /// `autoUpdatesChannel` of Claude's `settings.json`.
 pub fn channel(settings: Option<&str>) -> Channel {
-    let value = settings.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let value = settings.and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok());
     match value.as_ref().and_then(|v| v.get("autoUpdatesChannel")).and_then(|v| v.as_str()) {
         Some("stable") => Channel::Stable,
         _ => Channel::Latest,
@@ -155,6 +155,8 @@ pub struct Checker {
     stamp: Option<(SystemTime, u64)>,
     latest: Option<Result<Version, Fail>>,
     next_check: Option<Instant>,
+    /// When to ask a program that did not tell its version again.
+    next_read: Option<Instant>,
 }
 
 impl Checker {
@@ -174,6 +176,7 @@ impl Checker {
             stamp: None,
             latest: None,
             next_check: None,
+            next_read: None,
         }
     }
 
@@ -184,9 +187,10 @@ impl Checker {
         }
         let stamp = self.cli.stamp();
         self.state.present = stamp.is_some();
-        if stamp != self.stamp || (self.state.installed.is_none() && self.due(now)) {
+        let retry = self.state.installed.is_none() && self.next_read.is_some_and(|at| now >= at);
+        if stamp != self.stamp || retry {
             self.stamp = stamp;
-            self.state.installed = stamp.and_then(|_| self.read_version());
+            self.refresh_installed(now);
         }
         if !self.enabled() {
             self.latest = None;
@@ -204,8 +208,9 @@ impl Checker {
         self.next_check.is_none_or(|at| now >= at)
     }
 
-    fn read_version(&self) -> Option<Version> {
-        self.cli.version().as_deref().and_then(parse_installed)
+    fn refresh_installed(&mut self, now: Instant) {
+        self.state.installed = self.stamp.and_then(|_| self.cli.version().as_deref().and_then(parse_installed));
+        self.next_read = self.state.installed.is_none().then(|| now + RETRY_AFTER_FAILURE);
     }
 
     /// Switched on in a settings file that can be read (a missing one means the default).
@@ -286,7 +291,7 @@ impl Checker {
     pub fn update_finished(&mut self, exit: Option<i32>, now: Instant, emit: &mut dyn FnMut(ClaudeEvent)) {
         self.state.updating = false;
         self.stamp = self.cli.stamp();
-        self.state.installed = self.stamp.and_then(|_| self.read_version());
+        self.refresh_installed(now);
         emit(ClaudeEvent::UpdateDone { exit, installed: self.state.installed.clone() });
         self.next_check = None;
         self.tick(now, emit);
