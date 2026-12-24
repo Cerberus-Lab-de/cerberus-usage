@@ -27,7 +27,7 @@ Windows 10/11 x86-64 only, MIT licensed, no telemetry. The interface comes in En
 - **API costs according to Anthropic** through the cost API, if an admin key is stored.
 - **Estimated balance:** the starting value from the Console, plus top-ups, minus API costs since the starting value.
 - **Alerts** for the monthly budget, low balance and a Max pause: as a banner in the window and as a colored dot on the tray icon. A banner also appears when the weekly Max limit reaches 90 %.
-- **Claude Code:** opens `claude` in a terminal (in your home folder, with your normal login) and shows whether a newer version exists; the update button is only active then and runs `claude update` in a window of its own. Only the native installation (`%USERPROFILE%\.local\bin\claude.exe`) is used.
+- **Claude Code:** opens `claude` in a terminal with your normal login, in the folder `Claude-Terminal` below your user folder (created when missing; Claude Code asks once whether you trust it, and you answer that yourself) and shows whether a newer version exists; the update button is only active then and runs `claude update` in a window of its own. Only the native installation (`%USERPROFILE%\.local\bin\claude.exe`) is used.
 - **Updates:** see below.
 
 ## Install

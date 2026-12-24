@@ -4,7 +4,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use cerberus_usage::claude_code::{terminal_command, update_command};
+use cerberus_usage::claude_code::{terminal_in, update_command};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -44,10 +44,13 @@ fn a_failed_update_keeps_its_exit_code() {
 }
 
 #[test]
-fn the_terminal_starts_the_program_in_the_home_folder() {
+fn the_terminal_starts_in_a_folder_of_its_own_below_home() {
     let (_dir, home) = home(0);
+    assert!(!home.join("Claude-Terminal").exists());
     // Without input, `cmd /k` ends after the program.
-    let (_, out) = run(terminal_command(&cmd_exe(), &home, r".local\bin\claude.cmd"));
+    let (_, out) = run(terminal_in(&cmd_exe(), &home, r".local\bin\claude.cmd").unwrap());
     assert!(out.contains("9.9.9"), "{out}");
-    assert!(out.contains("Max & Mo (x)"), "the prompt shows the folder: {out}");
+    assert!(out.contains(r"Max & Mo (x)\Claude-Terminal>"), "the prompt shows the folder: {out}");
+    // A second start finds the folder there.
+    assert!(terminal_in(&cmd_exe(), &home, r".local\bin\claude.cmd").is_ok());
 }

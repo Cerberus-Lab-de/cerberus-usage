@@ -28,6 +28,8 @@ pub const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60 * 60);
 const TICK: Duration = Duration::from_secs(60);
 /// Below the home folder. Relative, so no character of the user's name reaches a command line.
 const CLI: &str = r".local\bin\claude.exe";
+/// Below the home folder, where the terminal opens.
+const TERMINAL_FOLDER: &str = "Claude-Terminal";
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,11 +354,15 @@ pub fn spawn_claude(
     (handle, event_rx)
 }
 
-/// `cmd /d /k <cli>`: the window stays when Claude Code is left.
-pub fn terminal_command(cmd_exe: &Path, home: &Path, cli: &str) -> Command {
+/// `cmd /d /k <cli>` in [`TERMINAL_FOLDER`] below home, which is created when missing. Claude Code
+/// remembers a trusted folder, but never the home folder itself. The window stays when it is left.
+pub fn terminal_in(cmd_exe: &Path, home: &Path, cli: &str) -> io::Result<Command> {
+    let folder = home.join(TERMINAL_FOLDER);
+    std::fs::create_dir_all(&folder)?;
     let mut command = Command::new(cmd_exe);
-    command.current_dir(home).args(["/d", "/k"]).arg(cli);
-    command
+    // One level down, so the program is one level up.
+    command.current_dir(folder).args(["/d", "/k"]).arg(format!(r"..\{cli}"));
+    Ok(command)
 }
 
 /// Runs the update and ends with its exit code. A success closes the window after a few seconds, a
@@ -412,7 +418,7 @@ impl Cli for WindowsCli {
 
     fn open_terminal(&self) -> io::Result<()> {
         let (home, _) = self.exe().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        terminal_command(&Self::cmd_exe(), home, CLI).creation_flags(CREATE_NEW_CONSOLE).spawn().map(drop)
+        terminal_in(&Self::cmd_exe(), home, CLI)?.creation_flags(CREATE_NEW_CONSOLE).spawn().map(drop)
     }
 }
 
