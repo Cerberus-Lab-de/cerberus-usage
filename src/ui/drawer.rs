@@ -18,6 +18,7 @@ use eframe::egui::{
 use super::theme::palette::{AMBER, BG, CYAN, MUTED, TEXT};
 use super::details::api_state_text;
 use super::{CerberusApp, Notice, NoticeKind, amount_input, data_dir, key_field_id, key_status_line, wipe_key_field};
+use crate::settings::LimitsChoice;
 use crate::format::format_time_by;
 use crate::freellm;
 use crate::i18n::{tr, tr_args};
@@ -282,24 +283,38 @@ fn remove_click(paths: &StatusLinePaths, now: i64) -> Notice {
     }
 }
 
-/// The usage request switch. `flag` is what the poller reads. Off clears it first, so no token is
-/// read even when the choice cannot be saved; on sets it only after the choice is saved.
-fn apply_api_switch(settings_path: Option<&Path>, flag: &AtomicBool, on: bool) -> Result<Settings, String> {
-    if !on {
+/// The usage request choice. `flag` is what the poller reads. Anything but "always" clears it first,
+/// so no token is read even when the choice cannot be saved; "always" sets it only after saving.
+fn apply_api_choice(settings_path: Option<&Path>, flag: &AtomicBool, choice: LimitsChoice) -> Result<Settings, String> {
+    if choice != LimitsChoice::Always {
         flag.store(false, Ordering::SeqCst);
     }
     let Some(path) = settings_path else {
         return Err(tr("drawer.settings_unavailable"));
     };
-    let saved = update_settings(path, |s| Ok(Settings { limits_api_enabled: on, limits_api_off: !on, ..s.clone() }))?;
-    flag.store(on, Ordering::SeqCst);
+    let saved = update_settings(path, |s| {
+        Ok(Settings {
+            limits_api_enabled: choice == LimitsChoice::Always,
+            limits_api_off: choice == LimitsChoice::Off,
+            ..s.clone()
+        })
+    })?;
+    if choice == LimitsChoice::Always {
+        flag.store(true, Ordering::SeqCst);
+    }
     Ok(saved)
 }
 
-/// The line under the switch. It says what the last attempt did, never a value.
-fn api_state_line(on: bool, last: Option<ApiState>) -> String {
-    let state = if on { last.unwrap_or(ApiState::Ok) } else { ApiState::Off };
-    tr_args("limits.drawer.api_state", &[("state", &api_state_text(state))])
+/// The line under the choice. It says what the last attempt did, never a value.
+fn api_state_line(choice: LimitsChoice, on: bool, last: Option<ApiState>) -> String {
+    let text = if on {
+        api_state_text(last.unwrap_or(ApiState::Ok))
+    } else if choice == LimitsChoice::Auto {
+        tr("limits.api.waiting")
+    } else {
+        api_state_text(ApiState::Off)
+    };
+    tr_args("limits.drawer.api_state", &[("state", &text)])
 }
 
 fn open_lang_folder() -> Result<(), String> {
@@ -503,16 +518,17 @@ impl CerberusApp {
         self.drawer_status_line = real_status_line_paths().map(StatusLineView::read);
     }
 
-    fn switch_limits_api(&mut self, ctx: &egui::Context, on: bool) {
-        self.auto_limits.switched(on);
-        match apply_api_switch(self.state.settings_path.as_deref(), &self.limits_api, on) {
+    fn choose_limits_api(&mut self, ctx: &egui::Context, choice: LimitsChoice) {
+        self.auto_limits.chose(choice);
+        match apply_api_choice(self.state.settings_path.as_deref(), &self.limits_api, choice) {
             Ok(settings) => {
+                self.auto_limits.saved(choice);
                 self.state.settings = settings;
                 self.notes.remove(&NoteKey::LimitsApi);
             }
             Err(text) => self.set_note(NoteKey::LimitsApi, NoticeKind::Error, text),
         }
-        self.limits.set_api_on(self.limits_api.load(Ordering::SeqCst));
+        self.sync_limits_switch();
         ctx.request_repaint();
     }
 
@@ -523,14 +539,23 @@ impl CerberusApp {
             warn(ui, &tr("limits.drawer.no_claude"));
         }
 
-        // The box shows what the poller does. Switching off stays possible whatever else is broken.
-        let mut on = self.limits_api.load(Ordering::SeqCst);
-        let usable = on || (can_save && found.is_some());
-        if ui.add_enabled(usable, egui::Checkbox::new(&mut on, tr("limits.drawer.api_switch"))).changed() {
-            self.switch_limits_api(ui.ctx(), on);
+        // The buttons show the choice, not what the poller does right now. "Off" stays clickable
+        // whatever else is broken.
+        let chosen = self.auto_limits.effective(self.state.settings.limits_choice());
+        ui.label(tr("limits.drawer.api_switch"));
+        for (choice, label) in [
+            (LimitsChoice::Auto, "limits.drawer.api_auto"),
+            (LimitsChoice::Always, "limits.drawer.api_always"),
+            (LimitsChoice::Off, "limits.drawer.api_never"),
+        ] {
+            let usable = choice == LimitsChoice::Off || (can_save && found.is_some());
+            let button = egui::RadioButton::new(chosen == choice, tr(label));
+            if ui.add_enabled(usable, button).clicked() && chosen != choice {
+                self.choose_limits_api(ui.ctx(), choice);
+            }
         }
         hint(ui, &tr("limits.drawer.api_explain"));
-        hint(ui, &api_state_line(self.limits_api.load(Ordering::SeqCst), self.limits.api_state()));
+        hint(ui, &api_state_line(chosen, self.limits_api.load(Ordering::SeqCst), self.limits.api_state()));
         field_note(ui, self.note(NoteKey::LimitsApi));
 
         ui.add_space(6.0);
@@ -1408,15 +1433,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let flag = AtomicBool::new(false);
-        let saved = apply_api_switch(Some(&path), &flag, true).unwrap();
-        assert!(saved.limits_api_enabled && !saved.limits_api_off && flag.load(Ordering::SeqCst));
-        assert!(crate::settings::load(&path).0.limits_api_enabled);
+        let saved = apply_api_choice(Some(&path), &flag, LimitsChoice::Always).unwrap();
+        assert!(saved.limits_choice() == LimitsChoice::Always && flag.load(Ordering::SeqCst));
+        assert_eq!(crate::settings::load(&path).0.limits_choice(), LimitsChoice::Always);
 
         // Without a saved choice the token is not read.
         let flag = AtomicBool::new(false);
         std::fs::write(&path, "{ broken").unwrap();
-        assert!(apply_api_switch(Some(&path), &flag, true).is_err());
-        assert!(apply_api_switch(None, &flag, true).is_err());
+        assert!(apply_api_choice(Some(&path), &flag, LimitsChoice::Always).is_err());
+        assert!(apply_api_choice(None, &flag, LimitsChoice::Always).is_err());
         assert!(!flag.load(Ordering::SeqCst));
     }
 
@@ -1425,18 +1450,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let flag = AtomicBool::new(false);
-        apply_api_switch(Some(&path), &flag, true).unwrap();
-        let saved = apply_api_switch(Some(&path), &flag, false).unwrap();
-        assert!(!saved.limits_api_enabled && !flag.load(Ordering::SeqCst));
-        assert!(!crate::settings::load(&path).0.limits_api_enabled);
-        // Switched off by hand is remembered, so that "Max" does not switch it on again.
-        assert!(crate::settings::load(&path).0.limits_api_off);
+        apply_api_choice(Some(&path), &flag, LimitsChoice::Always).unwrap();
+        for choice in [LimitsChoice::Off, LimitsChoice::Auto] {
+            let saved = apply_api_choice(Some(&path), &flag, choice).unwrap();
+            assert!(!flag.load(Ordering::SeqCst), "{choice:?}");
+            assert_eq!(saved.limits_choice(), choice);
+            assert_eq!(crate::settings::load(&path).0.limits_choice(), choice);
+        }
 
         // Off takes effect even when it cannot be saved.
         std::fs::write(&path, "{ broken").unwrap();
         for target in [Some(path.as_path()), None] {
             flag.store(true, Ordering::SeqCst);
-            assert!(apply_api_switch(target, &flag, false).is_err());
+            assert!(apply_api_choice(target, &flag, LimitsChoice::Off).is_err());
             assert!(!flag.load(Ordering::SeqCst));
         }
     }
@@ -1564,16 +1590,17 @@ mod tests {
         std::fs::write(&creds, format!(r#"{{"claudeAiOauth":{{"accessToken":"{TOKEN}"}}}}"#)).unwrap();
         let (state, _) = crate::limits_api::fetch_once(&creds, &Echo, 0, 0);
         assert_eq!(state, ApiState::Offline);
-        let line = api_state_line(true, Some(state));
+        let line = api_state_line(LimitsChoice::Always, true, Some(state));
         assert!(line.contains(&tr("limits.api.offline")) && !line.contains("SECRET"), "{line}");
     }
 
     #[test]
     fn api_state_line_follows_switch_and_last_attempt() {
         let line = |key: &str| tr_args("limits.drawer.api_state", &[("state", &tr(key))]);
-        assert_eq!(api_state_line(false, Some(ApiState::Ok)), line("limits.api.off"));
+        assert_eq!(api_state_line(LimitsChoice::Off, false, Some(ApiState::Ok)), line("limits.api.off"));
         // Switched on, no answer yet: no value is promised, only that the request is on.
-        assert_eq!(api_state_line(true, None), line("limits.api.ok"));
-        assert_eq!(api_state_line(true, Some(ApiState::Expired)), line("limits.api.expired"));
+        assert_eq!(api_state_line(LimitsChoice::Always, true, None), line("limits.api.ok"));
+        assert_eq!(api_state_line(LimitsChoice::Auto, true, Some(ApiState::Expired)), line("limits.api.expired"));
+        assert_eq!(api_state_line(LimitsChoice::Auto, false, None), line("limits.api.waiting"));
     }
 }

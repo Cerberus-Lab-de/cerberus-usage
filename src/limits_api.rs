@@ -1,5 +1,5 @@
 //! Source B of the Max limits: asks the endpoint behind Claude's `/usage` with the login token
-//! Claude Code stored. Off unless the user switches it on; the endpoint is not officially
+//! Claude Code stored. Runs while "Max" is recognised or when the user chooses so; the endpoint is not officially
 //! documented.
 //!
 //! Token rules: the credentials file is read fresh for every request and never written, the token

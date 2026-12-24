@@ -2,8 +2,8 @@
 
 ## [1.3.1] - 2026-12-24
 
-- **Changed default:** while the app recognises Max, it now asks Anthropic for the Max limits by itself, so the limit bars appear without switching anything on. For this it reads Claude Code's login token and sends it to `api.anthropic.com/api/oauth/usage`, an interface that is not officially documented. Switch "Ask Anthropic for the Max limits" off and it stays off.
-- If you had switched the request off in 1.2 or 1.3, switch it off once more: those versions did not record the difference between "never touched" and "switched off".
+- **Changed default:** while the app recognises Max, it now asks Anthropic for the Max limits by itself, so the limit bars appear without switching anything on. For this it reads Claude Code's login token and sends it to `api.anthropic.com/api/oauth/usage`, an interface that is not officially documented. The setting now has three choices: automatically with Max (default), always, and off.
+- If you had switched the request off in 1.2 or 1.3, choose "Off" once: those versions did not record the difference between "never touched" and "switched off". Going back to an older version forgets "Off".
 - The limits are refreshed every two minutes instead of every five.
 
 ## [1.3.0] - 2026-12-24

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use eframe::egui::{self, RichText};
 
+use crate::settings::LimitsChoice;
 use crate::analytics::{DEFAULT_API_INTERVAL, Http, UreqHttp};
 use crate::update::UpdateHttp;
 use crate::update_worker::spawn_update_checker;
@@ -224,6 +225,9 @@ pub struct AppState {
     state_note_shown: bool,
     /// The settings problem of the last snapshot, to notice when the file breaks or is repaired.
     seen_settings_error: Option<String>,
+    /// The last [`AppState::reload_settings`] read what is really there.
+    pub settings_readable: bool,
+    settings_file_seen: bool,
 }
 
 impl AppState {
@@ -268,6 +272,8 @@ impl AppState {
             worker_gone: false,
             state_note_shown: false,
             seen_settings_error: None,
+            settings_readable: false,
+            settings_file_seen: false,
         }
     }
 
@@ -341,7 +347,11 @@ impl AppState {
     /// problem itself comes from the worker snapshot (`settings_error`).
     pub fn reload_settings(&mut self) {
         if let Some(path) = &self.settings_path {
+            let present = path.exists();
             let (settings, error) = crate::settings::load(path);
+            // A file that was there and is gone reads as defaults, which is not what was chosen.
+            self.settings_readable = error.is_none() && (present || !self.settings_file_seen);
+            self.settings_file_seen |= present;
             if error.is_none() {
                 self.settings = settings;
                 // Fields the user has not touched follow the file (broken at start, edited externally).
@@ -716,9 +726,7 @@ fn spawn_launch(inputs: LaunchInputs, shared: crate::freellm_windows::SharedFree
                         // whichever of those is waiting on it.
                         on_spawn_and_persist(&shared, inputs.mode, now);
                         if let (Some(vault), Some(path)) = (inputs.vault.clone(), settings_path.as_ref()) {
-                            let mut settings = settings;
-                            settings.last_started_vault = Some(vault);
-                            let _ = crate::settings::save(path, &settings);
+                            remember_vault(path, vault);
                         }
                     }
                     LaunchMsg::Done(inputs.mode, outcome)
@@ -1008,30 +1016,50 @@ fn spawn_detector(ctx: egui::Context) -> Arc<Found> {
     found
 }
 
-/// Whether the usage request runs: by its switch, or by itself while "Max" is recognised, unless it
-/// was switched off by hand.
+/// Whether the usage request runs: always, never, or by itself while "Max" is recognised.
 #[derive(Default)]
 pub struct AutoLimits {
     /// "Max" was recognised in this run: the last values stay on screen after Obsidian is closed.
     seen_max: bool,
-    /// Switched off in this run. Counts even when the choice could not be saved.
+    /// "Off" was chosen in this run. Counts even when it could not be saved.
     off_now: bool,
 }
 
 impl AutoLimits {
-    /// The switch was clicked.
-    pub fn switched(&mut self, on: bool) {
-        self.off_now = !on;
+    /// A choice was clicked. "Off" counts from here on.
+    pub fn chose(&mut self, choice: LimitsChoice) {
+        self.off_now |= choice == LimitsChoice::Off;
     }
 
-    /// (ask Anthropic now, keep showing what was asked). `choice_readable` is false while the
-    /// settings cannot be read: then a "switched off" could be hidden in them.
-    pub fn decide(&mut self, enabled: bool, off: bool, choice_readable: bool, mode: ModeDisplay) -> (bool, bool) {
-        let allowed = choice_readable && !off && !self.off_now;
-        let auto = allowed && mode == ModeDisplay::Max;
-        self.seen_max |= auto;
-        (enabled || auto, enabled || (allowed && self.seen_max))
+    /// The choice is on disk.
+    pub fn saved(&mut self, choice: LimitsChoice) {
+        self.off_now = choice == LimitsChoice::Off;
     }
+
+    /// The choice that counts.
+    pub fn effective(&self, saved: LimitsChoice) -> LimitsChoice {
+        if self.off_now { LimitsChoice::Off } else { saved }
+    }
+
+    /// (ask Anthropic now, keep showing what was asked). `readable` is false while the settings
+    /// cannot be read: then an "off" could be hidden in them.
+    pub fn decide(&mut self, saved: LimitsChoice, readable: bool, mode: ModeDisplay) -> (bool, bool) {
+        match self.effective(saved) {
+            LimitsChoice::Off => (false, false),
+            LimitsChoice::Always => (true, true),
+            LimitsChoice::Auto => {
+                let ask = readable && mode == ModeDisplay::Max;
+                self.seen_max |= ask;
+                (ask, self.seen_max)
+            }
+        }
+    }
+}
+
+/// Writes the started vault into the settings as they are now: the launch takes a while, and the
+/// copy it began with may be outdated.
+fn remember_vault(path: &std::path::Path, vault: String) {
+    let _ = crate::cards::update_settings(path, |s| Ok(Settings { last_started_vault: Some(vault), ..s.clone() }));
 }
 
 /// The switch of the usage poller and its events. Without Claude's folder no thread is started;
@@ -1311,17 +1339,18 @@ impl CerberusApp {
         );
     }
 
+    /// Sets the poller's switch from the saved choice and the recognised mode.
+    fn sync_limits_switch(&mut self) {
+        let choice = self.state.settings.limits_choice();
+        let (ask, show) = self.auto_limits.decide(choice, self.state.settings_readable, self.state.mode);
+        self.limits_api.store(ask, Ordering::SeqCst);
+        self.limits.set_api_on(show);
+    }
+
     /// Takes in new limit data and merges it again.
     fn poll_limits(&mut self, ctx: &egui::Context) {
         let now = chrono::Utc::now();
-        // Until the worker has read the settings once, nothing is asked by itself.
-        let readable = self.state.settings_path.is_some()
-            && self.state.snapshot.as_ref().is_some_and(|s| s.settings_error.is_none());
-        let settings = &self.state.settings;
-        let (ask, show) =
-            self.auto_limits.decide(settings.limits_api_enabled, settings.limits_api_off, readable, self.state.mode);
-        self.limits_api.store(ask, Ordering::SeqCst);
-        self.limits.set_api_on(show);
+        self.sync_limits_switch();
         self.limits.reload_if_changed(&data_dir());
         if let Some(rx) = &self.limits_rx {
             while let Ok(event) = rx.try_recv() {
@@ -1409,6 +1438,8 @@ impl CerberusApp {
                     LaunchMsg::Done(mode, outcome) => {
                         let started = outcome == LaunchOutcome::Started;
                         self.state.apply_outcome(mode, outcome, now);
+                        // A start with another mode must not leave the request running until the next frame.
+                        self.sync_limits_switch();
                         if started {
                             self.detected.started();
                             // Re-check once the grace period is over (the poller only reports changes).
@@ -1924,21 +1955,65 @@ mod tests {
 
     #[test]
     fn max_asks_for_the_limits_by_itself_unless_switched_off() {
+        use LimitsChoice::{Always, Auto, Off};
         let mut auto = AutoLimits::default();
-        // (switch, switched off, choice readable, mode) -> (ask, keep showing)
-        assert_eq!(auto.decide(false, false, true, ModeDisplay::ApiKey), (false, false));
-        assert_eq!(auto.decide(false, false, false, ModeDisplay::Max), (false, false), "unreadable settings");
-        assert_eq!(auto.decide(false, true, true, ModeDisplay::Max), (false, false), "switched off");
-        assert_eq!(auto.decide(false, false, true, ModeDisplay::Max), (true, true));
+        // (saved choice, readable, mode) -> (ask, keep showing)
+        assert_eq!(auto.decide(Auto, true, ModeDisplay::ApiKey), (false, false));
+        assert_eq!(auto.decide(Auto, false, ModeDisplay::Max), (false, false), "unreadable settings");
+        assert_eq!(auto.decide(Off, true, ModeDisplay::Max), (false, false));
+        assert_eq!(auto.decide(Auto, true, ModeDisplay::Max), (true, true));
         for mode in [ModeDisplay::Closed, ModeDisplay::ApiKey, ModeDisplay::FreeLlm, ModeDisplay::Unknown] {
-            assert_eq!(auto.decide(false, false, true, mode), (false, true), "{mode:?}");
+            assert_eq!(auto.decide(Auto, true, mode), (false, true), "{mode:?}");
         }
-        assert_eq!(auto.decide(true, false, true, ModeDisplay::ApiKey), (true, true), "switched on by hand");
-        // Off counts at once, also while it could not be saved.
-        auto.switched(false);
-        assert_eq!(auto.decide(false, false, true, ModeDisplay::Max), (false, false));
-        auto.switched(true);
-        assert_eq!(auto.decide(false, false, true, ModeDisplay::Max), (true, true));
+        assert_eq!(auto.decide(Always, true, ModeDisplay::ApiKey), (true, true));
+    }
+
+    #[test]
+    fn switched_off_wins_while_it_could_not_be_saved() {
+        use LimitsChoice::{Always, Auto, Off};
+        let mut auto = AutoLimits::default();
+        auto.chose(Off);
+        // The file still says "always" or nothing, because the save failed.
+        for (saved, readable) in [(Always, true), (Always, false), (Auto, true)] {
+            assert_eq!(auto.decide(saved, readable, ModeDisplay::Max), (false, false), "{saved:?} {readable}");
+        }
+        // Choosing something else counts only once it is saved.
+        auto.chose(Always);
+        assert_eq!(auto.decide(Always, true, ModeDisplay::Max), (false, false));
+        auto.saved(Auto);
+        assert_eq!(auto.decide(Auto, true, ModeDisplay::Max), (true, true));
+    }
+
+    #[test]
+    fn a_vanished_settings_file_does_not_count_as_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut s = AppState::new();
+        s.settings_path = Some(path.clone());
+        assert!(!s.settings_readable, "nothing read yet");
+        s.reload_settings();
+        assert!(s.settings_readable, "a fresh install has no file");
+        std::fs::write(&path, "{}").unwrap();
+        s.reload_settings();
+        assert!(s.settings_readable);
+        std::fs::write(&path, "{ broken").unwrap();
+        s.reload_settings();
+        assert!(!s.settings_readable);
+        std::fs::remove_file(&path).unwrap();
+        s.reload_settings();
+        assert!(!s.settings_readable, "a saved \"off\" may be gone with the file");
+    }
+
+    #[test]
+    fn remembering_the_vault_keeps_what_was_saved_during_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let during = Settings { limits_api_off: true, ..Settings::default() };
+        crate::settings::save(&path, &during).unwrap();
+        remember_vault(&path, "C:/vault".into());
+        let now = crate::settings::load(&path).0;
+        assert!(now.limits_api_off);
+        assert_eq!(now.last_started_vault.as_deref(), Some("C:/vault"));
     }
 
     #[test]

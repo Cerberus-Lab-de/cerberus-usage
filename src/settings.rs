@@ -81,7 +81,8 @@ pub struct Settings {
     pub vaults_without_customer_data: Vec<String>,
     /// The vault path (`vaults::vault_key`) last started (any mode), used for the default pick.
     pub last_started_vault: Option<String>,
-    /// Ask Anthropic for the Max limits with the Claude login token (`limits_api`). Default false.
+    /// Ask Anthropic for the Max limits with the Claude login token (`limits_api`) in every mode.
+    /// Default false: then it runs only while "Max" is recognised.
     pub limits_api_enabled: bool,
     /// The request was switched off by hand: recognising "Max" then does not start it either.
     pub limits_api_off: bool,
@@ -91,6 +92,26 @@ pub struct Settings {
 
 fn default_true() -> bool {
     true
+}
+
+/// What the user wants for the Max limits request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitsChoice {
+    /// The default: it runs while "Max" is recognised.
+    Auto,
+    Always,
+    Off,
+}
+
+impl Settings {
+    /// Off wins over on.
+    pub fn limits_choice(&self) -> LimitsChoice {
+        match (self.limits_api_off, self.limits_api_enabled) {
+            (true, _) => LimitsChoice::Off,
+            (false, true) => LimitsChoice::Always,
+            (false, false) => LimitsChoice::Auto,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -280,7 +301,7 @@ mod tests {
 
     #[test]
     fn limits_settings_default_to_off() {
-        assert!(!Settings::default().limits_api_enabled, "the usage endpoint is opt-in");
+        assert!(!Settings::default().limits_api_enabled, "asking in every mode is opt-in");
         let old: Settings = serde_json::from_str(r#"{"monthly_budget_nano": 5}"#).unwrap();
         assert!(!old.limits_api_enabled);
         assert!(!old.limits_api_off, "nobody switched it off yet");
