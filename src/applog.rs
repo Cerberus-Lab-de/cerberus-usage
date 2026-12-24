@@ -6,6 +6,9 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use chrono::Local;
+use semver::Version;
+
+use crate::claude_code::{ClaudeEvent, Fail};
 
 /// When the file grows beyond this it is started afresh.
 const MAX_LOG_BYTES: u64 = 256 * 1024;
@@ -68,6 +71,35 @@ impl AppLog {
         self.write("launch key_store_error");
     }
 
+    /// Claude Code: versions, exit codes and fixed words only.
+    pub fn claude(&mut self, event: &ClaudeEvent) {
+        let version = |v: &Option<Version>| v.as_ref().map_or_else(|| "unknown".to_string(), Version::to_string);
+        match event {
+            ClaudeEvent::Checked { installed, latest, channel } => {
+                self.write(&format!("claude check installed={installed} latest={latest} channel={}", channel.name()));
+            }
+            ClaudeEvent::CheckFailed(why) => {
+                let why = match why {
+                    Fail::Offline => "offline".to_string(),
+                    Fail::Status(status) => format!("status_{status}"),
+                    Fail::Answer => "bad_answer".to_string(),
+                    Fail::Version => "no_version".to_string(),
+                };
+                self.write(&format!("claude check failed={why}"));
+            }
+            ClaudeEvent::UpdateStarted => self.write("claude update start"),
+            ClaudeEvent::UpdateDone { exit, installed } => {
+                let exit = exit.map_or_else(|| "none".to_string(), |code| code.to_string());
+                self.write(&format!("claude update done exit={exit} installed={}", version(installed)));
+            }
+            ClaudeEvent::State(_) => {}
+        }
+    }
+
+    pub fn claude_terminal(&mut self, opened: bool) {
+        self.write(if opened { "claude terminal opened" } else { "claude terminal failed" });
+    }
+
     pub fn launch(&mut self, mode: impl Debug, result: &impl Debug) {
         self.write(&format!("launch mode={} result={}", name(&mode), name(result)));
     }
@@ -84,6 +116,32 @@ mod tests {
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap_or_default();
         // Without date and time.
         text.lines().map(|l| l[20..].to_string()).collect()
+    }
+
+    #[test]
+    fn claude_lines_carry_versions_and_fixed_words() {
+        use crate::claude_code::Channel;
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = AppLog::new(dir.path().join(FILE));
+        let v = |patch| Version::new(2, 1, patch);
+        log.claude(&ClaudeEvent::Checked { installed: v(356), latest: v(358), channel: Channel::Latest });
+        log.claude(&ClaudeEvent::CheckFailed(Fail::Status(503)));
+        log.claude(&ClaudeEvent::UpdateStarted);
+        log.claude(&ClaudeEvent::UpdateDone { exit: Some(0), installed: Some(v(358)) });
+        log.claude(&ClaudeEvent::UpdateDone { exit: None, installed: None });
+        log.claude_terminal(true);
+        let got = lines(dir.path());
+        assert_eq!(
+            got,
+            [
+                "claude check installed=2.1.356 latest=2.1.358 channel=latest",
+                "claude check failed=status_503",
+                "claude update start",
+                "claude update done exit=0 installed=2.1.358",
+                "claude update done exit=none installed=unknown",
+                "claude terminal opened",
+            ]
+        );
     }
 
     #[test]

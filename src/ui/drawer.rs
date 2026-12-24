@@ -772,6 +772,21 @@ impl CerberusApp {
         }
     }
 
+    fn apply_check_claude_updates(&mut self, on: bool) {
+        let Some(path) = self.state.settings_path.clone() else {
+            self.set_note(NoteKey::Updates, NoticeKind::Error, tr("drawer.settings_unavailable"));
+            return;
+        };
+        match update_settings(&path, |s| Ok(crate::settings::Settings { check_claude_updates: on, ..s.clone() })) {
+            Ok(settings) => {
+                self.state.settings = settings;
+                self.notes.remove(&NoteKey::Updates);
+                self.claude.settings_changed();
+            }
+            Err(text) => self.set_note(NoteKey::Updates, NoticeKind::Error, text),
+        }
+    }
+
     pub(super) fn apply_settings_action(&mut self, action: SettingsAction) {
         let key = action.note_key();
         let Some(path) = self.state.settings_path.clone() else {
@@ -974,6 +989,15 @@ impl CerberusApp {
             let check_updates = self.state.settings.check_updates;
             if let Some(on) = self.update.draw_about(ui, check_updates, can_save, !broken, launch_running) {
                 self.apply_check_updates(on);
+            }
+            if !broken {
+                ui.add_space(4.0);
+                ui.add_enabled_ui(can_save, |ui| {
+                    let mut on = self.state.settings.check_claude_updates;
+                    if ui.checkbox(&mut on, tr("toggle.check_claude_updates")).changed() {
+                        self.apply_check_claude_updates(on);
+                    }
+                });
             }
             field_note(ui, self.note(NoteKey::Updates));
         });

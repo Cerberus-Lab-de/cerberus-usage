@@ -64,6 +64,9 @@ pub struct Settings {
     /// user asks for a check or installs.
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    /// Ask Anthropic's download server whether a newer Claude Code exists.
+    #[serde(default = "default_true")]
+    pub check_claude_updates: bool,
     /// Interface language code; `None` follows the system.
     pub language: Option<String>,
     /// Keys are written readable instead of DPAPI-encrypted.
@@ -124,6 +127,7 @@ impl Default for Settings {
             obsidian_path: None,
             logs_root: None,
             check_updates: true,
+            check_claude_updates: true,
             language: None,
             keys_plaintext: false,
             api_key: None,
@@ -247,6 +251,7 @@ mod tests {
             obsidian_path: None,
             logs_root: None,
             check_updates: false,
+            check_claude_updates: false,
             language: Some("de".to_string()),
             keys_plaintext: true,
             api_key: Some(StoredKey { form: KeyForm::Plain, value: "x".to_string() }),

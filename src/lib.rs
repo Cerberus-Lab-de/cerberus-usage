@@ -39,4 +39,5 @@ pub mod proc_env;
 pub mod limits;
 pub mod limits_api;
 pub mod applog;
+pub mod claude_code;
 pub mod statusline_setup;

@@ -472,5 +472,17 @@
   "drawer.example": "z. B. {value}",
   "single_instance.hung": "Cerberus Usage läuft bereits, antwortet aber nicht. Warte einen Moment oder beende die App im Task-Manager.",
   "details.balance.title": "GUTHABEN · GESCHÄTZT",
-  "details.balance.set": "Startwert eintragen"
+  "details.balance.set": "Startwert eintragen",
+  "claude.title": "CLAUDE CODE",
+  "claude.terminal": "Terminal öffnen",
+  "claude.update_available": "Update verfügbar: {from} → {to}",
+  "claude.current": "Aktuell ({version})",
+  "claude.checking": "Prüfe …",
+  "claude.unknown": "Update-Stand unbekannt",
+  "claude.off": "Update-Prüfung aus",
+  "claude.updating": "Update läuft …",
+  "claude.missing": "Claude Code ist nicht installiert.",
+  "claude.terminal_failed": "Das Terminal ließ sich nicht öffnen.",
+  "claude.update_failed": "Das Update von Claude Code ist fehlgeschlagen.",
+  "toggle.check_claude_updates": "Nach Claude-Code-Updates suchen"
 }

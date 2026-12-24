@@ -472,5 +472,17 @@
   "drawer.example": "e.g. {value}",
   "single_instance.hung": "Cerberus Usage is already running but does not respond. Wait a moment or end it in Task Manager.",
   "details.balance.title": "BALANCE · ESTIMATED",
-  "details.balance.set": "Enter a starting value"
+  "details.balance.set": "Enter a starting value",
+  "claude.title": "CLAUDE CODE",
+  "claude.terminal": "Open terminal",
+  "claude.update_available": "Update available: {from} → {to}",
+  "claude.current": "Up to date ({version})",
+  "claude.checking": "Checking …",
+  "claude.unknown": "Update state unknown",
+  "claude.off": "Update check off",
+  "claude.updating": "Updating …",
+  "claude.missing": "Claude Code is not installed.",
+  "claude.terminal_failed": "The terminal could not be opened.",
+  "claude.update_failed": "The Claude Code update failed.",
+  "toggle.check_claude_updates": "Check for Claude Code updates"
 }

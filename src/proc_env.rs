@@ -282,6 +282,11 @@ pub fn auth_status(exe: &Path, config_dir: Option<&Path>) -> Option<String> {
     if let Some(dir) = exe.parent().filter(|d| !d.as_os_str().is_empty()) {
         cmd.current_dir(dir);
     }
+    answer_of(&mut cmd)
+}
+
+/// What a console program prints, without a window, bounded in size and time.
+pub(crate) fn answer_of(cmd: &mut Command) -> Option<String> {
     let mut child = cmd
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())

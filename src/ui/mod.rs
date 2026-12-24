@@ -2,6 +2,7 @@
 
 mod banners;
 mod chart;
+mod claude_row;
 mod cockpit;
 pub(crate) mod details;
 mod limit_bars;
@@ -21,6 +22,7 @@ use chrono::{DateTime, Local};
 use eframe::egui::{self, RichText};
 
 use crate::applog::AppLog;
+use crate::claude_code::{Checker, ClaudeEvent, ClaudeHandle, WindowsCli, spawn_claude};
 use crate::settings::LimitsChoice;
 use crate::analytics::{DEFAULT_API_INTERVAL, Http, UreqHttp};
 use crate::update::UpdateHttp;
@@ -1191,6 +1193,7 @@ pub struct CerberusApp {
     limits_api: Arc<AtomicBool>,
     auto_limits: AutoLimits,
     applog: AppLog,
+    claude: claude_row::ClaudeUi,
     limits_rx: Option<Receiver<LimitsEvent>>,
 }
 
@@ -1304,6 +1307,7 @@ impl CerberusApp {
             limits_api,
             auto_limits: AutoLimits::default(),
             applog: AppLog::default(),
+            claude: Default::default(),
             limits_rx: None,
             state,
             snapshots,
@@ -1352,6 +1356,7 @@ impl CerberusApp {
     fn start_limits(&mut self, ctx: egui::Context) {
         self.applog = AppLog::new(data_dir().join(crate::applog::FILE));
         self.applog.started(env!("CARGO_PKG_VERSION"));
+        self.claude.start(start_claude(ctx.clone()));
         (self.limits_api, self.limits_rx) = start_limits_poller(
             claude_paths(&real_env),
             self.state.settings.limits_choice() == LimitsChoice::Always,
@@ -1374,6 +1379,7 @@ impl CerberusApp {
     /// Takes in new limit data and merges it again.
     fn poll_limits(&mut self, ctx: &egui::Context) {
         let now = chrono::Utc::now();
+        self.claude.poll(&mut self.applog);
         self.sync_limits_switch();
         self.limits.reload_if_changed(&data_dir());
         if let Some(rx) = &self.limits_rx {
@@ -1812,6 +1818,7 @@ impl CerberusApp {
         if missing.is_some_and(|m| m.install) {
             self.installer.ask(freellm_dialog::repaint(ctx));
         }
+        self.claude.draw(ui, &mut self.applog);
 
         let open = self.detail.is_some();
         let t = ctx.animate_bool_with_time(egui::Id::unique("detail-open"), open, 0.18);
@@ -1952,6 +1959,18 @@ fn note_scale(seen: &mut Option<(f32, Option<Instant>)>, ctx: &egui::Context) {
         }
         Some(_) => {}
     }
+}
+
+/// The checker for Claude Code. Not part of `new`: it looks into the user's home and asks the network.
+fn start_claude(ctx: egui::Context) -> (ClaudeHandle, Receiver<ClaudeEvent>) {
+    let cli = Arc::new(WindowsCli { home: crate::paths::abs_env(&real_env, "USERPROFILE") });
+    let checker = Checker::new(
+        Arc::new(UreqHttp::new()),
+        cli,
+        crate::settings::default_path().ok(),
+        claude_paths(&real_env).map(|p| p.settings),
+    );
+    spawn_claude(checker, move || ctx.request_repaint())
 }
 
 fn data_dir() -> PathBuf {

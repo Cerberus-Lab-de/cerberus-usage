@@ -923,14 +923,14 @@ mod tests {
     }
 
     /// Modules whose texts come from the language files, outside the window code.
-    const NON_UI_MODULES: [&str; 26] = ["applog", "freellm_install", "detect", "detector", "proc_env", 
+    const NON_UI_MODULES: [&str; 27] = ["applog", "claude_code", "freellm_install", "detect", "detector", "proc_env", 
         "format", "cards", "view", "report", "worker", "analytics", "update", "update_worker", "paths", "paths_ui",
         "secrets", "settings", "cleanup", "crash", "single_instance", "launcher", "balance", "log_scan",
         "config_store", "statusline_setup", "limits_api",
     ];
 
     /// The window code and the tray: every text the user sees there comes from the language files.
-    const UI_MODULES: [&str; 11] = ["ui/freellm_dialog", 
+    const UI_MODULES: [&str; 12] = ["ui/freellm_dialog", "ui/claude_row", 
         "ui/mod", "ui/limit_bars", "ui/cockpit", "ui/details", "ui/banners", "ui/chart", "ui/drawer", "ui/updates", "ui/theme", "tray",
     ];
 
