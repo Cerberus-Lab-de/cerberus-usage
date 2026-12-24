@@ -550,7 +550,9 @@ impl CerberusApp {
         ] {
             let usable = choice == LimitsChoice::Off || (can_save && found.is_some());
             let button = egui::RadioButton::new(chosen == choice, tr(label));
-            if ui.add_enabled(usable, button).clicked() && chosen != choice {
+            // Clicking the selected button again saves it, after a save that failed.
+            let unsaved = self.state.settings.limits_choice() != choice;
+            if ui.add_enabled(usable, button).clicked() && (chosen != choice || unsaved) {
                 self.choose_limits_api(ui.ctx(), choice);
             }
         }

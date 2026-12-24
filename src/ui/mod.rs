@@ -1280,7 +1280,7 @@ impl CerberusApp {
 
         let mut limits = LimitsState::default();
         limits.dismissed = state.settings.limits_banner_dismissed;
-        let limits_api = Arc::new(AtomicBool::new(state.settings.limits_api_enabled));
+        let limits_api = Arc::new(AtomicBool::new(state.settings.limits_choice() == LimitsChoice::Always));
 
         Self {
             limits,
@@ -1332,7 +1332,7 @@ impl CerberusApp {
     fn start_limits(&mut self, ctx: egui::Context) {
         (self.limits_api, self.limits_rx) = start_limits_poller(
             claude_paths(&real_env),
-            self.state.settings.limits_api_enabled,
+            self.state.settings.limits_choice() == LimitsChoice::Always,
             data_dir(),
             Arc::new(UreqHttp::new()),
             ctx,
