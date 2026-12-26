@@ -40,7 +40,7 @@ Windows 10/11 x86-64 only, MIT licensed, no telemetry. The interface comes in En
 1. Windows 10/11 (x86-64).
 2. [Claude Code](https://code.claude.com/docs/en/setup), Anthropic's CLI. Claude in Obsidian runs through it, and it is the connection to your Anthropic account. Use the native installation: an npm installation is not read, and the Claude Code buttons do not work with it.
 3. [Obsidian](https://obsidian.md).
-4. A Claude plugin in Obsidian, for example [Claudian](https://github.com/YishenTu/claudian).
+4. A Claude plugin in Obsidian. Tested on 26 December 2026 with a Claude subscription: [Claudian](https://github.com/YishenTu/claudian) 2.3.65 (the original) and the fork [ayontclaudian](https://github.com/Ayont/ayontclaudian) 5.144.4. Both use the same plugin id, so a vault can only have one of them. API key and FreeLLM have not been tested with the original yet.
 5. A connection: your Claude subscription (signed in to Claude Code with your Anthropic account), an API key, or a FreeLLMAPI on your PC.
 
 Only the status line, a second source for the limits, also needs Git Bash.
