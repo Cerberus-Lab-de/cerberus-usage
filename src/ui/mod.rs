@@ -9,6 +9,7 @@ mod limit_bars;
 mod drawer;
 mod freellm_dialog;
 mod vault_dialog;
+mod vault_table;
 pub mod theme;
 mod updates;
 
@@ -1181,6 +1182,9 @@ pub struct CerberusApp {
     launch_rx: Option<Receiver<LaunchMsg>>,
     /// Open while the user picks the vault to start.
     vault_dialog: Option<vault_dialog::VaultDialog>,
+    /// When the vault list was last read for the table.
+    vaults_read: Option<Instant>,
+    table_vaults: Vec<Vault>,
     /// The locked-vault banner's "close Obsidian" action, running on its own thread.
     close_rx: Option<Receiver<LaunchOutcome>>,
     /// Shared with the worker (pricing) and the mode poller (locked-vault banner): the FreeLLM
@@ -1407,6 +1411,8 @@ impl CerberusApp {
             lang_problems,
             drawer_was_open: false,
             vault_dialog: None,
+            vaults_read: None,
+            table_vaults: Vec::new(),
             drawer_vaults: Vec::new(),
             drawer_status_line: None,
             dismissed_banners: HashSet::new(),
@@ -2074,6 +2080,8 @@ impl CerberusApp {
             self.open_drawer(ctx, Some(Section::Balance));
         }
 
+        self.draw_vault_table(ui, ctx);
+
         cockpit::api_line(ui, &api);
         if let Some(snapshot) = self.state.snapshot.as_ref().filter(|s| s.report.is_some()) {
             let text = cockpit::footer_text(snapshot.updated, Local::now());
@@ -2084,6 +2092,24 @@ impl CerberusApp {
         }
         let launch_running = self.launch_running();
         self.update.draw_hint(ui, launch_running);
+    }
+
+    /// Obsidian's vault list is read again at the pace of the background checks.
+    fn draw_vault_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.vaults_read.is_none_or(|at| at.elapsed() >= MODE_POLL_INTERVAL) {
+            self.vaults_read = Some(Instant::now());
+            self.table_vaults = obsidian_json_path().map(|p| read_vaults(&p, &VaultSettings::default())).unwrap_or_default();
+        }
+        let Some(report) = self.state.snapshot.as_ref().and_then(|s| s.report.as_ref()) else { return };
+        if self.table_vaults.len() < 2 {
+            return;
+        }
+        let folders: Vec<PathBuf> = self.table_vaults.iter().map(|v| v.path.clone()).collect();
+        let rows = crate::vault_stats::rows(report, &folders, &self.detected.scan().cli_folders);
+        let lines = vault_table::lines(&self.table_vaults, self.state.running == Some(true), rows);
+        vault_table::draw(ui, &lines);
+        // The open flags change without any other event.
+        ctx.request_repaint_after(MODE_POLL_INTERVAL);
     }
 
     fn draw_confirm(&mut self, ctx: &egui::Context) {

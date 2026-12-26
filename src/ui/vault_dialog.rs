@@ -69,9 +69,10 @@ impl VaultDialog {
     ) -> Self {
         let entries: Vec<Entry> = vaults
             .iter()
-            .map(|v| Entry {
+            .zip(super::vault_table::labels(vaults))
+            .map(|(v, name)| Entry {
                 path: vault_key(v),
-                name: v.path.file_name().map_or_else(|| v.id.clone(), |n| n.to_string_lossy().into_owned()),
+                name,
                 open: running && v.open,
                 billing: route(&v.path),
                 missing: !exists(&v.path),

@@ -17,7 +17,7 @@ use crate::report::{Bucket, Report};
 use crate::view::{DayBar, DetailKind, ModeCard, ModeDisplay, Tone, day_bars};
 use chrono::{DateTime, Datelike, NaiveDate};
 
-const CARD_RADIUS: u8 = 10;
+pub(crate) const CARD_RADIUS: u8 = 10;
 const TILE_MARGIN: i8 = 10;
 /// Amount text size in a tile.
 const VALUE_SIZE: f32 = 24.0;
