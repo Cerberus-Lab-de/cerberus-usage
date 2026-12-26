@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::detect::{
+use crate::detect::{Plan, plan_from_auth_status, 
     Detected, Traits, account_from_auth_status, combine, traits_from_claudian, traits_from_settings,
 };
 use crate::freellm::LocalUrl;
@@ -58,12 +58,25 @@ struct Read {
 
 type AccountKey = (PathBuf, Option<PathBuf>, Option<SystemTime>);
 
+/// What a search saw besides the billing route.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scan {
+    /// The subscription plan, when all subscription sign-ins agree.
+    pub plan: Option<Plan>,
+    /// Sessions run on different plans, so no single name is true.
+    pub plans_differ: bool,
+    /// The working folder of each Claude process; `None` where it could not be read.
+    pub cli_folders: Vec<Option<PathBuf>>,
+}
+
 #[derive(Default)]
 pub struct Detector {
     /// Per process id and creation time: a process keeps its environment, so it is read once.
     seen: HashMap<(u32, u64), Read>,
     /// One entry per program, config folder and sign-in: sessions may use several.
-    accounts: HashMap<AccountKey, (Instant, Detected)>,
+    accounts: HashMap<AccountKey, (Instant, Detected, Option<Plan>)>,
+    /// Belongs to the latest `detect`.
+    pub last: Scan,
 }
 
 impl Detector {
@@ -76,6 +89,8 @@ impl Detector {
         freellm: &LocalUrl,
         now: Instant,
     ) -> Option<(Detected, bool)> {
+        self.last = Scan::default();
+        let mut plans = Vec::new();
         let procs = src.processes();
         let (roots, mut clis) = below(src, &procs, image);
         clis.retain(|p| !is_desktop_app(src, p.pid));
@@ -101,11 +116,17 @@ impl Detector {
                     }
                     // Not readable (elevated Obsidian, or the process just ended).
                     None => {
+                        if !no_cli {
+                            self.last.cli_folders.push(None);
+                        }
                         results.push(Detected::Unverified);
                         continue;
                     }
                 },
             };
+            if !no_cli {
+                self.last.cli_folders.push(read.cwd.clone());
+            }
             let config_dir = read
                 .config_dir
                 .clone()
@@ -125,14 +146,23 @@ impl Detector {
                 None => {
                     let exe = if no_cli { installed_cli(src, places) } else { src.exe(proc.pid) };
                     match exe {
-                        Some(exe) => self.account(src, exe, read.config_dir.clone(), config_dir.as_deref(), now),
+                        Some(exe) => {
+                            let (account, plan) =
+                                self.account(src, exe, read.config_dir.clone(), config_dir.as_deref(), now);
+                            plans.extend(plan);
+                            account
+                        }
                         None => Detected::Unverified,
                     }
                 }
             });
         }
         self.seen.retain(|key, _| alive.contains(key));
-        self.accounts.retain(|_, (at, _)| now.saturating_duration_since(*at) < ACCOUNT_TTL);
+        self.accounts.retain(|_, (at, ..)| now.saturating_duration_since(*at) < ACCOUNT_TTL);
+        if let Some(&first) = plans.first() {
+            self.last.plans_differ = plans.iter().any(|&p| p != first);
+            self.last.plan = (!self.last.plans_differ).then_some(first);
+        }
         combine(results)
     }
 
@@ -143,23 +173,23 @@ impl Detector {
         config_env: Option<PathBuf>,
         config_dir: Option<&Path>,
         now: Instant,
-    ) -> Detected {
+    ) -> (Detected, Option<Plan>) {
         // The CLI lies where the user can write: running it would hand it our administrator rights.
         if src.elevated() {
-            return Detected::Unverified;
+            return (Detected::Unverified, None);
         }
         let signed_in = config_dir.and_then(|d| src.modified(&d.join(".credentials.json")));
         let key: AccountKey = (exe, config_env, signed_in);
-        if let Some((at, account)) = self.accounts.get(&key)
-            && now.saturating_duration_since(*at) < ACCOUNT_TTL
+        if let Some(&(at, account, plan)) = self.accounts.get(&key)
+            && now.saturating_duration_since(at) < ACCOUNT_TTL
         {
-            return *account;
+            return (account, plan);
         }
-        let account = src
-            .auth_status(&key.0, key.1.as_deref())
-            .map_or(Detected::Unverified, |answer| account_from_auth_status(&answer));
-        self.accounts.insert(key, (now, account));
-        account
+        let answer = src.auth_status(&key.0, key.1.as_deref());
+        let account = answer.as_deref().map_or(Detected::Unverified, account_from_auth_status);
+        let plan = answer.as_deref().and_then(plan_from_auth_status);
+        self.accounts.insert(key, (now, account, plan));
+        (account, plan)
     }
 }
 
@@ -351,6 +381,8 @@ mod tests {
         cwds: HashMap<u32, &'static str>,
         born: HashMap<u32, u64>,
         answer: Option<&'static str>,
+        /// Answer per program, overriding `answer`.
+        answers: HashMap<PathBuf, &'static str>,
         elevated: bool,
     }
 
@@ -377,9 +409,9 @@ mod tests {
         fn elevated(&self) -> bool {
             self.elevated
         }
-        fn auth_status(&self, _: &Path, _: Option<&Path>) -> Option<String> {
+        fn auth_status(&self, exe: &Path, _: Option<&Path>) -> Option<String> {
             self.asked.set(self.asked.get() + 1);
-            Some(self.answer.unwrap_or(MAX).to_string())
+            Some(self.answers.get(exe).copied().or(self.answer).unwrap_or(MAX).to_string())
         }
         fn file(&self, path: &Path) -> Result<Option<String>, Unreadable> {
             Ok(self.files.get(path).cloned())
@@ -431,6 +463,45 @@ mod tests {
     fn no_obsidian_means_nothing_to_say() {
         let fake = Fake { procs: vec![proc(90, 1, "claude.exe")], ..Fake::default() };
         assert_eq!(run(&fake), None);
+    }
+
+    const PRO: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}"#;
+
+    fn scanned(fake: &Fake) -> (Option<(Detected, bool)>, Scan) {
+        let mut detector = Detector::default();
+        let url = parse_local_url("http://127.0.0.1:31415").unwrap();
+        let found = detector.detect(fake, &places(), "Obsidian.exe", &url, Instant::now());
+        (found, detector.last.clone())
+    }
+
+    #[test]
+    fn a_pro_sign_in_reports_pro() {
+        let fake = Fake { answer: Some(PRO), ..obsidian_with_cli() };
+        let (found, scan) = scanned(&fake);
+        assert_eq!(found, Some((Detected::Max, false)));
+        assert_eq!((scan.plan, scan.plans_differ), (Some(Plan::Pro), false));
+    }
+
+    #[test]
+    fn differing_plans_report_none() {
+        let mut fake = obsidian_with_cli();
+        fake.procs.push(proc(21, 10, "claude.exe"));
+        fake.exes.insert(21, r"C:\other\claude.exe");
+        fake.answers.insert(PathBuf::from(r"C:\other\claude.exe"), PRO);
+        let (_, scan) = scanned(&fake);
+        assert_eq!((scan.plan, scan.plans_differ), (None, true));
+    }
+
+    #[test]
+    fn every_cli_folder_is_listed() {
+        let mut fake = obsidian_with_cli();
+        fake.cwds.insert(20, r"C:\project");
+        fake.procs.push(proc(21, 10, "claude.exe"));
+        fake.unreadable.push(21);
+        let (_, scan) = scanned(&fake);
+        let mut folders = scan.cli_folders.clone();
+        folders.sort();
+        assert_eq!(folders, vec![None, Some(PathBuf::from(r"C:\project"))]);
     }
 
     #[test]

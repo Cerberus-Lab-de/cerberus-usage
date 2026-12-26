@@ -84,6 +84,8 @@ pub struct Settings {
     pub vaults_without_customer_data: Vec<String>,
     /// The vault path (`vaults::vault_key`) last started (any mode), used for the default pick.
     pub last_started_vault: Option<String>,
+    /// The subscription plan last recognised ("Pro", "Max", "Team"), named while Obsidian is closed.
+    pub last_plan: Option<String>,
     /// Ask Anthropic for the Max limits with the Claude login token (`limits_api`) in every mode.
     /// Default false: then it runs only while "Max" is recognised.
     pub limits_api_enabled: bool,
@@ -137,6 +139,7 @@ impl Default for Settings {
             freellm_allow_customer_vaults: false,
             vaults_without_customer_data: Vec::new(),
             last_started_vault: None,
+            last_plan: None,
             limits_api_enabled: false,
             limits_api_off: false,
             limits_banner_dismissed: None,
@@ -232,6 +235,14 @@ mod tests {
     }
 
     #[test]
+    fn last_plan_survives_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save(&path, &Settings { last_plan: Some("Pro".to_string()), ..Settings::default() }).unwrap();
+        assert_eq!(load(&path).0.last_plan.as_deref(), Some("Pro"));
+    }
+
+    #[test]
     fn missing_file_gives_defaults_without_error() {
         let dir = tempfile::tempdir().unwrap();
         let (s, err) = load(&dir.path().join("settings.json"));
@@ -261,6 +272,7 @@ mod tests {
             freellm_allow_customer_vaults: false,
             vaults_without_customer_data: Vec::new(),
             last_started_vault: None,
+            last_plan: Some("Team".to_string()),
             limits_api_enabled: true,
             limits_api_off: true,
             limits_banner_dismissed: Some(497_223),

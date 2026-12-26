@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use eframe::egui::{self, RichText};
 
+use std::sync::Mutex;
 use crate::applog::AppLog;
 use crate::claude_code::{Checker, ClaudeEvent, ClaudeHandle, WindowsCli, spawn_claude};
 use crate::settings::LimitsChoice;
@@ -64,7 +65,8 @@ const START_GRACE: Duration = Duration::from_secs(15);
 const STARTED_NOTICE_TTL: Duration = Duration::from_secs(8);
 
 pub use crate::view::ModeDisplay;
-use crate::detect::Detected;
+use crate::detect::{Detected, Plan};
+use crate::detector::Scan;
 
 /// What to show as the current mode. `started_by_app` is the mode of the last start by this app.
 /// `free_window_open` is the shared tracker's answer to "is a FreeLLM window currently open" —
@@ -964,6 +966,7 @@ fn detected_answer(code: u8) -> Option<(Detected, bool)> {
 struct Found {
     code: AtomicU8,
     epoch: AtomicU32,
+    scan: Mutex<Scan>,
 }
 
 impl Found {
@@ -974,6 +977,25 @@ impl Found {
     fn started(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.code.store(0, Ordering::SeqCst);
+        *self.scan_slot() = Scan::default();
+    }
+
+    fn scan_slot(&self) -> std::sync::MutexGuard<'_, Scan> {
+        self.scan.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn scan(&self) -> Scan {
+        self.scan_slot().clone()
+    }
+
+    /// Like [`Found::publish`], for what was seen besides the route.
+    fn publish_scan(&self, epoch: u32, scan: Scan) -> bool {
+        let mut slot = self.scan_slot();
+        if self.epoch() != epoch || *slot == scan {
+            return false;
+        }
+        *slot = scan;
+        true
     }
 
     /// Returns whether the shown value changed.
@@ -984,6 +1006,14 @@ impl Found {
     fn answer(&self) -> Option<(Detected, bool)> {
         detected_answer(self.code.load(Ordering::SeqCst))
     }
+}
+
+/// The plan to name: the recognised one, else the one last recognised. None when sessions differ.
+fn shown_plan(scan: &Scan, last: Option<&str>) -> Option<Plan> {
+    if scan.plans_differ {
+        return None;
+    }
+    scan.plan.or_else(|| last.and_then(Plan::from_name))
 }
 
 /// Looks in the background at how the running Obsidian is billed (`detector`). A thread of its own,
@@ -1017,7 +1047,8 @@ fn spawn_detector(ctx: egui::Context) -> Arc<Found> {
                         detector = crate::detector::Detector::default();
                         Some((Detected::Unverified, false))
                     });
-                    if out.publish(epoch, detected_code(answer)) {
+                    let seen = out.publish_scan(epoch, detector.last.clone());
+                    if out.publish(epoch, detected_code(answer)) || seen {
                         ctx.request_repaint();
                     }
                 }
@@ -1280,6 +1311,7 @@ impl CerberusApp {
             state.set_notice(Some(Notice { kind: NoticeKind::Error, text: notice_text }));
         }
         state.reload_settings();
+        crate::i18n::set_plan(shown_plan(&Scan::default(), state.settings.last_plan.as_deref()));
         // Read once, like every other startup-only state here; no live refresh (see the struct's
         // own doc comment on `vaults`).
         let vault_settings = VaultSettings {
@@ -1438,6 +1470,7 @@ impl CerberusApp {
         };
         self.state.apply_free_state(free_window_open, locked_vault_open);
         self.state.apply_detected(self.detected.answer());
+        self.apply_plan();
         self.state.tick_notice(now);
         self.poll_limits(ctx);
         if let (Some(tray), Some(snapshot)) = (self.tray.as_mut(), &self.state.snapshot) {
@@ -1527,6 +1560,21 @@ impl CerberusApp {
         };
         self.launch_rx = Some(spawn_launch(inputs, self.free.clone(), ctx.clone()));
         self.update.set_launch_running(true);
+    }
+
+    /// Names the recognised plan in all texts and remembers it for the time Obsidian is closed.
+    fn apply_plan(&mut self) {
+        let scan = self.detected.scan();
+        crate::i18n::set_plan(shown_plan(&scan, self.state.settings.last_plan.as_deref()));
+        let Some(name) = scan.plan.map(|p| p.name().to_string()) else { return };
+        if self.state.settings.last_plan.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        // Kept in memory even when saving fails, so it is not retried on every frame.
+        self.state.settings.last_plan = Some(name.clone());
+        if let Some(path) = &self.state.settings_path {
+            let _ = crate::cards::update_settings(path, |s| Ok(Settings { last_plan: Some(name), ..s.clone() }));
+        }
     }
 
     /// Clicking a mode button: `FreeLlm` shows the data-handling warning first, once per run;
@@ -2094,6 +2142,28 @@ mod tests {
         let now = crate::settings::load(&path).0;
         assert!(now.limits_api_off);
         assert_eq!(now.last_started_vault.as_deref(), Some("C:/vault"));
+    }
+
+    #[test]
+    fn the_shown_plan_keeps_the_last_one_unless_plans_differ() {
+        use crate::detect::Plan;
+        let scan = |plan, plans_differ| crate::detector::Scan { plan, plans_differ, cli_folders: Vec::new() };
+        assert_eq!(shown_plan(&scan(Some(Plan::Pro), false), Some("Max")), Some(Plan::Pro));
+        assert_eq!(shown_plan(&scan(None, false), Some("Max")), Some(Plan::Max));
+        assert_eq!(shown_plan(&scan(None, false), None), None);
+        assert_eq!(shown_plan(&scan(None, true), Some("Max")), None);
+    }
+
+    #[test]
+    fn a_new_start_drops_the_scan() {
+        let found = Found::default();
+        let scan = crate::detector::Scan { plan: Some(crate::detect::Plan::Pro), ..Default::default() };
+        assert!(found.publish_scan(found.epoch(), scan.clone()));
+        assert!(!found.publish_scan(found.epoch(), scan.clone()));
+        let before = found.epoch();
+        found.started();
+        assert_eq!(found.scan(), Default::default());
+        assert!(!found.publish_scan(before, scan));
     }
 
     #[test]
