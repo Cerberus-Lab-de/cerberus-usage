@@ -17,6 +17,9 @@ pub struct UsageRecord {
     pub ts: DateTime<Utc>,
     pub model: String,
     pub project: String,
+    /// The full working folder, to tell vaults apart. `None` for records read before this field.
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub session: String,
     pub is_subagent: bool,
     pub input: u64,
@@ -52,7 +55,7 @@ pub struct FileMark {
 /// Older files keep their records (the history of deleted logs) but lose their read marks,
 /// so every existing log is read again and the maximum (and, as of version 2, the
 /// `entrypoint`) corrects the records in place.
-pub const STATE_VERSION: u32 = 2;
+pub const STATE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanState {
@@ -241,6 +244,7 @@ fn parse_line(
                 ts,
                 model,
                 project: project_name(line.cwd.as_deref()),
+                cwd: non_empty(line.cwd.clone()),
                 session: non_empty(line.session_id).unwrap_or_else(|| file_session.to_string()),
                 is_subagent,
                 input: usage.input_tokens.unwrap_or(0),
@@ -440,9 +444,13 @@ fn insert_record(state: &mut ScanState, record: UsageRecord) -> bool {
             if existing.entrypoint.is_none() {
                 existing.entrypoint = record.entrypoint;
             }
+            if existing.cwd.is_none() {
+                existing.cwd = record.cwd.clone();
+            }
             if existing.is_subagent && !record.is_subagent {
                 existing.is_subagent = false;
                 existing.project = record.project;
+                existing.cwd = record.cwd;
                 existing.session = record.session;
             }
             if *existing != before {
@@ -985,6 +993,43 @@ mod tests {
         let out = dir.path().join("state").join("scan.json");
         save_state(&out, &state).unwrap();
         assert!(!fs::read_to_string(&out).unwrap().contains("GEHEIM"));
+    }
+
+    #[test]
+    fn a_record_keeps_its_full_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        write_lines(&dir.path().join("p").join("s.jsonl"), &[entrypoint_line("a", None)]);
+        let mut state = ScanState::default();
+        run(dir.path(), &mut state);
+        assert_eq!(state.records["a"].cwd.as_deref(), Some("C:\\Work\\demo-project"));
+    }
+
+    #[test]
+    fn an_old_cache_is_reread_without_losing_history_or_counting_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let kept = logs.join("p").join("a.jsonl");
+        let gone = logs.join("p").join("b.jsonl");
+        write_lines(&kept, &[entrypoint_line("a", None)]);
+        write_lines(&gone, &[entrypoint_line("b", None)]);
+        let mut state = ScanState::default();
+        run(&logs, &mut state);
+        fs::remove_file(&gone).unwrap();
+        state.version = 2;
+        for record in state.records.values_mut() {
+            record.cwd = None;
+        }
+        let file = dir.path().join("state.json");
+        save_state(&file, &state).unwrap();
+
+        let mut loaded = load_state(&file);
+        run(&logs, &mut loaded);
+        run(&logs, &mut loaded);
+
+        assert_eq!(loaded.records.len(), 2);
+        assert!(loaded.records["a"].cwd.is_some());
+        assert_eq!(loaded.records["b"].cwd, None);
+        assert_eq!(loaded.records.values().map(|r| r.input + r.output).sum::<u64>(), 4);
     }
 
     #[test]

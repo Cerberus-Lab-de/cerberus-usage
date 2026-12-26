@@ -116,6 +116,7 @@ mod tests {
             ts: Utc::now(),
             model: model.into(),
             project: "p".into(),
+            cwd: None,
             session: "s".into(),
             is_subagent: false,
             input: 0,
