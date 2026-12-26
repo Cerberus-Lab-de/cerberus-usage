@@ -630,7 +630,7 @@ mod tests {
                                 }],
                             );
                             let card = crate::view::mode_card(crate::view::ModeDisplay::Max);
-                            crate::ui::cockpit::mode_card_ui(ui, card, None, true, Some((crate::launcher::Mode::Max, false)), None, None, None);
+                            crate::ui::cockpit::mode_card_ui(ui, card, None, true, Some((crate::launcher::Mode::Max, false)), None, None);
                             let figs = crate::ui::cockpit::figures(&report, &balance, true, chrono::Local::now().date_naive());
                             crate::ui::cockpit::figure_cards(ui, &figs, Some(kind));
                             animated_area(ui, egui::Id::unique("t-area"), openness, |ui| show(ui, kind, &data, &mut view));
@@ -642,64 +642,6 @@ mod tests {
                         });
                         output.textures_delta.clear();
                     }
-                }
-            }
-        }
-    }
-
-    /// The vault picker row (one vault, then three) draws without panicking at a narrow and a wide
-    /// window width. Also pins the "label only for one vault" behaviour: a single vault seeds
-    /// `selected` on its own (nothing to click), while three vaults leave an unset `selected` alone
-    /// (the combo never forces a pick).
-    #[test]
-    fn mode_card_renders_vault_pickers_without_panicking() {
-        use crate::vaults::Vault;
-        use std::path::PathBuf;
-
-        let make_vaults = |n: usize| -> Vec<Vault> {
-            (0..n)
-                .map(|i| Vault {
-                    id: format!("vault-{i}"),
-                    path: PathBuf::from(format!(r"C:\Vaults\Vault{i}")),
-                    last_opened: None,
-                    is_customer: false,
-                    open: false,
-                })
-                .collect()
-        };
-        let ctx = egui::Context::default();
-        crate::ui::theme::apply(&ctx);
-        let card = crate::view::mode_card(crate::view::ModeDisplay::Closed);
-        for width in [360.0, 520.0] {
-            for count in [1, 3] {
-                let vaults = make_vaults(count);
-                let mut selected = None;
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 600.0))),
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(input, |ui| {
-                    crate::ui::cockpit::mode_card_ui(
-                        ui,
-                        card.clone(),
-                        None,
-                        count == 1,
-                        None,
-                        None,
-                        Some(crate::ui::cockpit::VaultPick { list: &vaults, selected: &mut selected }),
-                        None,
-                    );
-                });
-                output.textures_delta.clear();
-                if count == 1 {
-                    // The selection key is the vault PATH, never the obsidian.json id.
-                    assert_eq!(
-                        selected,
-                        Some(vaults[0].path.to_string_lossy().into_owned()),
-                        "width {width}: single vault must self-select by path"
-                    );
-                } else {
-                    assert_eq!(selected, None, "width {width}: the combo must never force a pick on its own");
                 }
             }
         }

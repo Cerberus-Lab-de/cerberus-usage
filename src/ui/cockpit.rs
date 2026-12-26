@@ -14,7 +14,6 @@ use crate::format::{format_time_by, progress_text, requests_text, unpriced_text}
 use crate::i18n::{tr, tr_args};
 use crate::launcher::Mode;
 use crate::report::{Bucket, Report};
-use crate::vaults::{Vault, same_path, vault_key};
 use crate::view::{DayBar, DetailKind, ModeCard, ModeDisplay, Tone, day_bars};
 use chrono::{DateTime, Datelike, NaiveDate};
 
@@ -155,20 +154,6 @@ fn highlight_fill() -> Color32 {
     PANEL.lerp_to_gamma(CYAN, 0.12)
 }
 
-/// The vault list and where to write the user's choice, for the picker row of the mode card.
-/// Hidden entirely when the list is empty (see `mode_card_ui`).
-pub struct VaultPick<'a> {
-    pub list: &'a [Vault],
-    /// The picked vault's path (`vaults::vault_key`), never its `obsidian.json` id.
-    pub selected: &'a mut Option<String>,
-}
-
-/// Short, user-facing label for a vault: its folder name, or the vault id if the path has none
-/// (e.g. a bare drive root).
-fn vault_label(v: &Vault) -> String {
-    v.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| v.id.clone())
-}
-
 /// What the FreeLLM tile offers while FreeLLMAPI is not installed.
 #[derive(Debug, Default)]
 pub struct FreeLlmMissing {
@@ -176,11 +161,10 @@ pub struct FreeLlmMissing {
     pub install: bool,
 }
 
-/// The mode card with the three start buttons and, above them, the vault picker. `compact`: Obsidian
+/// The mode card with the three start buttons. `compact`: Obsidian
 /// is running, so the buttons are a small switch row. Returns the
 /// mode whose button was clicked. While a launch runs every button is off and a spinner shows what
-/// happens. `blocked`: why no button may be used now (an update is running). `vaults`: the vault
-/// list for the picker row; `None` or an empty list hides the row entirely.
+/// happens. `blocked`: why no button may be used now (an update is running).
 #[allow(clippy::too_many_arguments)]
 pub fn mode_card_ui(
     ui: &mut egui::Ui,
@@ -189,7 +173,6 @@ pub fn mode_card_ui(
     compact: bool,
     launching: Option<(Mode, bool)>,
     blocked: Option<&str>,
-    vaults: Option<VaultPick>,
     mut freellm_missing: Option<&mut FreeLlmMissing>,
 ) -> Option<Mode> {
     let (fill, stroke, title_color) = mode_colors(card.tone);
@@ -209,41 +192,6 @@ pub fn mode_card_ui(
             });
             wrapped(ui, RichText::new(card.hint).small().color(MUTED));
             ui.add_space(4.0);
-            if let Some(pick) = vaults
-                && !pick.list.is_empty()
-            {
-                if let [only] = pick.list {
-                    // A single vault: nothing to pick, so no combo — a plain label, per the brief
-                    // ("label only for one vault"). Still seeds `selected` so the launch request
-                    // carries a vault even if nothing was ever clicked.
-                    // The selection key is the vault path (`vaults::vault_key`), never the id.
-                    let key = vault_key(only);
-                    if pick.selected.as_deref() != Some(key.as_str()) {
-                        *pick.selected = Some(key);
-                    }
-                    ui.label(RichText::new(vault_label(only)).color(MUTED));
-                } else {
-                    let is_selected = |v: &Vault| pick.selected.as_deref().is_some_and(|s| same_path(s, &vault_key(v)));
-                    let shown = pick
-                        .list
-                        .iter()
-                        .find(|v| is_selected(v))
-                        .map(vault_label)
-                        .unwrap_or_else(|| tr("vault.picker.label"));
-                    let mut clicked = None;
-                    egui::ComboBox::from_id_salt("freellm-vault-picker").selected_text(shown).show_ui(ui, |ui| {
-                        for v in pick.list {
-                            if ui.selectable_label(is_selected(v), vault_label(v)).clicked() {
-                                clicked = Some(vault_key(v));
-                            }
-                        }
-                    });
-                    if clicked.is_some() {
-                        *pick.selected = clicked;
-                    }
-                }
-                ui.add_space(4.0);
-            }
             let heading = if compact { "cockpit.restart_heading" } else { "cockpit.start_heading" };
             ui.label(RichText::new(tr(heading)).small().color(MUTED));
             let idle = launching.is_none() && blocked.is_none();

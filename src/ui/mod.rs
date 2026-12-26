@@ -8,6 +8,7 @@ pub(crate) mod details;
 mod limit_bars;
 mod drawer;
 mod freellm_dialog;
+mod vault_dialog;
 pub mod theme;
 mod updates;
 
@@ -36,6 +37,7 @@ use crate::limits_api::{LimitsEvent, PollTiming, spawn_poller};
 use crate::statusline_setup::{ClaudePaths, claude_paths};
 use crate::launcher::{
     LaunchOutcome, LaunchRequest, Mode, System, WindowsSystem, close_obsidian, is_customer_for_launch, launch,
+    open_in_running,
     routing_env_names,
 };
 use crate::paths::{Env, real_env, resolve_logs_root};
@@ -653,6 +655,8 @@ pub fn logs_target(settings_path: Option<&Path>, env: Env) -> (PathBuf, Option<S
 
 enum LaunchMsg {
     Done(Mode, LaunchOutcome),
+    /// One more window in the running Obsidian.
+    Opened(LaunchOutcome),
     StoreError(SecretError),
 }
 
@@ -749,6 +753,24 @@ fn spawn_launch(inputs: LaunchInputs, shared: crate::freellm_windows::SharedFree
             }
         };
         let _ = tx.send(msg);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Runs `open_in_running` on its own thread.
+fn spawn_add_window(target: String, ctx: egui::Context) -> Receiver<LaunchMsg> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let settings_path = crate::settings::default_path().ok();
+        let sys = WindowsSystem { settings_path: settings_path.clone() };
+        let outcome = open_in_running(&sys, &target);
+        if outcome == LaunchOutcome::Started
+            && let Some(path) = settings_path.as_ref()
+        {
+            remember_vault(path, target);
+        }
+        let _ = tx.send(LaunchMsg::Opened(outcome));
         ctx.request_repaint();
     });
     rx
@@ -1157,6 +1179,8 @@ pub struct CerberusApp {
     /// The detector's answer.
     detected: Arc<Found>,
     launch_rx: Option<Receiver<LaunchMsg>>,
+    /// Open while the user picks the vault to start.
+    vault_dialog: Option<vault_dialog::VaultDialog>,
     /// The locked-vault banner's "close Obsidian" action, running on its own thread.
     close_rx: Option<Receiver<LaunchOutcome>>,
     /// Shared with the worker (pricing) and the mode poller (locked-vault banner): the FreeLLM
@@ -1382,6 +1406,7 @@ impl CerberusApp {
             languages: crate::i18n::available(),
             lang_problems,
             drawer_was_open: false,
+            vault_dialog: None,
             drawer_vaults: Vec::new(),
             drawer_status_line: None,
             dismissed_banners: HashSet::new(),
@@ -1521,6 +1546,19 @@ impl CerberusApp {
                             ctx.request_repaint_after(STARTED_NOTICE_TTL + Duration::from_millis(200));
                         }
                     }
+                    LaunchMsg::Opened(outcome) => {
+                        self.applog.launch(Mode::Max, &outcome);
+                        self.state.launching = None;
+                        let notice = if outcome == LaunchOutcome::Started {
+                            Some(Notice { kind: NoticeKind::Info, text: tr("notice.vault_opened") })
+                        } else {
+                            outcome_message(Mode::Max, outcome).map(|text| Notice { kind: NoticeKind::Error, text })
+                        };
+                        self.state.set_notice(notice);
+                        self.state.notice_expires = (self.state.notice.as_ref())
+                            .filter(|n| matches!(n.kind, NoticeKind::Info))
+                            .map(|_| now + STARTED_NOTICE_TTL);
+                    }
                     LaunchMsg::StoreError(e) => {
                         self.applog.key_store_failed();
                         self.state.launching = None;
@@ -1581,9 +1619,103 @@ impl CerberusApp {
         }
     }
 
-    /// Clicking a mode button: `FreeLlm` shows the data-handling warning first, once per run;
-    /// every other click (and a FreeLlm click once already warned) starts the launch directly.
+    /// Clicking a mode button asks for the vault first.
     fn handle_mode_click(&mut self, ctx: &egui::Context, mode: Mode) {
+        if self.launch_rx.is_none() {
+            self.vault_dialog = Some(self.new_vault_dialog(mode));
+            ctx.request_repaint();
+        }
+    }
+
+    /// The dialog over a fresh read of the settings, Obsidian's vault list and each vault's own
+    /// settings.
+    fn new_vault_dialog(&mut self, mode: Mode) -> vault_dialog::VaultDialog {
+        let settings = self
+            .state
+            .settings_path
+            .as_deref()
+            .map(|p| crate::settings::load(p).0)
+            .unwrap_or_else(|| self.state.settings.clone());
+        let vault_settings = VaultSettings {
+            freellm_allow_customer_vaults: settings.freellm_allow_customer_vaults,
+            vaults_without_customer_data: settings.vaults_without_customer_data.clone(),
+            last_started_vault: settings.last_started_vault.clone(),
+        };
+        self.state.vaults = obsidian_json_path().map(|p| read_vaults(&p, &vault_settings)).unwrap_or_default();
+        let folder = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let places = crate::detector::Places {
+            user_profile: folder("USERPROFILE"),
+            program_files: folder("ProgramFiles"),
+            obsidian_json: obsidian_json_path(),
+        };
+        let url = settings
+            .freellm_url
+            .as_deref()
+            .and_then(|u| crate::freellm::parse_local_url(u).ok())
+            .or_else(|| crate::freellm::parse_local_url(crate::freellm::DEFAULT_URL).ok());
+        let route = |vault: &std::path::Path| {
+            let url = url.as_ref()?;
+            crate::detector::vault_route(&crate::detector::WindowsSource, &places, vault, url)
+        };
+        vault_dialog::VaultDialog::new(
+            mode,
+            &self.state.vaults,
+            settings.last_started_vault.as_deref(),
+            self.state.running == Some(true),
+            route,
+            |p| p.is_dir(),
+            settings.freellm_allow_customer_vaults,
+        )
+    }
+
+    fn draw_vault_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.vault_dialog.as_mut() else { return };
+        let mode = dialog.mode;
+        let (target, route) = match vault_dialog::draw(ctx, dialog) {
+            None => return,
+            Some(vault_dialog::Answer::Cancel) => {
+                self.vault_dialog = None;
+                return;
+            }
+            Some(vault_dialog::Answer::Choose(target)) => {
+                let route = dialog.route_of(target.as_deref());
+                (target, route)
+            }
+            // Already asked about.
+            Some(vault_dialog::Answer::OpenAnyway(target)) => (Some(target), None),
+        };
+        let running = self.state.running == Some(true);
+        match vault_dialog::next_step(mode, route, self.state.detected, running) {
+            vault_dialog::Step::AskOtherBilling => dialog.ask = target,
+            vault_dialog::Step::AddWindow => {
+                self.vault_dialog = None;
+                if let Some(target) = target {
+                    self.add_window(ctx, target);
+                }
+            }
+            vault_dialog::Step::Launch => {
+                self.vault_dialog = None;
+                self.state.selected_vault = target;
+                self.continue_launch(ctx, mode);
+            }
+        }
+    }
+
+    /// Opens `target` in the running Obsidian; nothing is closed and the billing stays.
+    fn add_window(&mut self, ctx: &egui::Context, target: String) {
+        if self.launch_rx.is_some() {
+            return;
+        }
+        self.state.set_notice(None);
+        self.state.launching = Some((Mode::Max, false));
+        self.control.set_launch_busy(ctx, true);
+        self.launch_rx = Some(spawn_add_window(target, ctx.clone()));
+        self.update.set_launch_running(true);
+    }
+
+    /// After the vault choice: `FreeLlm` shows the data-handling warning first, once per run;
+    /// every other choice (and a FreeLlm one once already warned) starts the launch directly.
+    fn continue_launch(&mut self, ctx: &egui::Context, mode: Mode) {
         if mode == Mode::FreeLlm && needs_freellm_warning(self.state.freellm_warned) {
             self.state.confirm = Some(PendingConfirm { mode, kind: ConfirmKind::FreeLlmWarning, customer_confirmed: false });
             return;
@@ -1688,6 +1820,7 @@ impl eframe::App for CerberusApp {
         self.update.draw_confirm(&ctx, launch_running);
         self.draw_plaintext_confirm(&ctx);
         freellm_dialog::draw(&ctx, &mut self.installer);
+        self.draw_vault_dialog(&ctx);
         self.text_focused_last_frame = ctx.egui_wants_keyboard_input();
     }
 }
@@ -1865,7 +1998,6 @@ impl CerberusApp {
             self.state.mode != ModeDisplay::Closed,
             self.state.launching,
             self.update.start_block_reason().as_deref(),
-            Some(cockpit::VaultPick { list: &self.state.vaults, selected: &mut self.state.selected_vault }),
             missing.as_mut(),
         ) {
             self.handle_mode_click(ctx, mode);
@@ -3119,18 +3251,9 @@ mod tests {
         assert_eq!(vaults.len(), 1);
         assert!(!vaults[0].is_customer);
 
-        // Startup default (`CerberusApp::new`) and the picker (single-vault label branch) both
-        // produce the path.
+        // The startup default and the dialog both produce the path.
         assert_eq!(initial_selected_vault(&vaults, None).as_deref(), Some(vault_path));
-        let mut selected = None;
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let card = crate::view::mode_card(crate::view::ModeDisplay::Closed);
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            cockpit::mode_card_ui(ui, card.clone(), None, false, None, None, Some(cockpit::VaultPick { list: &vaults, selected: &mut selected }), None);
-        });
-        out.textures_delta.clear();
-        assert_eq!(selected.as_deref(), Some(vault_path));
+        let selected = initial_selected_vault(&vaults, None);
 
         // Picker -> LaunchInputs -> LaunchRequest -> launch -> spawn.
         let inputs = LaunchInputs { mode: Mode::FreeLlm, confirmed_close: false, confirmed_customer_data: false, vault: selected };
