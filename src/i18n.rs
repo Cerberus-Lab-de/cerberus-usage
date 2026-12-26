@@ -6,6 +6,7 @@
 //! then the key name itself. The state is process-wide and thread-safe so
 //! worker threads can translate too. Nothing here touches the disk per lookup.
 
+use crate::detect::Plan;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,8 @@ struct State {
     /// What the user asked for; resolved again after every scan, because the
     /// file may appear, break or be repaired later.
     requested: Option<String>,
+    /// Fills `{plan}` in any text; `None` while no plan is known.
+    plan: Option<Plan>,
 }
 
 impl State {
@@ -88,7 +91,9 @@ impl State {
                 builtin.insert(lang.code.to_ascii_lowercase(), lang);
             }
         }
-        let mut state = State { builtin, folder: HashMap::new(), chosen: ENGLISH.to_string(), requested: None };
+        // Tests assert texts with "Max", so they start with that plan, as they start on German.
+        let plan = cfg!(test).then_some(Plan::Max);
+        let mut state = State { builtin, folder: HashMap::new(), chosen: ENGLISH.to_string(), requested: None, plan };
         // Existing tests assert German texts, so tests start on built-in German.
         state.chosen = if cfg!(test) { "de".to_string() } else { default_language(&state) };
         state
@@ -420,7 +425,23 @@ fn lookup_in(state: &State, code: &str, keys: &[&str]) -> Option<String> {
 
 /// Chosen language first, then English.
 fn resolve(state: &State, keys: &[&str]) -> Option<String> {
-    lookup_in(state, &effective_code(state), keys).or_else(|| lookup_in(state, ENGLISH, keys))
+    let find = |keys: &[&str]| {
+        lookup_in(state, &effective_code(state), keys).or_else(|| lookup_in(state, ENGLISH, keys))
+    };
+    let text = find(keys)?;
+    if !text.contains("{plan}") {
+        return Some(text);
+    }
+    let plan = match state.plan {
+        Some(plan) => plan.name().to_string(),
+        None => find(&["plan.generic"]).unwrap_or_default(),
+    };
+    Some(text.replace("{plan}", &plan))
+}
+
+/// Sets the plan that texts name with `{plan}`.
+pub fn set_plan(plan: Option<Plan>) {
+    write(|state| state.plan = plan);
 }
 
 /// Replaces `{name}` placeholders; unknown ones stay as written. Substituted
@@ -547,6 +568,27 @@ mod tests {
     fn lang_json(code: &str, name: &str, entries: &str) -> String {
         let sep = if entries.is_empty() { "" } else { "," };
         format!("{{\"_meta\":{{\"code\":\"{code}\",\"name\":\"{name}\",\"format\":1}}{sep}{entries}}}")
+    }
+
+    #[test]
+    fn texts_name_the_detected_plan() {
+        isolate();
+        set_plan(Some(crate::detect::Plan::Pro));
+        assert_eq!(tr("button.start_max"), "Mit Pro starten");
+        set_plan(None);
+        assert_eq!(tr("button.start_max"), "Mit Abo starten");
+        assert_eq!(with_language("en", || tr("button.start_max")), "Start with subscription");
+    }
+
+    #[test]
+    fn no_built_in_text_hard_codes_a_plan_name() {
+        for raw in [DE_JSON, EN_JSON] {
+            let lang = parse_lang(raw.as_bytes()).ok().unwrap();
+            for (key, text) in &lang.texts {
+                let hard = text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "Max" | "Pro" | "Team"));
+                assert!(!hard, "{key}: {text}");
+            }
+        }
     }
 
     #[test]

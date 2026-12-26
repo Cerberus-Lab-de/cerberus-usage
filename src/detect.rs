@@ -188,6 +188,41 @@ pub fn account_from_auth_status(json: &str) -> Detected {
     Detected::Unverified
 }
 
+/// The kind of subscription behind a "Max" answer of the detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plan {
+    Pro,
+    Max,
+    Team,
+}
+
+impl Plan {
+    const ALL: [Plan; 3] = [Plan::Pro, Plan::Max, Plan::Team];
+
+    /// The product name, the same in every language.
+    pub fn name(self) -> &'static str {
+        match self {
+            Plan::Pro => "Pro",
+            Plan::Max => "Max",
+            Plan::Team => "Team",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Plan> {
+        Plan::ALL.into_iter().find(|plan| plan.name() == name)
+    }
+}
+
+/// The plan `claude auth status` reports, only for an answer that counts as a subscription.
+pub fn plan_from_auth_status(json: &str) -> Option<Plan> {
+    if account_from_auth_status(json) != Detected::Max {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(json).ok()?;
+    let kind = value.get("subscriptionType")?.as_str()?;
+    Plan::ALL.into_iter().find(|plan| plan.name().eq_ignore_ascii_case(kind))
+}
+
 /// The result over several processes: the most expensive one, and whether they differed.
 pub fn combine(results: impl IntoIterator<Item = Detected>) -> Option<(Detected, bool)> {
     let mut all = results.into_iter();
@@ -198,6 +233,27 @@ pub fn combine(results: impl IntoIterator<Item = Detected>) -> Option<(Detected,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plan_is_read_only_for_a_subscription_sign_in() {
+        let answer = |p: &str| {
+            format!(r#"{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"{p}"}}"#)
+        };
+        assert_eq!(plan_from_auth_status(&answer("pro")), Some(Plan::Pro));
+        assert_eq!(plan_from_auth_status(&answer("max")), Some(Plan::Max));
+        assert_eq!(plan_from_auth_status(&answer("team")), Some(Plan::Team));
+        assert_eq!(plan_from_auth_status(&answer("enterprise")), None);
+        let key = r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","subscriptionType":"max"}"#;
+        assert_eq!(plan_from_auth_status(key), None);
+    }
+
+    #[test]
+    fn plan_names_round_trip() {
+        for plan in [Plan::Pro, Plan::Max, Plan::Team] {
+            assert_eq!(Plan::from_name(plan.name()), Some(plan));
+        }
+        assert_eq!(Plan::from_name("Ultra"), None);
+    }
 
     const KEY: &str = "sk-ant-api03-placeholder";
 
