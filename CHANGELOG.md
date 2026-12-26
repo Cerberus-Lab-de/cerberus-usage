@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-26
+
 - New: clicking a start button asks which vault to open, including another folder or a new vault through Obsidian's vault manager. While Obsidian runs on your subscription, another vault opens without closing anything.
 - New: from two vaults on, an overview shows the Claude processes and the usage of each vault for today and this month.
 - The app names your plan (Pro, Max or Team) instead of calling every subscription "Max".
