@@ -9,8 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::detect::{Plan, plan_from_auth_status, 
-    Detected, Traits, account_from_auth_status, combine, traits_from_claudian, traits_from_settings,
+use crate::detect::{
+    Detected, Plan, Traits, account_from_auth_status, combine, plan_from_auth_status, traits_from_claudian,
+    traits_from_settings,
 };
 use crate::freellm::LocalUrl;
 use crate::proc_env::{Proc, Started};
@@ -191,6 +192,17 @@ impl Detector {
         self.accounts.insert(key, (now, account, plan));
         (account, plan)
     }
+}
+
+/// Whether the settings files of `vault` point away from the subscription, before anything runs
+/// in it. `None`: nothing speaks against it.
+pub fn vault_route(src: &dyn Source, places: &Places, vault: &Path, freellm: &LocalUrl) -> Option<Detected> {
+    let config_dir = places.user_profile.as_ref().map(|p| p.join(".claude"));
+    let folder = vault.to_path_buf();
+    let claudian = vault.join(".claudian").join("claudian-settings.json");
+    file_traits(src, places, config_dir.as_deref(), &[&folder], freellm)
+        .merge(read_file_traits(src, &claudian, |t| traits_from_claudian(t, freellm)))
+        .route()
 }
 
 /// The Obsidian processes without an Obsidian parent, and every Claude CLI below any of them.
@@ -457,6 +469,39 @@ mod tests {
     fn run_with(detector: &mut Detector, fake: &Fake) -> Option<(Detected, bool)> {
         let url = parse_local_url("http://127.0.0.1:31415").unwrap();
         detector.detect(fake, &places(), "Obsidian.exe", &url, Instant::now())
+    }
+
+    fn route_of(fake: &Fake) -> Option<Detected> {
+        let url = parse_local_url("http://127.0.0.1:31415").unwrap();
+        vault_route(fake, &places(), Path::new(r"C:\Vaults\Shop"), &url)
+    }
+
+    fn with_file(folder: &str, name: &str, text: &str) -> Fake {
+        let path = Path::new(r"C:\Vaults\Shop").join(folder).join(name);
+        Fake { files: HashMap::from([(path, text.to_string())]), ..Fake::default() }
+    }
+
+    #[test]
+    fn a_vault_with_its_own_key_is_flagged() {
+        let claude = with_file(".claude", "settings.local.json", r#"{"env":{"ANTHROPIC_API_KEY":"x"}}"#);
+        assert_eq!(route_of(&claude), Some(Detected::ApiKey));
+        let claudian = with_file(
+            ".claudian",
+            "claudian-settings.json",
+            r#"{"sharedEnvironmentVariables":"ANTHROPIC_API_KEY=x"}"#,
+        );
+        assert_eq!(route_of(&claudian), Some(Detected::ApiKey));
+    }
+
+    #[test]
+    fn unreadable_settings_are_flagged() {
+        let fake = with_file(".claude", "settings.json", "not json");
+        assert_eq!(route_of(&fake), Some(Detected::Unknown));
+    }
+
+    #[test]
+    fn a_plain_vault_is_clean() {
+        assert_eq!(route_of(&Fake::default()), None);
     }
 
     #[test]

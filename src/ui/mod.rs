@@ -1102,6 +1102,10 @@ impl AutoLimits {
 /// Writes the started vault into the settings as they are now: the launch takes a while, and the
 /// copy it began with may be outdated.
 fn remember_vault(path: &std::path::Path, vault: String) {
+    // Obsidian's vault manager is not a vault to come back to.
+    if vault == crate::vaults::CHOOSE_VAULT {
+        return;
+    }
     let _ = crate::cards::update_settings(path, |s| Ok(Settings { last_started_vault: Some(vault), ..s.clone() }));
 }
 
@@ -2142,6 +2146,15 @@ mod tests {
         let now = crate::settings::load(&path).0;
         assert!(now.limits_api_off);
         assert_eq!(now.last_started_vault.as_deref(), Some("C:/vault"));
+    }
+
+    #[test]
+    fn the_vault_manager_is_not_remembered_as_a_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        remember_vault(&path, "C:/vault".into());
+        remember_vault(&path, crate::vaults::CHOOSE_VAULT.into());
+        assert_eq!(crate::settings::load(&path).0.last_started_vault.as_deref(), Some("C:/vault"));
     }
 
     #[test]

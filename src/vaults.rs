@@ -170,6 +170,19 @@ pub fn obsidian_json_path() -> Option<PathBuf> {
         .map(|base| base.join("obsidian").join("obsidian.json"))
 }
 
+/// Opens Obsidian's own vault manager, where a folder can be opened or a new vault created.
+pub const CHOOSE_VAULT: &str = "obsidian://choose-vault";
+
+/// The single argument Obsidian is started with: an `obsidian://` address as it is, a vault folder
+/// as an `open` address.
+pub fn launch_arg(target: &str) -> String {
+    if target.starts_with("obsidian://") {
+        target.to_string()
+    } else {
+        build_obsidian_uri(Path::new(target))
+    }
+}
+
 /// Builds the `obsidian://open?path=…` URI.
 /// The path is URL-encoded once. No shell, no extra args.
 pub fn build_obsidian_uri(vault_path: &Path) -> String {
@@ -418,6 +431,17 @@ mod tests {
         let open_customer = Vault { id: "a".into(), path: "C:\\A".into(), last_opened: None, is_customer: true, open: true };
         assert!(locked_vault_open(std::slice::from_ref(&open_customer), false), "switch off -> banner");
         assert!(!locked_vault_open(&[open_customer], true), "switch on -> no banner");
+    }
+
+    #[test]
+    fn launch_arg_passes_an_obsidian_address_through() {
+        assert_eq!(launch_arg(CHOOSE_VAULT), "obsidian://choose-vault");
+    }
+
+    #[test]
+    fn launch_arg_turns_a_path_into_an_open_address() {
+        let path = r"C:\Vaults\Shop";
+        assert_eq!(launch_arg(path), build_obsidian_uri(Path::new(path)));
     }
 
     #[test]

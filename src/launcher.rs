@@ -273,6 +273,24 @@ pub fn launch(sys: &dyn System, req: &LaunchRequest) -> LaunchOutcome {
     }
 }
 
+/// Hands `target` (a vault folder or `CHOOSE_VAULT`) to Obsidian without ever closing it: a
+/// running Obsidian opens one more window and keeps the billing route it was started with, so the
+/// caller must only use this when that route is the subscription.
+pub fn open_in_running(sys: &dyn System, target: &str) -> LaunchOutcome {
+    let exe = match sys.resolve_obsidian() {
+        Ok(exe) => exe,
+        Err(e) => return LaunchOutcome::ObsidianUnavailable(e),
+    };
+    if let Err(e) = checked_image_name(&exe) {
+        return LaunchOutcome::ObsidianUnavailable(e);
+    }
+    let spec = LaunchSpec { mode: Mode::Max, key: None, base_url: None, vault: Some(target) };
+    match sys.spawn(&exe, &spec) {
+        Ok(()) => LaunchOutcome::Started,
+        Err(_) => LaunchOutcome::ObsidianNotFound,
+    }
+}
+
 /// Closes Obsidian (if it is running) without starting anything. Unlike `launch`, this never asks
 /// for confirmation: the caller (a dedicated "close" action in the UI) already has it.
 pub fn close_obsidian(sys: &dyn System) -> LaunchOutcome {
@@ -427,7 +445,7 @@ fn obsidian_command(exe: &Path, spec: &LaunchSpec) -> Command {
         cmd.current_dir(dir);
     }
     if let Some(vault) = spec.vault {
-        cmd.arg(crate::vaults::build_obsidian_uri(Path::new(vault)));
+        cmd.arg(crate::vaults::launch_arg(vault));
     }
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
@@ -676,6 +694,29 @@ mod tests {
             confirmed_close,
             confirmed_customer_data: false,
         }
+    }
+
+    #[test]
+    fn open_in_running_never_closes_obsidian() {
+        let sys = FakeSystem::new(true, u32::MAX);
+        assert_eq!(open_in_running(&sys, r"C:\Vaults\Shop"), LaunchOutcome::Started);
+        assert_eq!(sys.calls(), vec!["spawn"]);
+        assert_eq!(sys.last_spec().mode, Mode::Max);
+        assert_eq!(sys.last_spec().key, None);
+        assert_eq!(sys.last_spec().vault.as_deref(), Some(r"C:\Vaults\Shop"));
+    }
+
+    #[test]
+    fn a_missing_exe_is_reported() {
+        let sys = FakeSystem::new(false, 0);
+        assert!(matches!(open_in_running(&sys, r"C:\Vaults\Shop"), LaunchOutcome::ObsidianUnavailable(_)));
+        assert!(sys.calls().is_empty());
+    }
+
+    #[test]
+    fn the_chooser_counts_as_a_customer_vault() {
+        let settings = crate::settings::Settings::default();
+        assert!(is_customer_for_launch(&settings, Some(crate::vaults::CHOOSE_VAULT)));
     }
 
     #[test]
