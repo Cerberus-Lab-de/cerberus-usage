@@ -48,6 +48,12 @@ fn short_name(name: &str) -> String {
     }
 }
 
+/// The names of the vaults Obsidian has open right now, for one line on the start page.
+pub fn open_names(vaults: &[Vault], running: bool) -> Vec<String> {
+    let names = vaults.iter().zip(labels(vaults));
+    names.filter(|(v, _)| running && v.open).map(|(_, name)| short_name(&name)).collect()
+}
+
 /// Empty below two vaults: the cards already say everything then. `rows` is in the order of `vaults`.
 pub fn lines(vaults: &[Vault], running: bool, rows: Rows) -> Vec<Line> {
     if vaults.len() < 2 {
@@ -117,6 +123,14 @@ pub fn draw(ui: &mut egui::Ui, lines: &[Line]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_vaults_are_named_only_while_obsidian_runs() {
+        let vault = |path: &str, open| Vault { id: path.into(), path: path.into(), last_opened: None, is_customer: false, open };
+        let vaults = [vault(r"C:\v\Shop", true), vault(r"C:\v\Shop-EU", false)];
+        assert_eq!(open_names(&vaults, true), ["Shop"]);
+        assert!(open_names(&vaults, false).is_empty());
+    }
+
     use std::path::PathBuf;
 
     use super::*;

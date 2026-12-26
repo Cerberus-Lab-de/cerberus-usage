@@ -1687,14 +1687,35 @@ impl CerberusApp {
             .as_deref()
             .and_then(|u| crate::freellm::parse_local_url(u).ok())
             .or_else(|| crate::freellm::parse_local_url(crate::freellm::DEFAULT_URL).ok());
-        let folders = self.state.vaults.iter().map(|v| v.path.clone()).collect();
-        dialog.watch(spawn_vault_checks(folders, url, ctx.clone()));
+        dialog.watch(spawn_vault_checks(dialog.folders(), url, ctx.clone()));
         dialog
     }
 
+    /// Obsidian's vault list, read again at the pace of the background checks.
+    fn refresh_vaults(&mut self, ctx: &egui::Context) {
+        if self.vaults_read.is_none_or(|at| at.elapsed() >= MODE_POLL_INTERVAL) {
+            self.vaults_read = Some(Instant::now());
+            self.table_vaults = obsidian_json_path().map(|p| read_vaults(&p, &VaultSettings::default())).unwrap_or_default();
+        }
+        // The open flags change without any other event.
+        ctx.request_repaint_after(MODE_POLL_INTERVAL);
+    }
+
     fn draw_vault_dialog(&mut self, ctx: &egui::Context) {
+        if self.vault_dialog.is_none() {
+            return;
+        }
+        self.refresh_vaults(ctx);
+        let obsidian = vault_dialog::Running {
+            running: self.state.running == Some(true),
+            shown: self.state.mode,
+            detected: self.state.detected,
+            own_route: self.detected.scan().own_route,
+        };
         let Some(dialog) = self.vault_dialog.as_mut() else { return };
         let mode = dialog.mode;
+        dialog.set_open(&self.table_vaults, obsidian.running);
+        dialog.restart = vault_dialog::restarts(mode, &obsidian);
         let (target, route) = match vault_dialog::draw(ctx, dialog) {
             None => return,
             Some(vault_dialog::Answer::Cancel) => {
@@ -1707,12 +1728,6 @@ impl CerberusApp {
             }
             // Already asked about.
             Some(vault_dialog::Answer::OpenAnyway(target)) => (Some(target), None),
-        };
-        let obsidian = vault_dialog::Running {
-            running: self.state.running == Some(true),
-            shown: self.state.mode,
-            detected: self.state.detected,
-            own_route: self.detected.scan().own_route,
         };
         match vault_dialog::next_step(mode, target.as_deref(), route, &obsidian) {
             vault_dialog::Step::AskOtherBilling => dialog.ask = target,
@@ -2034,6 +2049,12 @@ impl CerberusApp {
         if missing.is_some_and(|m| m.install) {
             self.installer.ask(freellm_dialog::repaint(ctx));
         }
+        self.refresh_vaults(ctx);
+        let open = vault_table::open_names(&self.table_vaults, self.state.running == Some(true));
+        if !open.is_empty() {
+            let text = tr_args("cockpit.open_vaults", &[("names", &open.join(", "))]);
+            ui.add(egui::Label::new(RichText::new(text).small().color(theme::palette::OK_GREEN)).wrap());
+        }
         self.claude.draw(ui, &mut self.applog);
 
         let open = self.detail.is_some();
@@ -2103,7 +2124,7 @@ impl CerberusApp {
             self.open_drawer(ctx, Some(Section::Balance));
         }
 
-        self.draw_vault_table(ui, ctx);
+        self.draw_vault_table(ui);
 
         cockpit::api_line(ui, &api);
         if let Some(snapshot) = self.state.snapshot.as_ref().filter(|s| s.report.is_some()) {
@@ -2117,12 +2138,7 @@ impl CerberusApp {
         self.update.draw_hint(ui, launch_running);
     }
 
-    /// Obsidian's vault list is read again at the pace of the background checks.
-    fn draw_vault_table(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.vaults_read.is_none_or(|at| at.elapsed() >= MODE_POLL_INTERVAL) {
-            self.vaults_read = Some(Instant::now());
-            self.table_vaults = obsidian_json_path().map(|p| read_vaults(&p, &VaultSettings::default())).unwrap_or_default();
-        }
+    fn draw_vault_table(&mut self, ui: &mut egui::Ui) {
         let Some(report) = self.state.snapshot.as_ref().and_then(|s| s.report.as_ref()) else { return };
         if self.table_vaults.len() < 2 {
             return;
@@ -2131,8 +2147,6 @@ impl CerberusApp {
         let rows = crate::vault_stats::rows(report, &folders, &self.detected.scan().cli_folders);
         let lines = vault_table::lines(&self.table_vaults, self.state.running == Some(true), rows);
         vault_table::draw(ui, &lines);
-        // The open flags change without any other event.
-        ctx.request_repaint_after(MODE_POLL_INTERVAL);
     }
 
     fn draw_confirm(&mut self, ctx: &egui::Context) {

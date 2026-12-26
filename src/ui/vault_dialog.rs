@@ -1,12 +1,13 @@
 //! The dialog that asks which vault to open when a start button is clicked.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, RichText};
 
 use super::theme::palette::{AMBER, MUTED, OK_GREEN};
 use crate::detect::Detected;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use crate::launcher::Mode;
 use crate::view::ModeDisplay;
 use crate::vaults::{CHOOSE_VAULT, Vault, default_vault, vault_key};
@@ -34,18 +35,26 @@ pub struct Running {
     pub own_route: Option<Detected>,
 }
 
+fn subscribed(obsidian: &Running) -> bool {
+    obsidian.running
+        && obsidian.shown == ModeDisplay::Max
+        && obsidian.detected == Some((Detected::Max, false))
+        && obsidian.own_route.is_none()
+}
+
+/// Whether `mode` closes the running Obsidian and starts it anew; open vaults come back with it.
+pub fn restarts(mode: Mode, obsidian: &Running) -> bool {
+    obsidian.running && !(mode == Mode::Max && subscribed(obsidian))
+}
+
 /// `target`: the chosen vault or the vault manager. `route`: what that vault's settings point to.
 pub fn next_step(mode: Mode, target: Option<&str>, route: Option<Detected>, obsidian: &Running) -> Step {
     if mode != Mode::Max {
         return Step::Launch;
     }
-    let subscribed = obsidian.running
-        && obsidian.shown == ModeDisplay::Max
-        && obsidian.detected == Some((Detected::Max, false))
-        && obsidian.own_route.is_none();
     if route.is_some() {
         Step::AskOtherBilling
-    } else if subscribed && target.is_some() {
+    } else if subscribed(obsidian) && target.is_some() {
         Step::AddWindow
     } else {
         Step::Launch
@@ -84,6 +93,8 @@ pub struct VaultDialog {
     pub mode: Mode,
     entries: Vec<Entry>,
     selected: Option<usize>,
+    /// Whether choosing this mode restarts Obsidian; set by the caller (`restarts`).
+    pub restart: bool,
     chooser_locked: bool,
     /// The target whose different billing is being asked about.
     pub ask: Option<String>,
@@ -104,10 +115,42 @@ impl VaultDialog {
             })
             .collect();
         let last = default_vault(vaults, last_started).map(vault_key);
-        let selected = entries.iter().position(|e| Some(&e.path) == last.as_ref()).or((!entries.is_empty()).then_some(0));
+        let selected = entries.iter().position(|e| Some(&e.path) == last.as_ref());
         // The vault manager can open any folder, so it counts as a customer vault.
         let chooser_locked = mode == Mode::FreeLlm && !allow_customer_vaults;
-        Self { mode, entries, selected, chooser_locked, ask: None, checks: None }
+        let mut dialog = Self { mode, entries, selected, restart: false, chooser_locked, ask: None, checks: None };
+        dialog.reselect();
+        dialog
+    }
+
+    /// The listed vaults with their index: open ones are left out, they already run.
+    fn visible(&self) -> impl Iterator<Item = (usize, &Entry)> {
+        self.entries.iter().enumerate().filter(|(_, e)| !e.open)
+    }
+
+    fn hidden_names(&self) -> Vec<&str> {
+        self.entries.iter().filter(|e| e.open).map(|e| e.name.as_str()).collect()
+    }
+
+    /// The folder of every known vault, in the order the checks refer to.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        self.entries.iter().map(|e| PathBuf::from(&e.path)).collect()
+    }
+
+    /// Takes over what is open now, so a closed vault returns while the dialog is up.
+    pub fn set_open(&mut self, vaults: &[Vault], running: bool) {
+        for entry in &mut self.entries {
+            entry.open = running && vaults.iter().any(|v| v.open && vault_key(v) == entry.path);
+        }
+        self.reselect();
+    }
+
+    /// Keeps the selection on a vault that is listed and whose folder exists.
+    fn reselect(&mut self) {
+        let usable = |e: &Entry| !e.open && !e.missing();
+        if !self.selected.is_some_and(|i| usable(&self.entries[i])) {
+            self.selected = self.entries.iter().position(usable);
+        }
     }
 
     /// Takes the results from `checks` as they arrive.
@@ -126,9 +169,7 @@ impl VaultDialog {
         let Some(entry) = self.entries.get_mut(index) else { return };
         entry.check = Some(check);
         // A vault whose folder is gone never stays selected.
-        if check.missing && self.selected == Some(index) {
-            self.selected = self.entries.iter().position(|e| !e.missing());
-        }
+        self.reselect();
     }
 
     /// Whether the selected vault may be opened.
@@ -175,16 +216,15 @@ pub fn draw(ctx: &egui::Context, dialog: &mut VaultDialog) -> Option<Answer> {
         }
         ui.heading(tr("vault.dialog.title"));
         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-            for (i, entry) in dialog.entries.iter().enumerate() {
+            let listed: Vec<usize> = dialog.visible().map(|(i, _)| i).collect();
+            for i in listed {
+                let entry = &dialog.entries[i];
                 ui.horizontal_wrapped(|ui| {
                     let row = egui::RadioButton::new(dialog.selected == Some(i), entry.name.as_str());
                     if ui.add_enabled(!entry.missing(), row).on_hover_text(&entry.path).clicked() {
                         dialog.selected = Some(i);
                     }
                     let mut tag = |key: &str, color| ui.label(RichText::new(tr(key)).small().color(color));
-                    if entry.open {
-                        tag("vault.dialog.open", OK_GREEN);
-                    }
                     if entry.billing().is_some() {
                         tag("vault.dialog.other_billing", AMBER);
                     }
@@ -194,6 +234,21 @@ pub fn draw(ctx: &egui::Context, dialog: &mut VaultDialog) -> Option<Answer> {
                 });
             }
         });
+        let hidden = dialog.hidden_names().join(", ");
+        if !hidden.is_empty() {
+            ui.label(RichText::new(tr_args("vault.dialog.hidden_open", &[("names", &hidden)])).small().color(OK_GREEN));
+            // The only way to move the open vaults to another route.
+            if dialog.restart {
+                let restart = egui::Button::new(tr("vault.dialog.restart_open"));
+                if ui
+                    .add_enabled(!dialog.chooser_locked, restart)
+                    .on_disabled_hover_text(tr("vault.dialog.other_locked"))
+                    .clicked()
+                {
+                    answer = Some(Answer::Choose(None));
+                }
+            }
+        }
         ui.add_space(4.0);
         let other = egui::Button::new(tr("vault.dialog.other"));
         if ui
@@ -322,10 +377,47 @@ mod tests {
         assert_eq!(gone.selected_target().as_deref(), Some(r"C:\v\Shop"));
     }
 
+    fn listed(d: &VaultDialog) -> Vec<String> {
+        d.visible().map(|(_, e)| e.name.clone()).collect()
+    }
+
     #[test]
-    fn open_marks_count_only_while_obsidian_runs() {
-        assert!(dialog(Mode::Max, None, true, "nothing").entries[0].open);
-        assert!(!dialog(Mode::Max, None, false, "nothing").entries[0].open);
+    fn open_vaults_are_left_out_only_while_obsidian_runs() {
+        let running = dialog(Mode::Max, Some(r"C:\v\Shop"), true, "nothing");
+        assert_eq!(listed(&running), ["Shop-EU"]);
+        assert_eq!(running.selected_target().as_deref(), Some(r"C:\v\Shop-EU"));
+        assert_eq!(running.hidden_names(), ["Shop"]);
+        let closed = dialog(Mode::Max, None, false, "nothing");
+        assert_eq!(listed(&closed), ["Shop", "Shop-EU"]);
+        assert!(closed.hidden_names().is_empty());
+    }
+
+    #[test]
+    fn a_closed_vault_returns_and_an_opened_one_leaves() {
+        let mut d = dialog(Mode::Max, None, true, "nothing");
+        d.set_open(&[vault(r"C:\v\Shop", false), vault(r"C:\v\Shop-EU", true)], true);
+        assert_eq!(listed(&d), ["Shop"]);
+        // The selection never stays on a vault that is not listed.
+        assert_eq!(d.selected_target().as_deref(), Some(r"C:\v\Shop"));
+        assert!(d.ready());
+    }
+
+    #[test]
+    fn with_every_vault_open_nothing_can_be_opened() {
+        let mut d = dialog(Mode::Max, None, true, "nothing");
+        d.set_open(&[vault(r"C:\v\Shop", true), vault(r"C:\v\Shop-EU", true)], true);
+        assert!(listed(&d).is_empty());
+        assert_eq!(d.selected_target(), None);
+        assert!(!d.ready());
+    }
+
+    #[test]
+    fn open_vaults_can_still_be_restarted_with_another_route() {
+        assert!(!restarts(Mode::Max, &subscribed()));
+        assert!(restarts(Mode::ApiKey, &subscribed()));
+        assert!(restarts(Mode::FreeLlm, &subscribed()));
+        assert!(restarts(Mode::Max, &Running { shown: ModeDisplay::ApiKey, ..subscribed() }));
+        assert!(!restarts(Mode::ApiKey, &Running { running: false, ..subscribed() }));
     }
 
     #[test]
