@@ -68,6 +68,9 @@ pub struct Scan {
     pub plans_differ: bool,
     /// The working folder of each Claude process; `None` where it could not be read.
     pub cli_folders: Vec<Option<PathBuf>>,
+    /// What Obsidian's own environment points to; a new window inherits it. `None`: nothing
+    /// speaks against the subscription.
+    pub own_route: Option<Detected>,
 }
 
 #[derive(Default)]
@@ -91,7 +94,8 @@ impl Detector {
         now: Instant,
     ) -> Option<(Detected, bool)> {
         self.last = Scan::default();
-        let mut plans = Vec::new();
+        // One entry per session judged by its account; `None` where no plan is known.
+        let mut plans: Vec<Option<Plan>> = Vec::new();
         let procs = src.processes();
         let (roots, mut clis) = below(src, &procs, image);
         clis.retain(|p| !is_desktop_app(src, p.pid));
@@ -99,11 +103,25 @@ impl Detector {
             self.seen.clear();
             return None;
         }
+        // The CLIs decide the display, but a new window starts from Obsidian's own environment.
+        for root in &roots {
+            let key = (root.pid, src.created(root.pid));
+            let read = self.seen.get(&key).cloned().or_else(|| read_target(src, root.pid, freellm));
+            let route = match &read {
+                Some(read) => read.traits.route(),
+                None => Some(Detected::Unverified),
+            };
+            self.last.own_route = self.last.own_route.or(route);
+            if let Some(read) = read {
+                self.seen.insert(key, read);
+            }
+        }
+        let root_keys: Vec<(u32, u64)> = roots.iter().map(|p| (p.pid, src.created(p.pid))).collect();
         let no_cli = clis.is_empty();
         let targets = if no_cli { roots } else { clis };
         // Without a CLI there is no working folder to go by, so the open vaults stand in for it.
         let (vaults, vaults_unreadable) = if no_cli { open_vaults(src, places) } else { (Vec::new(), false) };
-        let mut alive = HashSet::new();
+        let mut alive: HashSet<(u32, u64)> = root_keys.into_iter().collect();
         let mut results = Vec::new();
         for proc in targets {
             let key = (proc.pid, src.created(proc.pid));
@@ -120,6 +138,7 @@ impl Detector {
                         if !no_cli {
                             self.last.cli_folders.push(None);
                         }
+                        plans.push(None);
                         results.push(Detected::Unverified);
                         continue;
                     }
@@ -150,18 +169,22 @@ impl Detector {
                         Some(exe) => {
                             let (account, plan) =
                                 self.account(src, exe, read.config_dir.clone(), config_dir.as_deref(), now);
-                            plans.extend(plan);
+                            plans.push(plan);
                             account
                         }
-                        None => Detected::Unverified,
+                        None => {
+                            plans.push(None);
+                            Detected::Unverified
+                        }
                     }
                 }
             });
         }
         self.seen.retain(|key, _| alive.contains(key));
         self.accounts.retain(|_, (at, ..)| now.saturating_duration_since(*at) < ACCOUNT_TTL);
-        if let Some(&first) = plans.first() {
-            self.last.plans_differ = plans.iter().any(|&p| p != first);
+        // One name only if every such session reports it; with no plan at all the last one stays.
+        if let Some(first) = plans.iter().copied().flatten().next() {
+            self.last.plans_differ = plans.iter().any(|&p| p != Some(first));
             self.last.plan = (!self.last.plans_differ).then_some(first);
         }
         combine(results)
@@ -528,6 +551,37 @@ mod tests {
     }
 
     #[test]
+    fn obsidians_own_key_is_reported_although_the_cli_is_clean() {
+        let mut fake = obsidian_with_cli();
+        assert_eq!(scanned(&fake).1.own_route, None);
+        fake.env.insert(10, vec![("ANTHROPIC_API_KEY", "x")]);
+        let (found, scan) = scanned(&fake);
+        assert_eq!(found, Some((Detected::Max, false)), "the CLI alone decides the display");
+        assert_eq!(scan.own_route, Some(Detected::ApiKey));
+    }
+
+    #[test]
+    fn an_unreadable_obsidian_is_not_taken_as_clean() {
+        let mut fake = obsidian_with_cli();
+        fake.unreadable.push(10);
+        assert_eq!(scanned(&fake).1.own_route, Some(Detected::Unverified));
+    }
+
+    #[test]
+    fn a_session_without_a_plan_hides_the_plan() {
+        let mut fake = obsidian_with_cli();
+        fake.procs.push(proc(21, 11, "claude.exe"));
+        fake.exes.insert(21, r"C:\other\claude.exe");
+        fake.answers.insert(
+            PathBuf::from(r"C:\other\claude.exe"),
+            r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"enterprise"}"#,
+        );
+        let scan = scanned(&fake).1;
+        assert_eq!(scan.plan, None);
+        assert!(scan.plans_differ);
+    }
+
+    #[test]
     fn differing_plans_report_none() {
         let mut fake = obsidian_with_cli();
         fake.procs.push(proc(21, 10, "claude.exe"));
@@ -689,6 +743,7 @@ mod tests {
         let mut detector = Detector::default();
         run_with(&mut detector, &fake);
         run_with(&mut detector, &fake);
-        assert_eq!((fake.reads.get(), fake.asked.get()), (1, 1));
+        // The CLI and Obsidian's own process, each once.
+        assert_eq!((fake.reads.get(), fake.asked.get()), (2, 1));
     }
 }

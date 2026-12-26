@@ -759,6 +759,33 @@ fn spawn_launch(inputs: LaunchInputs, shared: crate::freellm_windows::SharedFree
     rx
 }
 
+/// Reads each vault's folder on a thread of its own, so an unreachable drive delays only its line.
+fn spawn_vault_checks(
+    folders: Vec<PathBuf>,
+    url: Option<crate::freellm::LocalUrl>,
+    ctx: egui::Context,
+) -> Receiver<(usize, vault_dialog::Check)> {
+    let (tx, rx) = mpsc::channel();
+    for (index, vault) in folders.into_iter().enumerate() {
+        let (tx, url, ctx) = (tx.clone(), url.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let places = crate::detector::Places {
+                user_profile: env("USERPROFILE"),
+                program_files: env("ProgramFiles"),
+                obsidian_json: obsidian_json_path(),
+            };
+            let billing = match &url {
+                Some(url) => crate::detector::vault_route(&crate::detector::WindowsSource, &places, &vault, url),
+                None => Some(Detected::Unverified),
+            };
+            let _ = tx.send((index, vault_dialog::Check { billing, missing: !vault.is_dir() }));
+            ctx.request_repaint();
+        });
+    }
+    rx
+}
+
 /// Runs `open_in_running` on its own thread.
 fn spawn_add_window(target: String, ctx: egui::Context) -> Receiver<LaunchMsg> {
     let (tx, rx) = mpsc::channel();
@@ -1628,14 +1655,14 @@ impl CerberusApp {
     /// Clicking a mode button asks for the vault first.
     fn handle_mode_click(&mut self, ctx: &egui::Context, mode: Mode) {
         if self.launch_rx.is_none() {
-            self.vault_dialog = Some(self.new_vault_dialog(mode));
+            self.vault_dialog = Some(self.new_vault_dialog(ctx, mode));
             ctx.request_repaint();
         }
     }
 
     /// The dialog over a fresh read of the settings, Obsidian's vault list and each vault's own
     /// settings.
-    fn new_vault_dialog(&mut self, mode: Mode) -> vault_dialog::VaultDialog {
+    fn new_vault_dialog(&mut self, ctx: &egui::Context, mode: Mode) -> vault_dialog::VaultDialog {
         let settings = self
             .state
             .settings_path
@@ -1648,30 +1675,21 @@ impl CerberusApp {
             last_started_vault: settings.last_started_vault.clone(),
         };
         self.state.vaults = obsidian_json_path().map(|p| read_vaults(&p, &vault_settings)).unwrap_or_default();
-        let folder = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let places = crate::detector::Places {
-            user_profile: folder("USERPROFILE"),
-            program_files: folder("ProgramFiles"),
-            obsidian_json: obsidian_json_path(),
-        };
+        let mut dialog = vault_dialog::VaultDialog::new(
+            mode,
+            &self.state.vaults,
+            settings.last_started_vault.as_deref(),
+            self.state.running == Some(true),
+            settings.freellm_allow_customer_vaults,
+        );
         let url = settings
             .freellm_url
             .as_deref()
             .and_then(|u| crate::freellm::parse_local_url(u).ok())
             .or_else(|| crate::freellm::parse_local_url(crate::freellm::DEFAULT_URL).ok());
-        let route = |vault: &std::path::Path| {
-            let url = url.as_ref()?;
-            crate::detector::vault_route(&crate::detector::WindowsSource, &places, vault, url)
-        };
-        vault_dialog::VaultDialog::new(
-            mode,
-            &self.state.vaults,
-            settings.last_started_vault.as_deref(),
-            self.state.running == Some(true),
-            route,
-            |p| p.is_dir(),
-            settings.freellm_allow_customer_vaults,
-        )
+        let folders = self.state.vaults.iter().map(|v| v.path.clone()).collect();
+        dialog.watch(spawn_vault_checks(folders, url, ctx.clone()));
+        dialog
     }
 
     fn draw_vault_dialog(&mut self, ctx: &egui::Context) {
@@ -1690,8 +1708,13 @@ impl CerberusApp {
             // Already asked about.
             Some(vault_dialog::Answer::OpenAnyway(target)) => (Some(target), None),
         };
-        let running = self.state.running == Some(true);
-        match vault_dialog::next_step(mode, route, self.state.detected, running) {
+        let obsidian = vault_dialog::Running {
+            running: self.state.running == Some(true),
+            shown: self.state.mode,
+            detected: self.state.detected,
+            own_route: self.detected.scan().own_route,
+        };
+        match vault_dialog::next_step(mode, target.as_deref(), route, &obsidian) {
             vault_dialog::Step::AskOtherBilling => dialog.ask = target,
             vault_dialog::Step::AddWindow => {
                 self.vault_dialog = None;
@@ -2318,7 +2341,7 @@ mod tests {
     #[test]
     fn the_shown_plan_keeps_the_last_one_unless_plans_differ() {
         use crate::detect::Plan;
-        let scan = |plan, plans_differ| crate::detector::Scan { plan, plans_differ, cli_folders: Vec::new() };
+        let scan = |plan, plans_differ| crate::detector::Scan { plan, plans_differ, ..Default::default() };
         assert_eq!(shown_plan(&scan(Some(Plan::Pro), false), Some("Max")), Some(Plan::Pro));
         assert_eq!(shown_plan(&scan(None, false), Some("Max")), Some(Plan::Max));
         assert_eq!(shown_plan(&scan(None, false), None), None);
