@@ -35,7 +35,15 @@ Windows 10/11 x86-64 only, MIT licensed, no telemetry. The interface comes in En
 
 ## Install
 
-**Requirement:** [Claude Code](https://code.claude.com/docs/en/setup), Anthropic's CLI, must be installed on your PC. Claude in Obsidian runs through it, and it is the connection to your Anthropic account; to start with your subscription, sign in there with that account. Use the native installation: an npm installation is not read, and the Claude Code buttons do not work with it.
+**Requirements:**
+
+1. Windows 10/11 (x86-64).
+2. [Claude Code](https://code.claude.com/docs/en/setup), Anthropic's CLI. Claude in Obsidian runs through it, and it is the connection to your Anthropic account. Use the native installation: an npm installation is not read, and the Claude Code buttons do not work with it.
+3. [Obsidian](https://obsidian.md).
+4. A Claude plugin in Obsidian, for example [Claudian](https://github.com/YishenTu/claudian).
+5. A connection: your Claude subscription (signed in to Claude Code with your Anthropic account), an API key, or a FreeLLMAPI on your PC.
+
+Only the status line, a second source for the limits, also needs Git Bash.
 
 1. Download the latest `CerberusUsage-Setup-<version>.exe` from the [releases page](https://github.com/Cerberus-Lab-de/cerberus-usage/releases) and run it.
 2. The installer runs per user, without admin rights, and installs to `%LOCALAPPDATA%\Programs\CerberusUsage\`. It adds a Start menu entry; the desktop shortcut (on) and autostart (off) are checkboxes in the setup. The app appears under Windows → Apps. Start it normally: with "Run as administrator" it shows a note and quits, because everything it opens would inherit those rights.
