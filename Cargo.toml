@@ -2,7 +2,7 @@
 name = "cerberus-usage"
 version = "1.6.0"
 edition = "2024"
-description = "Windows tray app that starts Obsidian with a Claude Max subscription or an API key and shows usage and cost."
+description = "Windows tray app that starts Obsidian with a Claude subscription, an API key or FreeLLM and shows usage and cost."
 license = "MIT"
 repository = "https://github.com/Cerberus-Lab-de/cerberus-usage"
 rust-version = "1.95"
