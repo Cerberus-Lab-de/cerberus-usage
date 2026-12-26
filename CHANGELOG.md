@@ -5,7 +5,7 @@
 ## [1.6.0] - 2026-12-26
 
 - New: clicking a start button asks which vault to open, including another folder or a new vault through Obsidian's vault manager. While Obsidian runs on your subscription, another vault opens without closing anything.
-- New: vaults that are already open are named on the start page and left out of the list until their window is closed. If a start needs a restart, you can restart the open vaults that way.
+- New: vaults that are already open are named on the start page and left out of the list until their window is closed. If a start needs a restart, you can restart Obsidian that way; vaults that are billed differently are asked about first, and FreeLLM stays blocked while a customer vault is open.
 - New: from two vaults on, an overview shows the Claude processes and the usage of each vault for today and this month.
 - The app names your plan (Pro, Max or Team) instead of calling every subscription "Max".
 - A vault with its own API key, token or provider is marked, and the subscription button asks before opening it.

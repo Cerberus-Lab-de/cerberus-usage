@@ -96,8 +96,8 @@ pub struct VaultDialog {
     /// Whether choosing this mode restarts Obsidian; set by the caller (`restarts`).
     pub restart: bool,
     chooser_locked: bool,
-    /// The target whose different billing is being asked about.
-    pub ask: Option<String>,
+    /// The start whose different billing is being asked about; `Some(None)` names no vault.
+    pub ask: Option<Option<String>>,
     checks: Option<Receiver<(usize, Check)>>,
 }
 
@@ -174,7 +174,25 @@ impl VaultDialog {
 
     /// Whether the selected vault may be opened.
     fn ready(&self) -> bool {
-        self.selected.is_some_and(|i| self.entries[i].check.is_some_and(|c| !c.missing))
+        (!self.restart || self.open_checked())
+            && self.selected.is_some_and(|i| self.entries[i].check.is_some_and(|c| !c.missing))
+    }
+
+    /// Whether every open vault was read; a restart brings them back, so it waits for them.
+    fn open_checked(&self) -> bool {
+        self.entries.iter().all(|e| !e.open || e.check.is_some())
+    }
+
+    /// The open vaults that bill differently.
+    fn billed_open_names(&self) -> Vec<&str> {
+        self.entries.iter().filter(|e| e.open && e.billing().is_some()).map(|e| e.name.as_str()).collect()
+    }
+
+    /// What speaks against the subscription for this start: the target's settings and, when
+    /// Obsidian restarts, those of the open vaults that come back with it.
+    pub fn route_for(&self, target: Option<&str>) -> Option<Detected> {
+        let open = self.entries.iter().filter(|e| self.restart && e.open).find_map(Entry::billing);
+        self.route_of(target).or(open)
     }
 
     fn selected_target(&self) -> Option<String> {
@@ -182,7 +200,7 @@ impl VaultDialog {
     }
 
     /// What the settings of the vault at `target` point to; `None` for the vault manager.
-    pub fn route_of(&self, target: Option<&str>) -> Option<Detected> {
+    fn route_of(&self, target: Option<&str>) -> Option<Detected> {
         self.entries.iter().find(|e| Some(e.path.as_str()) == target).and_then(Entry::billing)
     }
 }
@@ -191,7 +209,7 @@ pub enum Answer {
     /// Open this target; `None` starts Obsidian without naming a vault (none is known).
     Choose(Option<String>),
     /// Open it although it bills differently.
-    OpenAnyway(String),
+    OpenAnyway(Option<String>),
     Cancel,
 }
 
@@ -203,6 +221,10 @@ pub fn draw(ctx: &egui::Context, dialog: &mut VaultDialog) -> Option<Answer> {
         if let Some(target) = &dialog.ask {
             ui.heading(tr("vault.billing.title"));
             ui.label(tr("vault.billing.body"));
+            let billed = dialog.billed_open_names().join(", ");
+            if dialog.restart && !billed.is_empty() {
+                ui.label(RichText::new(tr_args("vault.billing.open", &[("names", &billed)])).color(AMBER));
+            }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("vault.billing.yes")).clicked() {
@@ -241,7 +263,7 @@ pub fn draw(ctx: &egui::Context, dialog: &mut VaultDialog) -> Option<Answer> {
             if dialog.restart {
                 let restart = egui::Button::new(tr("vault.dialog.restart_open"));
                 if ui
-                    .add_enabled(!dialog.chooser_locked, restart)
+                    .add_enabled(!dialog.chooser_locked && dialog.open_checked(), restart)
                     .on_disabled_hover_text(tr("vault.dialog.other_locked"))
                     .clicked()
                 {
@@ -421,6 +443,32 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_asks_about_the_billing_of_open_vaults_too() {
+        let mut d = dialog(Mode::Max, None, true, "nothing");
+        // Shop-EU has its own key and is open; Shop is the listed one.
+        d.set_open(&[vault(r"C:\v\Shop-EU", true)], true);
+        d.restart = true;
+        assert_eq!(d.route_for(None), Some(Detected::ApiKey));
+        assert_eq!(d.route_for(Some(r"C:\v\Shop")), Some(Detected::ApiKey));
+        assert_eq!(d.billed_open_names(), ["Shop-EU"]);
+        // Without a restart the open vault stays as it is.
+        d.restart = false;
+        assert_eq!(d.route_for(Some(r"C:\v\Shop")), None);
+    }
+
+    #[test]
+    fn a_restart_waits_until_the_open_vaults_were_read() {
+        let mut d = unchecked(Mode::Max, None, true);
+        d.checked(1, Check { billing: None, missing: false });
+        assert!(d.ready());
+        d.restart = true;
+        assert!(!d.open_checked());
+        assert!(!d.ready());
+        d.checked(0, Check { billing: None, missing: false });
+        assert!(d.open_checked() && d.ready());
+    }
+
+    #[test]
     fn the_billing_of_each_vault_is_kept() {
         let d = dialog(Mode::Max, None, false, "nothing");
         assert_eq!(d.route_of(Some(r"C:\v\Shop-EU")), Some(Detected::ApiKey));
@@ -441,7 +489,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
         let mut asking = dialog(Mode::Max, None, true, "Shop");
-        asking.ask = Some(r"C:\v\Shop-EU".to_string());
+        asking.ask = Some(None);
         let empty = VaultDialog::new(Mode::Max, &[], None, false, false);
         let pending = unchecked(Mode::Max, None, true);
         for mut state in [dialog(Mode::Max, None, true, "Shop"), asking, empty, pending] {

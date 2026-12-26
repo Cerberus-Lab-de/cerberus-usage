@@ -694,14 +694,20 @@ struct LaunchInputs {
 
 /// The `LaunchRequest` for `inputs`, the resolved `key` and the freshly loaded `settings`: the FreeLLM
 /// address, the customer-data gate (keyed by the vault path, same as the drawer's checkboxes) and
-/// the switch. Pure, so the picker -> launch chain is testable without a real Obsidian.
-fn launch_request<'a>(inputs: &'a LaunchInputs, key: Option<&'a str>, settings: &'a Settings) -> LaunchRequest<'a> {
+/// the switch. `open` are the vaults Obsidian restores with a restart. Pure, so the picker -> launch chain is testable without a real Obsidian.
+fn launch_request<'a>(
+    inputs: &'a LaunchInputs,
+    key: Option<&'a str>,
+    settings: &'a Settings,
+    open: &[String],
+) -> LaunchRequest<'a> {
     LaunchRequest {
         mode: inputs.mode,
         key,
         freellm_url: settings.freellm_url.as_deref(),
         vault: inputs.vault.as_deref(),
-        vault_is_customer: is_customer_for_launch(settings, inputs.vault.as_deref()),
+        vault_is_customer: is_customer_for_launch(settings, inputs.vault.as_deref())
+            || open.iter().any(|path| settings.vault_is_customer(path)),
         allow_customer_vaults: settings.freellm_allow_customer_vaults,
         confirmed_close: inputs.confirmed_close,
         confirmed_customer_data: inputs.confirmed_customer_data,
@@ -733,7 +739,15 @@ fn spawn_launch(inputs: LaunchInputs, shared: crate::freellm_windows::SharedFree
                         None => (Settings::default(), None),
                     };
                     let sys = WindowsSystem { settings_path: settings_path.clone() };
-                    let outcome = launch(&sys, &launch_request(&inputs, key.as_deref(), &settings));
+                    // Read now: Obsidian keeps these open flags and restores those vaults.
+                    let open: Vec<String> = obsidian_json_path()
+                        .map(|p| read_vaults(&p, &VaultSettings::default()))
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|v| v.open)
+                        .map(vault_key)
+                        .collect();
+                    let outcome = launch(&sys, &launch_request(&inputs, key.as_deref(), &settings, &open));
                     if outcome == LaunchOutcome::Started {
                         let now = chrono::Utc::now();
                         // A fresh start closes any FreeLLM window the tracker still had open
@@ -1723,14 +1737,14 @@ impl CerberusApp {
                 return;
             }
             Some(vault_dialog::Answer::Choose(target)) => {
-                let route = dialog.route_of(target.as_deref());
+                let route = dialog.route_for(target.as_deref());
                 (target, route)
             }
             // Already asked about.
-            Some(vault_dialog::Answer::OpenAnyway(target)) => (Some(target), None),
+            Some(vault_dialog::Answer::OpenAnyway(target)) => (target, None),
         };
         match vault_dialog::next_step(mode, target.as_deref(), route, &obsidian) {
-            vault_dialog::Step::AskOtherBilling => dialog.ask = target,
+            vault_dialog::Step::AskOtherBilling => dialog.ask = Some(target),
             vault_dialog::Step::AddWindow => {
                 self.vault_dialog = None;
                 if let Some(target) = target {
@@ -3320,8 +3334,11 @@ mod tests {
 
         // Picker -> LaunchInputs -> LaunchRequest -> launch -> spawn.
         let inputs = LaunchInputs { mode: Mode::FreeLlm, confirmed_close: false, confirmed_customer_data: false, vault: selected };
-        let req = launch_request(&inputs, Some("freellm-key-test-NICHTECHT"), &settings);
+        let req = launch_request(&inputs, Some("freellm-key-test-NICHTECHT"), &settings, &[]);
         assert!(!req.vault_is_customer, "the gate sees the same (path) key the drawer wrote");
+        let open = ["C:/customer".to_string()];
+        let with_open = launch_request(&inputs, Some("freellm-key-test-NICHTECHT"), &settings, &open);
+        assert!(with_open.vault_is_customer, "an open customer vault comes back with the restart");
         let sys = RecordingSystem { spawned_vault: std::cell::RefCell::new(None) };
         assert_eq!(launch(&sys, &req), LaunchOutcome::Started);
         let spawned = sys.spawned_vault.borrow().clone().expect("spawn was called");
