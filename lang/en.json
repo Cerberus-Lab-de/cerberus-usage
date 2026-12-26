@@ -246,7 +246,7 @@
   "button.delete": "Delete",
   "button.remove": "Remove",
   "button.add": "+ Add",
-  "limits.heading": "MAX LIMITS",
+  "limits.heading": "{plan} limits",
   "limits.session": "Session",
   "limits.week": "Week",
   "limits.reset_until": "until {time}",

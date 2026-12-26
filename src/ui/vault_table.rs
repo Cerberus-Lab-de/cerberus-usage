@@ -37,6 +37,17 @@ pub fn labels(vaults: &[Vault]) -> Vec<String> {
         .collect()
 }
 
+/// Longest vault name shown in full; the path is in the tooltip.
+const NAME_CHARS: usize = 24;
+
+fn short_name(name: &str) -> String {
+    if name.chars().count() > NAME_CHARS {
+        name.chars().take(NAME_CHARS - 1).chain(['…']).collect()
+    } else {
+        name.to_string()
+    }
+}
+
 /// Empty below two vaults: the cards already say everything then. `rows` is in the order of `vaults`.
 pub fn lines(vaults: &[Vault], running: bool, rows: Rows) -> Vec<Line> {
     if vaults.len() < 2 {
@@ -86,7 +97,7 @@ pub fn draw(ui: &mut egui::Ui, lines: &[Line]) {
                 ui.end_row();
                 for line in lines {
                     ui.horizontal(|ui| {
-                        let name = ui.add(egui::Label::new(line.name.as_str()).truncate());
+                        let name = ui.add(egui::Label::new(short_name(&line.name)).extend());
                         match &line.path {
                             Some(path) => name.on_hover_text(path),
                             None => name.on_hover_text(tr("vault.table.other_tip")),
@@ -159,6 +170,34 @@ mod tests {
     fn equal_folder_names_are_told_apart_by_their_parent() {
         let vaults = [vault(r"C:\ebay\Vault", false), vault(r"C:\shop\vault", false), vault(r"C:\v\Other", false)];
         assert_eq!(labels(&vaults), vec![r"ebay\Vault", r"shop\vault", "Other"]);
+    }
+
+    #[test]
+    fn only_very_long_names_are_shortened() {
+        assert_eq!(short_name("Amazon"), "Amazon");
+        assert_eq!(short_name("2026-Kundenablage-Versand"), "2026-Kundenablage-Versa…");
+    }
+
+    #[test]
+    fn a_longer_name_below_a_short_one_stays_whole() {
+        let two = [vault(r"C:\v\Shop", false), vault(r"C:\v\Amazon-Marketplace", false)];
+        let shown = lines(&two, false, rows(2));
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| draw(ui, &shown));
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(texts.iter().any(|t| t == "Amazon-Marketplace"), "{texts:?}");
     }
 
     #[test]

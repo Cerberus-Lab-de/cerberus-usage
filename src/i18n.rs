@@ -585,7 +585,7 @@ mod tests {
         for raw in [DE_JSON, EN_JSON] {
             let lang = parse_lang(raw.as_bytes()).ok().unwrap();
             for (key, text) in &lang.texts {
-                let hard = text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "Max" | "Pro" | "Team"));
+                let hard = text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "Max" | "Pro" | "Team" | "MAX" | "PRO" | "TEAM"));
                 assert!(!hard, "{key}: {text}");
             }
         }

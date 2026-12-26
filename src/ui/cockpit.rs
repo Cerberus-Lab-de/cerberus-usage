@@ -112,6 +112,12 @@ fn install_tile(ui: &mut egui::Ui, width: f32, compact: bool, enabled: bool, blo
 }
 
 /// One start button. `compact` drops the second line to a hover text. Returns true when clicked.
+/// The line under a tile's title; none when it would only repeat it (no plan recognised yet).
+fn tile_sub(title: &str, sub: String) -> Option<String> {
+    (!sub.eq_ignore_ascii_case(title)).then_some(sub)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, compact: bool, marked: bool, enabled: bool, blocked: Option<&str>) -> bool {
     let (title, sub, color, edge) = match mode {
         Mode::Max => ("tile.max.title", "tile.max.sub", TEXT, LINE),
@@ -130,11 +136,16 @@ fn start_tile(ui: &mut egui::Ui, mode: Mode, width: f32, compact: bool, marked: 
     let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.5) };
     let center = response.rect.center();
     let font = |size: f32| egui::FontId::proportional(size);
-    if compact {
-        ui.painter().text(center, egui::Align2::CENTER_CENTER, tr(title), font(13.0), dim(color));
-    } else {
-        ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, tr(title), font(14.0), dim(color));
-        ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, tr(sub), font(11.0), dim(MUTED));
+    let title = tr(title);
+    match tile_sub(&title, tr(sub)).filter(|_| !compact) {
+        Some(sub) => {
+            ui.painter().text(center - vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, title, font(14.0), dim(color));
+            ui.painter().text(center + vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, sub, font(11.0), dim(MUTED));
+        }
+        None => {
+            let size = if compact { 13.0 } else { 14.0 };
+            ui.painter().text(center, egui::Align2::CENTER_CENTER, title, font(size), dim(color));
+        }
     }
     if response.hovered() || response.has_focus() {
         let (ring, inset) = focus_ring(marked);
@@ -312,7 +323,7 @@ pub fn limits_card(ui: &mut egui::Ui, bars: &[CardBar; 2], pause_text: Option<&s
         ui.set_width(ui.available_width());
         ui.style_mut().interaction.selectable_labels = false;
         ui.spacing_mut().item_spacing.y = 4.0;
-        let title = format!("{}{}", tr("limits.heading"), if open { " ▴" } else { "" });
+        let title = format!("{}{}", tr("limits.heading").to_uppercase(), if open { " ▴" } else { "" });
         ui.label(RichText::new(title).small().color(MUTED));
         for bar in bars {
             limit_bar(ui, bar);
@@ -692,6 +703,13 @@ mod tests {
         assert_eq!(highlighted(D::Max, true), None);
         assert_eq!(highlighted(D::ApiKey, true), Some(Mode::ApiKey));
         assert_eq!(highlighted(D::Unknown, false), None);
+    }
+
+    #[test]
+    fn a_tile_never_says_the_same_word_twice() {
+        assert_eq!(tile_sub("Abo", "Abo".to_string()), None);
+        assert_eq!(tile_sub("subscription", "Subscription".to_string()), None);
+        assert_eq!(tile_sub("Pro", "Abo".to_string()).as_deref(), Some("Abo"));
     }
 
     #[test]
