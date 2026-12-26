@@ -665,10 +665,11 @@ mod tests {
         assert_eq!(http.request_count(), 1);
     }
 
+    // The fake key ends in letters: digits also turn up by chance in the snapshot's timestamps.
     #[test]
     fn snapshot_debug_never_contains_admin_key() {
         let dir = tempfile::tempdir().unwrap();
-        let key = "sk-ant-admin01-NICHTECHT-1234";
+        let key = "sk-ant-admin01-NICHTECHT-QZXV";
         // First poll fails (401), so the snapshot carries an error status; the key is set throughout.
         let (cfg, _http) = config_with_api(dir.path(), Some(key), vec![Ok((401, "{}".to_string()))]);
         let rx = spawn_worker(cfg, noop());
@@ -677,7 +678,7 @@ mod tests {
         assert_eq!(second.api.as_ref().and_then(|a| a.error.clone()), Some(crate::analytics::ApiError::Unauthorized));
         for snap in [&first, &second] {
             let shown = format!("{snap:?}");
-            assert!(!shown.contains("NICHTECHT") && !shown.contains("1234"), "snapshot leaked key");
+            assert!(!shown.contains("NICHTECHT") && !shown.contains("QZXV"), "snapshot leaked key");
         }
     }
 
@@ -792,7 +793,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (cfg, _http) = config_with_api(
             dir.path(),
-            Some("sk-ant-admin01-NICHTECHT-1234"),
+            Some("sk-ant-admin01-NICHTECHT-QZXV"),
             vec![Ok((401, "{}".to_string()))],
         );
         write_settings(&cfg, &baseline_json());
@@ -802,7 +803,7 @@ mod tests {
         assert!(second.balance.is_some());
         for snap in [&first, &second] {
             let shown = format!("{snap:?}");
-            assert!(!shown.contains("NICHTECHT") && !shown.contains("1234"), "snapshot leaked key");
+            assert!(!shown.contains("NICHTECHT") && !shown.contains("QZXV"), "snapshot leaked key");
         }
     }
 
