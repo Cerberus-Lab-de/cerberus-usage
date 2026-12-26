@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- New: clicking a start button asks which vault to open, including another folder or a new vault through Obsidian's vault manager. While Obsidian runs on your subscription, another vault opens without closing anything.
+- New: from two vaults on, an overview shows the Claude processes and the usage of each vault for today and this month.
+- The app names your plan (Pro, Max or Team) instead of calling every subscription "Max".
+- A vault with its own API key, token or provider is marked, and the subscription button asks before opening it.
+- On the first start the app reads Claude's logs once more, to learn which folder each entry belongs to.
+
 ## [1.5.1] - 2026-12-24
 
 - A newer version now also shows while the window is closed: a blue dot on the notification-area icon and the version in its tooltip.
