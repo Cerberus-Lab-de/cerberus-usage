@@ -486,6 +486,8 @@ mod tests {
             by_model: vec![("m-month".into(), b(4))],
             today_by_project: vec![("p-today".into(), b(3))],
             today_by_model: vec![("m-today".into(), b(2))],
+            today_by_cwd: Vec::new(),
+            month_by_cwd: Vec::new(),
             by_day: vec![(d(5), b(9)), (d(4), b(8))],
             ..Report::default()
         };
@@ -582,6 +584,8 @@ mod tests {
             by_model: vec![("claude-opus".into(), b(9))],
             today_by_project: vec![("p".into(), b(2))],
             today_by_model: vec![],
+            today_by_cwd: Vec::new(),
+            month_by_cwd: Vec::new(),
             by_day: vec![(today, b(5)), (today - chrono::Duration::days(1), Bucket { requests: 2, unpriced_requests: 2, ..Bucket::default() })],
             pause: Some(Pause { until: chrono::Utc::now(), limit_type: "seven_day".into() }),
             free_today: Bucket::default(),
@@ -717,6 +721,8 @@ mod tests {
             by_model: vec![("m".into(), b(5))],
             today_by_project: vec![("p".into(), b(2))],
             today_by_model: vec![],
+            today_by_cwd: Vec::new(),
+            month_by_cwd: Vec::new(),
             by_day: vec![(today, b(5))],
             pause: None,
             free_today: free(4),

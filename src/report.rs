@@ -30,6 +30,17 @@ pub struct Bucket {
 }
 
 impl Bucket {
+    /// Adds another bucket, for totals over several folders.
+    pub fn merge(&mut self, other: &Bucket) {
+        self.requests = self.requests.saturating_add(other.requests);
+        self.input = self.input.saturating_add(other.input);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.output = self.output.saturating_add(other.output);
+        self.cost_nano = self.cost_nano.saturating_add(other.cost_nano);
+        self.unpriced_requests = self.unpriced_requests.saturating_add(other.unpriced_requests);
+    }
+
     fn add(&mut self, r: &UsageRecord, cost: Option<u64>) {
         self.requests = self.requests.saturating_add(1);
         self.input = self.input.saturating_add(r.input);
@@ -81,6 +92,10 @@ pub struct Report {
     pub today_by_project: Vec<(String, Bucket)>,
     /// Local today only. Sorted like `by_model`.
     pub today_by_model: Vec<(String, Bucket)>,
+    /// Full working folder of each record, `None` where unknown; unsorted. Same scope as `today`.
+    pub today_by_cwd: Vec<(Option<String>, Bucket)>,
+    /// Same, for the current local calendar month (same scope as `month`).
+    pub month_by_cwd: Vec<(Option<String>, Bucket)>,
     /// Last 31 local days including today, only days with usage, newest day first.
     pub by_day: Vec<(NaiveDate, Bucket)>,
     pub pause: Option<Pause>,
@@ -128,6 +143,8 @@ pub fn build_with<Tz: TimeZone>(
     let mut by_day: HashMap<NaiveDate, Bucket> = HashMap::new();
     let mut today_by_project: HashMap<String, Bucket> = HashMap::new();
     let mut today_by_model: HashMap<String, Bucket> = HashMap::new();
+    let mut today_by_cwd: HashMap<Option<&str>, Bucket> = HashMap::new();
+    let mut month_by_cwd: HashMap<Option<&str>, Bucket> = HashMap::new();
     let mut free_by_day: HashMap<NaiveDate, Bucket> = HashMap::new();
 
     for r in state.records.values() {
@@ -152,11 +169,13 @@ pub fn build_with<Tz: TimeZone>(
             report.today.add(r, cost);
             today_by_project.entry(r.project.clone()).or_default().add(r, cost);
             today_by_model.entry(r.model.clone()).or_default().add(r, cost);
+            today_by_cwd.entry(r.cwd.as_deref()).or_default().add(r, cost);
         }
         if day.year() == today.year() && day.month() == today.month() {
             report.month.add(r, cost);
             by_project.entry(r.project.clone()).or_default().add(r, cost);
             by_model.entry(r.model.clone()).or_default().add(r, cost);
+            month_by_cwd.entry(r.cwd.as_deref()).or_default().add(r, cost);
         }
         if r.ts > window_start && r.ts <= now_utc {
             report.last_5h.add(r, cost);
@@ -170,6 +189,9 @@ pub fn build_with<Tz: TimeZone>(
     report.by_model = sorted_by_cost(by_model);
     report.today_by_project = sorted_by_cost(today_by_project);
     report.today_by_model = sorted_by_cost(today_by_model);
+    let owned = |map: HashMap<Option<&str>, Bucket>| map.into_iter().map(|(k, b)| (k.map(str::to_string), b)).collect();
+    report.today_by_cwd = owned(today_by_cwd);
+    report.month_by_cwd = owned(month_by_cwd);
     let mut days: Vec<_> = by_day.into_iter().collect();
     days.sort_by(|a, b| b.0.cmp(&a.0));
     report.by_day = days;
